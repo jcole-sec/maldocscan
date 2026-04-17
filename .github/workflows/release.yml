@@ -45,12 +45,12 @@ jobs:
       - name: Package binary (Linux)
         if: runner.os == 'Linux'
         shell: bash
-        run: cp "target/release/${BIN_NAME}" "${BIN_NAME}-ubuntu-latest"
+        run: cp "target/release/${{ env.BIN_NAME }}" "${{ env.BIN_NAME }}-ubuntu-latest"
 
       - name: Package binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Copy-Item "target\release\${env:BIN_NAME}.exe" "${env:BIN_NAME}-windows-latest.exe"
+        run: Copy-Item "target\release\${{ env.BIN_NAME }}.exe" "${{ env.BIN_NAME }}-windows-latest.exe"
 
       # Upload exactly one artifact per OS
       - name: Upload binary (Linux)
@@ -85,7 +85,7 @@ jobs:
             /^\[package\]/ { p=1; next }
             /^\[/ { p=0 }
             p && /^version *= *"/ { print $2; exit }
-          ' Cargo.toml)
+          ' Cargo.toml | tr -d '\r')
           if [ -z "$VERSION" ]; then
             echo "Could not determine version from Cargo.toml" >&2
             exit 1
