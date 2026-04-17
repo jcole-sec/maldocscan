@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  BIN_NAME: netproc-rs
+  BIN_NAME: pdf_malware_analyzer
 
 jobs:
   build:
@@ -19,7 +19,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -55,7 +55,7 @@ jobs:
       # Upload exactly one artifact per OS
       - name: Upload binary (Linux)
         if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: ${{ env.BIN_NAME }}-ubuntu-latest
           path: ${{ env.BIN_NAME }}-ubuntu-latest
@@ -63,7 +63,7 @@ jobs:
 
       - name: Upload binary (Windows)
         if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: ${{ env.BIN_NAME }}-windows-latest
           path: ${{ env.BIN_NAME }}-windows-latest.exe
@@ -74,7 +74,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Extract version
         id: version
@@ -94,7 +94,7 @@ jobs:
           echo "sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Download artifacts (flatten)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           pattern: ${{ env.BIN_NAME }}-*
           path: dist
