@@ -1,5 +1,4 @@
 //! Static PDF malware triage tool for REMnux-style workflows.
-//! Rust port of pdf_malware_analysis.py.
 
 use chrono::Utc;
 use clap::Parser;
