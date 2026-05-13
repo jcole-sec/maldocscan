@@ -2,7 +2,6 @@
 
 use chrono::Utc;
 use clap::Parser;
-use digest::Digest;
 use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -292,22 +291,38 @@ fn run_cmd(args: &[&str], timeout_secs: u64, stdin_data: Option<&str>) -> CmdRes
     }
 }
 
-fn sha_digest<D: Digest>(data: &[u8]) -> String {
-    let mut hasher = D::new();
-    hasher.update(data);
-    let result = hasher.finalize();
-    result
+fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
+    bytes
+        .as_ref()
         .iter()
         .map(|b| format!("{:02x}", b))
         .collect::<String>()
 }
 
+fn md5_digest(data: &[u8]) -> String {
+    use md5::Digest as _;
+
+    hex_digest(md5::Md5::digest(data))
+}
+
+fn sha1_digest(data: &[u8]) -> String {
+    use sha1::Digest as _;
+
+    hex_digest(sha1::Sha1::digest(data))
+}
+
+fn sha256_digest(data: &[u8]) -> String {
+    use sha2::Digest as _;
+
+    hex_digest(sha2::Sha256::digest(data))
+}
+
 fn file_metadata(path: &Path) -> FileMetadata {
     let data = fs::read(path).unwrap_or_default();
     let mut hashes = BTreeMap::new();
-    hashes.insert("md5".into(), sha_digest::<md5::Md5>(&data));
-    hashes.insert("sha1".into(), sha_digest::<sha1::Sha1>(&data));
-    hashes.insert("sha256".into(), sha_digest::<sha2::Sha256>(&data));
+    hashes.insert("md5".into(), md5_digest(&data));
+    hashes.insert("sha1".into(), sha1_digest(&data));
+    hashes.insert("sha256".into(), sha256_digest(&data));
 
     FileMetadata {
         path: path.to_string_lossy().to_string(),
