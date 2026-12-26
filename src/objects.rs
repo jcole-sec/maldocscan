@@ -1,0 +1,931 @@
+//! Reads the indirect objects of a PDF: which there are, which of them nothing refers to, which
+//! are object streams and what those hold, and which objects have a URI.
+//!
+//! This does what the program ran `pdf-parser.py` and `peepdf` for. Like pdf-parser, it reads the
+//! file from its first byte to its last and takes every `N G obj ... endobj` it meets, without
+//! trusting the cross-reference table, which a file that was made to mislead may have wrong.
+
+use crate::filters;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// The most bytes that one decoded stream may have.
+const LARGEST_STREAM: usize = 16 << 20;
+/// The most decoded bytes of all object streams of one file together.
+const LARGEST_TOTAL: usize = 64 << 20;
+/// How many characters of an object with a URI are kept for the report.
+const LONGEST_DUMP: usize = 12_000;
+/// For how many objects with a URI the text is kept.
+const MOST_DUMPS: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Class {
+    Space,
+    Regular,
+    Delimiter,
+}
+
+/// A piece of the file: a run of white space, a run of regular characters, or a delimiter. A
+/// name with its slash and a comment up to its line end are each one delimiter token.
+#[derive(Debug, Clone, Copy)]
+struct Token {
+    class: Class,
+    start: usize,
+    end: usize,
+}
+
+impl Token {
+    fn text<'a>(&self, data: &'a [u8]) -> &'a [u8] {
+        &data[self.start..self.end]
+    }
+
+    fn is(&self, class: Class, data: &[u8], text: &[u8]) -> bool {
+        self.class == class && self.text(data) == text
+    }
+
+    fn is_name(&self, data: &[u8]) -> bool {
+        self.class == Class::Delimiter && self.end - self.start > 1 && data[self.start] == b'/'
+    }
+
+    /// The name without `#xx` codes, if this token is a name.
+    fn name(&self, data: &[u8]) -> Option<String> {
+        self.is_name(data).then(|| plain_name(self.text(data)))
+    }
+
+    fn is_numeric(&self, data: &[u8]) -> bool {
+        self.class == Class::Regular && data[self.start].is_ascii_digit()
+    }
+
+    fn number(&self, data: &[u8]) -> Option<u64> {
+        if self.class != Class::Regular {
+            return None;
+        }
+        std::str::from_utf8(self.text(data)).ok()?.parse().ok()
+    }
+}
+
+/// A name as it is meant: with each `#` and two hex digits replaced by the character they stand
+/// for.
+fn plain_name(written: &[u8]) -> String {
+    let mut name = String::new();
+    let mut at = 0;
+    while at < written.len() {
+        let code = (written[at] == b'#' && at + 2 < written.len())
+            .then(|| std::str::from_utf8(&written[at + 1..at + 3]).ok())
+            .flatten()
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        match code {
+            Some(byte) => {
+                name.push(byte as char);
+                at += 3;
+            }
+            None => {
+                name.push(written[at] as char);
+                at += 1;
+            }
+        }
+    }
+    name
+}
+
+fn class_of(byte: u8) -> Class {
+    match byte {
+        0 | 9 | 10 | 12 | 13 | 32 => Class::Space,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%' => Class::Delimiter,
+        _ => Class::Regular,
+    }
+}
+
+/// Cuts bytes into tokens.
+struct Tokens<'a> {
+    data: &'a [u8],
+    at: usize,
+    given_back: Vec<Token>,
+}
+
+impl<'a> Tokens<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Tokens {
+            data,
+            at: 0,
+            given_back: Vec::new(),
+        }
+    }
+
+    fn give_back(&mut self, token: Token) {
+        self.given_back.push(token);
+    }
+
+    fn next(&mut self) -> Option<Token> {
+        if let Some(token) = self.given_back.pop() {
+            return Some(token);
+        }
+        let data = self.data;
+        let start = self.at;
+        let first = *data.get(start)?;
+        let class = class_of(first);
+        let mut end = start + 1;
+        match class {
+            Class::Space | Class::Regular => {
+                while end < data.len() && class_of(data[end]) == class {
+                    end += 1;
+                }
+            }
+            Class::Delimiter => match first {
+                b'<' | b'>' if data.get(end) == Some(&first) => end += 1,
+                b'%' => {
+                    // A comment runs to the end of its line, and takes the line end with it
+                    while end < data.len() && !matches!(data[end - 1], b'\n' | b'\r') {
+                        end += 1;
+                    }
+                    if matches!(data[end - 1], b'\n' | b'\r') && data.get(end) == Some(&b'\n') {
+                        end += 1;
+                    }
+                }
+                _ => {}
+            },
+        }
+        self.at = end;
+        Some(Token { class, start, end })
+    }
+
+    fn next_significant(&mut self) -> Option<Token> {
+        loop {
+            let token = self.next()?;
+            if token.class != Class::Space {
+                return Some(token);
+            }
+        }
+    }
+
+    /// The next token, with a slash and the name after it joined into one.
+    fn next_joined(&mut self, with_space: bool) -> Option<Token> {
+        let token = if with_space {
+            self.next()?
+        } else {
+            self.next_significant()?
+        };
+        if token.is(Class::Delimiter, self.data, b"/") {
+            if let Some(after) = self.next() {
+                if after.class == Class::Regular && after.start == token.end {
+                    return Some(Token {
+                        class: Class::Delimiter,
+                        start: token.start,
+                        end: after.end,
+                    });
+                }
+                self.give_back(after);
+            }
+        }
+        Some(token)
+    }
+}
+
+/// The stream of an object: where its data is in the file, and the filters it names.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Stream {
+    pub start: usize,
+    pub end: usize,
+    pub filters: Vec<String>,
+}
+
+/// One indirect object.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Object {
+    pub number: u64,
+    pub generation: u64,
+    /// Where the object is in the file, from its number to the end of `endobj`.
+    pub start: usize,
+    pub end: usize,
+    /// The value of `/Type` in its dictionary, for example `/Catalog`.
+    pub kind: Option<String>,
+    /// The objects it refers to with `N G R`.
+    pub references: Vec<(u64, u64)>,
+    pub stream: Option<Stream>,
+    /// How many `/URI` keys with a value its dictionaries have.
+    pub uris: usize,
+    /// `/N` and `/First` of an object stream: how many objects it holds and where they start.
+    pub held: Option<(usize, usize)>,
+}
+
+/// What the file is made of.
+#[derive(Debug, Default)]
+pub struct Document {
+    pub objects: Vec<Object>,
+    /// Where each trailer is in the file.
+    pub trailers: Vec<(usize, usize)>,
+    /// The objects that a trailer refers to.
+    pub trailer_references: Vec<(u64, u64)>,
+}
+
+/// The tokens that are not white space.
+fn significant(content: &[Token]) -> Vec<Token> {
+    content
+        .iter()
+        .filter(|token| token.class != Class::Space)
+        .copied()
+        .collect()
+}
+
+/// The references `N G R` among tokens.
+fn references(data: &[u8], tokens: &[Token]) -> Vec<(u64, u64)> {
+    let mut found = Vec::new();
+    for at in 2..tokens.len() {
+        if tokens[at].is(Class::Regular, data, b"R") {
+            if let (Some(number), Some(generation)) =
+                (tokens[at - 2].number(data), tokens[at - 1].number(data))
+            {
+                found.push((number, generation));
+            }
+        }
+    }
+    found
+}
+
+/// The token after the key `name` in the outermost dictionary of the tokens.
+fn value_of(data: &[u8], tokens: &[Token], name: &str) -> Option<usize> {
+    let mut depth = 0i64;
+    for (at, token) in tokens.iter().enumerate() {
+        if token.is(Class::Delimiter, data, b"<<") {
+            depth += 1;
+        } else if token.is(Class::Delimiter, data, b">>") {
+            depth -= 1;
+        } else if depth == 1 && token.name(data).as_deref() == Some(name) && at + 1 < tokens.len() {
+            return Some(at + 1);
+        }
+    }
+    None
+}
+
+/// How many `/URI` keys with a value there are among tokens. In `/S /URI /URI (http://...)` the
+/// first is the value of `/S` and the second is the key that counts. Names inside a text string
+/// are not names.
+fn uri_keys(data: &[u8], tokens: &[Token]) -> usize {
+    let mut found = 0;
+    let mut in_text = 0usize;
+    for (at, token) in tokens.iter().enumerate() {
+        if token.class == Class::Delimiter {
+            let escaped = at > 0
+                && tokens[at - 1].end == token.start
+                && trailing_backslashes(tokens[at - 1].text(data)) % 2 == 1;
+            match token.text(data) {
+                b"(" if !escaped => in_text += 1,
+                b")" if !escaped => in_text = in_text.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if in_text > 0 || token.name(data).as_deref() != Some("/URI") {
+            continue;
+        }
+        let is_value = at > 0 && tokens[at - 1].name(data).as_deref() == Some("/S");
+        let has_value = tokens
+            .get(at + 1)
+            .is_some_and(|next| !next.is(Class::Delimiter, data, b">>"));
+        if !is_value && has_value {
+            found += 1;
+        }
+    }
+    found
+}
+
+fn trailing_backslashes(text: &[u8]) -> usize {
+    text.iter().rev().take_while(|&&byte| byte == b'\\').count()
+}
+
+fn find(data: &[u8], from: usize, to: usize, what: &[u8]) -> Option<usize> {
+    data.get(from..to)?
+        .windows(what.len())
+        .position(|bytes| bytes == what)
+        .map(|at| from + at)
+}
+
+/// Makes the object from the tokens between `obj` and `endobj`.
+fn object(
+    data: &[u8],
+    number: u64,
+    generation: u64,
+    start: usize,
+    end: usize,
+    content: &[Token],
+) -> Object {
+    let stream_at = content
+        .iter()
+        .position(|token| token.is(Class::Regular, data, b"stream"));
+    let tokens = significant(content);
+    // What comes before the stream is the dictionary of the object
+    let before_stream = stream_at.map_or(tokens.len(), |at| {
+        let offset = content[at].start;
+        tokens
+            .iter()
+            .position(|token| token.start >= offset)
+            .unwrap_or(tokens.len())
+    });
+    let dictionary = &tokens[..before_stream];
+
+    let kind = value_of(data, dictionary, "/Type").and_then(|at| dictionary[at].name(data));
+    let number_of = |name: &str| {
+        value_of(data, dictionary, name)
+            .and_then(|at| dictionary[at].number(data))
+            .map(|value| value as usize)
+    };
+    let held = match (number_of("/N"), number_of("/First")) {
+        (Some(count), Some(first)) => Some((count, first)),
+        _ => None,
+    };
+
+    let stream = stream_at.map(|at| {
+        let mut filters = Vec::new();
+        if let Some(value) = value_of(data, dictionary, "/Filter") {
+            if let Some(name) = dictionary[value].name(data) {
+                filters.push(name);
+            } else if dictionary[value].is(Class::Delimiter, data, b"[") {
+                filters.extend(
+                    dictionary[value + 1..]
+                        .iter()
+                        .map_while(|token| token.name(data)),
+                );
+            }
+        }
+        // The data starts after the line end that follows the word stream
+        let mut data_start = content[at].end;
+        if data[data_start..].starts_with(b"\r\n") {
+            data_start += 2;
+        } else if matches!(data.get(data_start), Some(b'\n' | b'\r')) {
+            data_start += 1;
+        }
+        let content_end = content
+            .last()
+            .map_or(data_start, |token| token.end)
+            .max(data_start);
+        let mut data_end = find(data, data_start, content_end, b"endstream").unwrap_or(content_end);
+        // A line end before the word endstream is not part of the data
+        if data_end > data_start && data[data_end - 1] == b'\n' {
+            data_end -= 1;
+        }
+        if data_end > data_start && data[data_end - 1] == b'\r' {
+            data_end -= 1;
+        }
+        Stream {
+            start: data_start,
+            end: data_end,
+            filters,
+        }
+    });
+
+    Object {
+        number,
+        generation,
+        start,
+        end,
+        kind,
+        references: references(data, &tokens),
+        stream,
+        uris: uri_keys(data, dictionary),
+        held,
+    }
+}
+
+/// Reads the objects and trailers of a file.
+pub fn read(data: &[u8]) -> Document {
+    #[derive(PartialEq)]
+    enum Inside {
+        Nothing,
+        Object,
+        Trailer,
+        Table,
+    }
+    let mut document = Document::default();
+    let mut tokens = Tokens::new(data);
+    let mut inside = Inside::Nothing;
+    let mut content: Vec<Token> = Vec::new();
+    let (mut number, mut generation, mut start) = (0, 0, 0);
+
+    while let Some(token) = tokens.next_joined(inside == Inside::Object) {
+        if token.class != Class::Regular {
+            if inside != Inside::Nothing {
+                content.push(token);
+            }
+            continue;
+        }
+        let word = token.text(data);
+        match inside {
+            Inside::Object if word == b"endobj" => {
+                document
+                    .objects
+                    .push(object(data, number, generation, start, token.end, &content));
+                inside = Inside::Nothing;
+                content.clear();
+            }
+            Inside::Trailer if word == b"startxref" || word == b"xref" => {
+                let end = content.last().map_or(start, |last| last.end);
+                document.trailers.push((start, end));
+                document
+                    .trailer_references
+                    .extend(references(data, &significant(&content)));
+                tokens.give_back(token);
+                inside = Inside::Nothing;
+                content.clear();
+            }
+            Inside::Table if word == b"trailer" || word == b"xref" => {
+                tokens.give_back(token);
+                inside = Inside::Nothing;
+                content.clear();
+            }
+            Inside::Object | Inside::Trailer | Inside::Table => content.push(token),
+            Inside::Nothing if token.is_numeric(data) => {
+                // An object starts with its number, its generation and the word obj
+                let Some(second) = tokens.next_significant() else {
+                    break;
+                };
+                if !second.is_numeric(data) {
+                    tokens.give_back(second);
+                    continue;
+                }
+                let Some(third) = tokens.next_significant() else {
+                    break;
+                };
+                match (token.number(data), second.number(data)) {
+                    (Some(first), Some(second)) if third.is(Class::Regular, data, b"obj") => {
+                        (number, generation, start) = (first, second, token.start);
+                        inside = Inside::Object;
+                    }
+                    _ => {
+                        tokens.give_back(third);
+                        tokens.give_back(second);
+                    }
+                }
+            }
+            Inside::Nothing if word == b"trailer" => {
+                inside = Inside::Trailer;
+                start = token.start;
+                content.push(token);
+            }
+            Inside::Nothing if word == b"xref" => {
+                inside = Inside::Table;
+                content.push(token);
+            }
+            Inside::Nothing => {}
+        }
+    }
+    document
+}
+
+/// What the objects of a file show.
+#[derive(Debug, Default, PartialEq)]
+pub struct Findings {
+    /// The objects that neither another object nor a trailer refers to.
+    pub unreferenced: Vec<(u64, u64)>,
+    /// The numbers of the object streams.
+    pub object_streams: Vec<i64>,
+    /// The numbers of the objects that have a URI, also of those inside object streams.
+    pub uri_objects: Vec<i64>,
+    /// How many URIs those objects have together.
+    pub uris: i64,
+    /// The text of the first objects with a URI, by object number.
+    pub uri_object_text: BTreeMap<String, String>,
+    /// The decoded content of the object streams, as text to search in.
+    pub decoded_text: String,
+    /// What could not be read, and why.
+    pub notes: Vec<String>,
+}
+
+/// Bytes as text: what is not printable ASCII or white space becomes a dot.
+fn as_text(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&byte| {
+            if byte.is_ascii_graphic() || byte.is_ascii_whitespace() {
+                byte as char
+            } else {
+                '.'
+            }
+        })
+        .collect()
+}
+
+/// The objects inside the decoded data of an object stream: their numbers, and where each is.
+/// The data starts with pairs of an object number and an offset from `first`.
+fn held_objects(decoded: &[u8], count: usize, first: usize) -> Vec<(i64, &[u8])> {
+    let Some(index) = decoded.get(..first) else {
+        return Vec::new();
+    };
+    let numbers: Vec<usize> = index
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|part| !part.is_empty())
+        .map_while(|part| std::str::from_utf8(part).ok()?.parse().ok())
+        .collect();
+    let pairs: Vec<(usize, usize)> = numbers
+        .chunks_exact(2)
+        .take(count)
+        .map(|pair| (pair[0], pair[1]))
+        .collect();
+    let body = &decoded[first..];
+    let mut held = Vec::new();
+    for (at, &(number, offset)) in pairs.iter().enumerate() {
+        let end = pairs
+            .get(at + 1)
+            .map_or(body.len(), |next| next.1)
+            .min(body.len());
+        if let Some(bytes) = body.get(offset..end) {
+            held.push((number as i64, bytes));
+        }
+    }
+    held
+}
+
+/// Looks at the objects of a file.
+pub fn examine(data: &[u8]) -> Findings {
+    let document = read(data);
+    let mut findings = Findings::default();
+
+    let mut referenced: BTreeSet<(u64, u64)> =
+        document.trailer_references.iter().copied().collect();
+    let mut defined = BTreeSet::new();
+    for object in &document.objects {
+        defined.insert((object.number, object.generation));
+        referenced.extend(object.references.iter().copied());
+    }
+    findings.unreferenced = defined.difference(&referenced).copied().collect();
+
+    let mut uri_objects = BTreeSet::new();
+    let mut texts: Vec<(i64, String)> = Vec::new();
+    let mut decoded_total = 0;
+    for object in &document.objects {
+        if object.uris > 0 {
+            findings.uris += object.uris as i64;
+            if uri_objects.insert(object.number as i64) {
+                texts.push((
+                    object.number as i64,
+                    as_text(&data[object.start..object.end]),
+                ));
+            }
+        }
+        if object.kind.as_deref() != Some("/ObjStm") {
+            continue;
+        }
+        findings.object_streams.push(object.number as i64);
+        let Some(stream) = &object.stream else {
+            findings
+                .notes
+                .push(format!("object stream {} has no stream", object.number));
+            continue;
+        };
+        if decoded_total >= LARGEST_TOTAL {
+            findings.notes.push(format!(
+                "object stream {} was not decoded: the size limit is reached",
+                object.number
+            ));
+            continue;
+        }
+        let decoded = match filters::decode(
+            &data[stream.start..stream.end],
+            &stream.filters,
+            LARGEST_STREAM,
+        ) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                findings.notes.push(format!(
+                    "object stream {} was not decoded: {error}",
+                    object.number
+                ));
+                continue;
+            }
+        };
+        decoded_total += decoded.len();
+        findings.decoded_text.push_str(&as_text(&decoded));
+        findings.decoded_text.push('\n');
+
+        let Some((count, first)) = object.held else {
+            findings.notes.push(format!(
+                "object stream {} does not say what it holds",
+                object.number
+            ));
+            continue;
+        };
+        for (number, bytes) in held_objects(&decoded, count, first) {
+            let mut tokens = Tokens::new(bytes);
+            let mut content = Vec::new();
+            while let Some(token) = tokens.next_joined(false) {
+                content.push(token);
+            }
+            let uris = uri_keys(bytes, &content);
+            if uris > 0 {
+                findings.uris += uris as i64;
+                if uri_objects.insert(number) {
+                    texts.push((number, as_text(bytes)));
+                }
+            }
+        }
+    }
+
+    texts.sort_by_key(|(number, _)| *number);
+    for (number, text) in texts.into_iter().take(MOST_DUMPS) {
+        findings.uri_object_text.insert(
+            number.to_string(),
+            text.chars().take(LONGEST_DUMP).collect(),
+        );
+    }
+    findings.uri_objects = uri_objects.into_iter().collect();
+    findings
+}
+
+#[cfg(test)]
+pub mod samples {
+    //! PDFs for tests, put together from their objects.
+
+    /// A PDF with the given numbered objects, a cross-reference table and a trailer.
+    pub fn pdf(objects: &[(u64, &[u8])], trailer: &str) -> Vec<u8> {
+        let mut data = b"%PDF-1.4\n".to_vec();
+        for (number, body) in objects {
+            data.extend(format!("{number} 0 obj\n").bytes());
+            data.extend(*body);
+            data.extend(b"\nendobj\n");
+        }
+        let table = data.len();
+        data.extend(format!("xref\n0 1\n0000000000 65535 f \ntrailer\n<< /Root 1 0 R {trailer}>>\nstartxref\n{table}\n%%EOF\n").bytes());
+        data
+    }
+
+    /// An object with a stream.
+    pub fn stream(dictionary: &str, content: &[u8]) -> Vec<u8> {
+        let mut object =
+            format!("<< {dictionary} /Length {} >>\nstream\n", content.len()).into_bytes();
+        object.extend(content);
+        object.extend(b"\nendstream");
+        object
+    }
+
+    /// The content of an object stream that holds the given numbered objects, and its `/First`.
+    pub fn object_stream(objects: &[(u64, &str)]) -> (Vec<u8>, usize) {
+        let (mut index, mut body) = (String::new(), String::new());
+        for (number, text) in objects {
+            index.push_str(&format!("{number} {} ", body.len()));
+            body.push_str(text);
+            body.push('\n');
+        }
+        let first = index.len();
+        (format!("{index}{body}").into_bytes(), first)
+    }
+
+    /// The bytes as hex digits, for a stream with the ASCIIHex filter.
+    pub fn hex(bytes: &[u8]) -> Vec<u8> {
+        let mut digits: Vec<u8> = bytes
+            .iter()
+            .flat_map(|byte| format!("{byte:02x}").into_bytes())
+            .collect();
+        digits.push(b'>');
+        digits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::samples::*;
+    use super::*;
+
+    const CATALOG: &[u8] = b"<< /Type /Catalog /Pages 2 0 R >>";
+    const PAGES: &[u8] = b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>";
+    const PAGE: &[u8] = b"<< /Type /Page /Parent 2 0 R >>";
+
+    #[test]
+    fn objects_are_read_with_their_type_and_references() {
+        let data = pdf(&[(1, CATALOG), (2, PAGES), (3, PAGE)], "");
+        let document = read(&data);
+        let expected = [
+            (1, "/Catalog", (2, 0)),
+            (2, "/Pages", (3, 0)),
+            (3, "/Page", (2, 0)),
+        ];
+        assert_eq!(document.objects.len(), expected.len());
+        for (object, (number, kind, reference)) in document.objects.iter().zip(expected) {
+            assert_eq!((object.number, object.generation), (number, 0));
+            assert_eq!(object.kind.as_deref(), Some(kind));
+            assert_eq!(object.references, [reference]);
+        }
+        assert_eq!(document.trailer_references, [(1, 0)]);
+        assert_eq!(document.trailers.len(), 1);
+        assert_eq!(
+            &data[document.objects[0].start..document.objects[0].end],
+            &b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj"[..]
+        );
+    }
+
+    #[test]
+    fn objects_that_nothing_refers_to_are_found() {
+        let data = pdf(
+            &[
+                (1, CATALOG),
+                (2, PAGES),
+                (3, PAGE),
+                (4, b"<< /Note (alone) >>"),
+                (9, b"null"),
+            ],
+            "",
+        );
+        assert_eq!(examine(&data).unreferenced, [(4, 0), (9, 0)]);
+        // A reference from the trailer counts
+        let data = pdf(
+            &[
+                (1, CATALOG),
+                (2, PAGES),
+                (3, PAGE),
+                (4, b"<< /Title (x) >>"),
+            ],
+            "/Info 4 0 R ",
+        );
+        assert_eq!(examine(&data).unreferenced, []);
+    }
+
+    #[test]
+    fn a_file_without_a_table_is_read_from_its_objects() {
+        let data = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n7 3 obj\n[ 1 0 R ]\nendobj\n";
+        let document = read(data);
+        assert_eq!(document.objects.len(), 2);
+        assert_eq!(
+            (document.objects[1].number, document.objects[1].generation),
+            (7, 3)
+        );
+        assert_eq!(examine(data).unreferenced, [(7, 3)]);
+        // An object without its end is not an object, and neither are numbers that are not followed by obj
+        assert_eq!(
+            read(b"%PDF-1.4\n1 0 2 0 R 5 0 obj << /Type /Catalog >>")
+                .objects
+                .len(),
+            0
+        );
+        assert_eq!(read(b"").objects.len(), 0);
+    }
+
+    #[test]
+    fn the_type_is_that_of_the_outermost_dictionary() {
+        let data = pdf(
+            &[
+                (1, b"<< /Parms << /Type /Inner >> /Ty#70e /Obj#53tm >>"),
+                (2, b"[ /Type /NotOne ]"),
+            ],
+            "",
+        );
+        let document = read(&data);
+        assert_eq!(document.objects[0].kind.as_deref(), Some("/ObjStm"));
+        assert_eq!(document.objects[1].kind, None);
+    }
+
+    #[test]
+    fn a_stream_and_its_filters_are_found() {
+        let data = pdf(
+            &[
+                (
+                    1,
+                    &stream("/Filter /FlateDecode", b"\x00\x01 % binary ( data"),
+                ),
+                (
+                    2,
+                    &stream(
+                        "/Filter [ /ASCII85Decode /Fl#61teDecode ] /DecodeParms [null null]",
+                        b"x",
+                    ),
+                ),
+                (3, &stream("", b"plain")),
+                (4, b"<< /Length 3 >>\nstream\r\nabc\r\nendstream"),
+            ],
+            "",
+        );
+        let document = read(&data);
+        let streams: Vec<(&[u8], Vec<&str>)> = document
+            .objects
+            .iter()
+            .map(|object| {
+                let stream = object.stream.as_ref().unwrap();
+                (
+                    &data[stream.start..stream.end],
+                    stream.filters.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            streams,
+            [
+                (&b"\x00\x01 % binary ( data"[..], vec!["/FlateDecode"]),
+                (&b"x"[..], vec!["/ASCII85Decode", "/FlateDecode"]),
+                (&b"plain"[..], vec![]),
+                (&b"abc"[..], vec![]),
+            ]
+        );
+        assert_eq!(read(&pdf(&[(1, CATALOG)], "")).objects[0].stream, None);
+    }
+
+    #[test]
+    fn objects_with_a_uri_are_found() {
+        let data = pdf(
+            &[
+                (1, CATALOG),
+                (4, b"<< /Type /Action /S /URI /URI (http://example.test/a) >>"),
+                (5, b"<< /A << /S /URI /URI (http://example.test/b) >> /Next << /URI (http://example.test/c) >> >>"),
+                // The value of /S alone, a key without a value and a name inside text are not URIs
+                (6, b"<< /S /URI >>"),
+                (7, b"<< /Other 1 /URI >>"),
+                (8, b"<< /Note (see /URI \\) /URI here) >>"),
+            ],
+            "",
+        );
+        let findings = examine(&data);
+        assert_eq!(findings.uri_objects, [4, 5]);
+        assert_eq!(findings.uris, 3);
+        let texts: Vec<&String> = findings.uri_object_text.keys().collect();
+        assert_eq!(texts, ["4", "5"]);
+        assert!(findings.uri_object_text["4"].starts_with("4 0 obj\n<< /Type /Action"));
+        assert!(findings.uri_object_text["4"].ends_with("endobj"));
+    }
+
+    #[test]
+    fn object_streams_are_decoded_and_searched() {
+        let (content, first) = object_stream(&[
+            (
+                10,
+                "<< /Type /Action /S /URI /URI (http://example.test/inside) >>",
+            ),
+            (11, "<< /S /JavaScript /JS (app.alert\\(1\\)) >>"),
+            (12, "<< /A << /URI (http://example.test/second) >> >>"),
+        ]);
+        let dictionary = format!("/Type /ObjStm /N 3 /First {first} /Filter /ASCIIHexDecode");
+        let data = pdf(
+            &[
+                (1, CATALOG),
+                (5, &stream(&dictionary, &hex(&content))),
+                (6, b"<< /URI (http://example.test/outside) >>"),
+            ],
+            "",
+        );
+        let findings = examine(&data);
+        assert_eq!(findings.object_streams, [5]);
+        assert_eq!(findings.uri_objects, [6, 10, 12]);
+        assert_eq!(findings.uris, 3);
+        assert!(findings
+            .decoded_text
+            .contains("/S /JavaScript /JS (app.alert"));
+        assert_eq!(
+            findings.uri_object_text["10"],
+            "<< /Type /Action /S /URI /URI (http://example.test/inside) >>\n"
+        );
+        assert_eq!(findings.notes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn what_cannot_be_decoded_is_noted() {
+        let data = pdf(
+            &[
+                (
+                    5,
+                    &stream(
+                        "/Type /ObjStm /N 1 /First 4 /Filter /FlateDecode",
+                        b"not zlib",
+                    ),
+                ),
+                (
+                    6,
+                    &stream("/Type /ObjStm /N 1 /First 4 /Filter /DCTDecode", b"picture"),
+                ),
+                (7, b"<< /Type /ObjStm >>"),
+                (8, &stream("/Type /ObjStm", b"1 0 null")),
+            ],
+            "",
+        );
+        let findings = examine(&data);
+        assert_eq!(findings.object_streams, [5, 6, 7, 8]);
+        assert_eq!(findings.notes.len(), 4, "{:?}", findings.notes);
+        assert!(
+            findings.notes[0].contains("object stream 5")
+                && findings.notes[0].contains("/FlateDecode")
+        );
+        assert!(findings.notes[1].contains("/DCTDecode"));
+        assert!(findings.notes[2].contains("has no stream"));
+        assert!(findings.notes[3].contains("does not say what it holds"));
+    }
+
+    #[test]
+    fn a_wrong_index_of_an_object_stream_does_no_harm() {
+        for dictionary in ["/N 99 /First 4", "/N 1 /First 9999", "/N 2 /First 8"] {
+            let data = pdf(
+                &[(
+                    5,
+                    &stream(
+                        &format!("/Type /ObjStm {dictionary}"),
+                        b"1 0 2 999 << /URI (x) >>",
+                    ),
+                )],
+                "",
+            );
+            let findings = examine(&data);
+            assert_eq!(findings.object_streams, [5], "{dictionary}");
+        }
+    }
+
+    #[test]
+    fn a_comment_takes_its_line_and_names_join_their_slash() {
+        let data = b"1 0 obj\n<< /A 1 % 2 0 R in a comment\n/B 3 0 R /C/D >>\nendobj\n";
+        let document = read(data);
+        assert_eq!(document.objects[0].references, [(3, 0)]);
+        assert_eq!(plain_name(b"/A#42C"), "/ABC");
+        assert_eq!(plain_name(b"/A#4"), "/A#4");
+        assert_eq!(plain_name(b"/A#zz"), "/A#zz");
+    }
+}
