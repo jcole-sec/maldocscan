@@ -6,6 +6,7 @@
 //! trusting the cross-reference table, which a file that was made to mislead may have wrong.
 
 use crate::filters;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The most bytes that one decoded stream may have.
@@ -484,6 +485,8 @@ pub struct Findings {
     pub uri_object_text: BTreeMap<String, String>,
     /// The decoded content of the object streams, as text to search in.
     pub decoded_text: String,
+    /// What the file says about its encryption, if it is encrypted.
+    pub encryption: Option<Encryption>,
     /// What could not be read, and why.
     pub notes: Vec<String>,
 }
@@ -532,10 +535,99 @@ fn held_objects(decoded: &[u8], count: usize, first: usize) -> Vec<(i64, &[u8])>
     held
 }
 
+/// What a file says about its encryption. A value that the file does not give is left out.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Encryption {
+    /// `/Filter`: the security handler, usually `/Standard`.
+    pub filter: Option<String>,
+    /// `/V`: the version of the algorithm.
+    pub version: Option<i64>,
+    /// `/R`: the revision of the security handler.
+    pub revision: Option<i64>,
+    /// `/Length`: the length of the key in bits.
+    pub key_length: Option<i64>,
+    /// `/P`: the permission flags.
+    pub permissions: Option<i64>,
+}
+
+/// All tokens of the bytes that are not white space, with names joined to their slash.
+fn tokens_of(bytes: &[u8]) -> Vec<Token> {
+    let mut tokens = Tokens::new(bytes);
+    let mut all = Vec::new();
+    while let Some(token) = tokens.next_joined(false) {
+        all.push(token);
+    }
+    all
+}
+
+/// Reads the encryption dictionary, which is the outermost dictionary of the bytes.
+fn encryption_from(bytes: &[u8]) -> Encryption {
+    let tokens = tokens_of(bytes);
+    let value = |name: &str| value_of(bytes, &tokens, name).map(|at| tokens[at]);
+    let number = |name: &str| {
+        let token = value(name).filter(|token| token.class == Class::Regular)?;
+        std::str::from_utf8(token.text(bytes))
+            .ok()?
+            .parse::<i64>()
+            .ok()
+    };
+    Encryption {
+        filter: value("/Filter").and_then(|token| token.name(bytes)),
+        version: number("/V"),
+        revision: number("/R"),
+        key_length: number("/Length"),
+        permissions: number("/P"),
+    }
+}
+
+/// Finds the encryption dictionary. A trailer names it with `/Encrypt`, or the dictionary of a
+/// cross-reference stream does, as a reference to an object or as a dictionary in place.
+fn encryption(data: &[u8], document: &Document) -> Option<Encryption> {
+    let mut places = document.trailers.clone();
+    for object in &document.objects {
+        if object.kind.as_deref() == Some("/XRef") {
+            places.push((
+                object.start,
+                object
+                    .stream
+                    .as_ref()
+                    .map_or(object.end, |stream| stream.start),
+            ));
+        }
+    }
+    for (start, end) in places {
+        let bytes = &data[start..end];
+        let tokens = tokens_of(bytes);
+        let Some(at) = value_of(bytes, &tokens, "/Encrypt") else {
+            continue;
+        };
+        if tokens[at].is(Class::Delimiter, bytes, b"<<") {
+            return Some(encryption_from(&bytes[tokens[at].start..]));
+        }
+        // Of several objects with the number, the last is the one in use
+        let named = tokens[at].number(bytes).and_then(|number| {
+            document
+                .objects
+                .iter()
+                .rev()
+                .find(|object| object.number == number)
+        });
+        return Some(
+            named
+                .map(|object| encryption_from(&data[object.start..object.end]))
+                .unwrap_or_default(),
+        );
+    }
+    None
+}
+
 /// Looks at the objects of a file.
 pub fn examine(data: &[u8]) -> Findings {
     let document = read(data);
-    let mut findings = Findings::default();
+    let mut findings = Findings {
+        encryption: encryption(data, &document),
+        ..Findings::default()
+    };
 
     let mut referenced: BTreeSet<(u64, u64)> =
         document.trailer_references.iter().copied().collect();
@@ -602,11 +694,7 @@ pub fn examine(data: &[u8]) -> Findings {
             continue;
         };
         for (number, bytes) in held_objects(&decoded, count, first) {
-            let mut tokens = Tokens::new(bytes);
-            let mut content = Vec::new();
-            while let Some(token) = tokens.next_joined(false) {
-                content.push(token);
-            }
+            let content = tokens_of(bytes);
             let uris = uri_keys(bytes, &content);
             if uris > 0 {
                 findings.uris += uris as i64;
@@ -917,6 +1005,47 @@ mod tests {
             let findings = examine(&data);
             assert_eq!(findings.object_streams, [5], "{dictionary}");
         }
+    }
+
+    #[test]
+    fn the_encryption_dictionary_is_read() {
+        assert_eq!(examine(&pdf(&[(1, CATALOG)], "")).encryption, None);
+
+        let handler = b"<< /Filter /Standard /V 2 /R 3 /Length 128 /P -3904 /O <1122> /U <3344> >>";
+        let expected = Encryption {
+            filter: Some("/Standard".to_string()),
+            version: Some(2),
+            revision: Some(3),
+            key_length: Some(128),
+            permissions: Some(-3904),
+        };
+        let referred = pdf(&[(1, CATALOG), (5, handler)], "/Encrypt 5 0 R ");
+        assert_eq!(examine(&referred).encryption.as_ref(), Some(&expected));
+
+        let in_place = pdf(
+            &[(1, CATALOG)],
+            "/Encrypt << /Filter /Standard /V 2 /R 3 /Length 128 /P -3904 >> ",
+        );
+        assert_eq!(examine(&in_place).encryption.as_ref(), Some(&expected));
+
+        // A file without a table names it in the dictionary of its cross-reference stream
+        let mut data =
+            b"%PDF-1.5\n5 0 obj\n<< /Filter /Standard /V 5 /R 6 /Length 256 >>\nendobj\n".to_vec();
+        data.extend(b"9 0 obj\n<< /Type /XRef /Encrypt 5 0 R /Size 10 /Length 3 >>\nstream\nabc\nendstream\nendobj\n");
+        let found = examine(&data).encryption.unwrap();
+        assert_eq!(
+            (
+                found.version,
+                found.revision,
+                found.key_length,
+                found.permissions
+            ),
+            (Some(5), Some(6), Some(256), None)
+        );
+
+        // The object that is named may be missing
+        let missing = pdf(&[(1, CATALOG)], "/Encrypt 7 0 R ");
+        assert_eq!(examine(&missing).encryption, Some(Encryption::default()));
     }
 
     #[test]

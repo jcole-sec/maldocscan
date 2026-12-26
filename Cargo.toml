@@ -1,8 +1,8 @@
 [package]
 name = "pdf_malware_analyzer"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
-description = "Fast static PDF malware triage tool for REMnux workflows"
+description = "Fast static PDF malware triage tool that needs no other tools"
 license = "MIT"
 
 [dependencies]

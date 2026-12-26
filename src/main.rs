@@ -1,4 +1,4 @@
-//! Static PDF malware triage tool, tested on REMNUX
+//! Static PDF malware triage tool. It reads the files itself and runs no other program.
 
 use chrono::Utc;
 use clap::Parser;
@@ -7,16 +7,14 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use walkdir::WalkDir;
 
 mod filters;
 mod keywords;
 mod objects;
 
-// ── Constants ────────────────────────────────────────────────────────────────
+// ---- Constants ----
 
 const SUSPICIOUS_KEYWORDS: &[&str] = &[
     "/JS",
@@ -77,14 +75,7 @@ const SUSPICIOUS_FILTER_NAMES: &[&str] = &[
 
 const SUSPICIOUS_TLDS: &[&str] = &[".zip", ".top", ".xyz", ".click", ".work", ".rest", ".cfd"];
 
-// ── Types ────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct CmdResult {
-    stdout: String,
-    stderr: String,
-    returncode: Option<i32>,
-}
+// ---- Types ----
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FileMetadata {
@@ -140,6 +131,9 @@ struct Features {
     objstm_ids: Vec<i64>,
     uri_object_ids: Vec<i64>,
     uri_objects_dump: BTreeMap<String, String>,
+    /// What the file says about its encryption, if it is encrypted.
+    #[serde(default)]
+    encryption: Option<objects::Encryption>,
     /// What of the file could not be read, and why.
     #[serde(default)]
     analysis_notes: Vec<String>,
@@ -156,10 +150,8 @@ struct Triage {
 struct Report {
     generated_utc: String,
     metadata: FileMetadata,
-    tools: BTreeMap<String, Option<String>>,
     features: Features,
     triage: Triage,
-    commands: BTreeMap<String, CmdResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,7 +186,7 @@ struct BatchReport {
     files: Vec<BatchEntry>,
 }
 
-// ── CLI ──────────────────────────────────────────────────────────────────────
+// ---- CLI ----
 
 #[derive(Parser, Debug)]
 #[command(
@@ -221,9 +213,9 @@ struct Cli {
     #[arg(short, long, default_value = "pdf_analysis_reports")]
     output_dir: String,
 
-    /// Per-tool timeout seconds
-    #[arg(long, default_value_t = 45)]
-    timeout: u64,
+    /// No longer used: the program runs no other programs that could hang
+    #[arg(long, hide = true)]
+    timeout: Option<u64>,
 }
 
 fn default_worker_count() -> usize {
@@ -233,74 +225,7 @@ fn default_worker_count() -> usize {
     cpus.clamp(1, 8)
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
-
-fn run_cmd(args: &[&str], timeout_secs: u64, stdin_data: Option<&str>) -> CmdResult {
-    let result = Command::new(args[0])
-        .args(&args[1..])
-        .stdin(if stdin_data.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-
-    let child = match result {
-        Ok(c) => c,
-        Err(e) => {
-            return CmdResult {
-                stdout: String::new(),
-                stderr: format!("Failed to spawn: {}", e),
-                returncode: None,
-            };
-        }
-    };
-
-    if let Some(input) = stdin_data {
-        let mut child = child;
-        if let Some(ref mut child_stdin) = child.stdin {
-            let _ = child_stdin.write_all(input.as_bytes());
-        }
-        drop(child.stdin.take());
-
-        let output = match child.wait_with_output() {
-            Ok(o) => o,
-            Err(e) => {
-                return CmdResult {
-                    stdout: String::new(),
-                    stderr: format!("Wait failed: {}", e),
-                    returncode: None,
-                };
-            }
-        };
-
-        return CmdResult {
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-            returncode: output.status.code(),
-        };
-    }
-
-    let _ = timeout_secs;
-    let output = match child.wait_with_output() {
-        Ok(o) => o,
-        Err(e) => {
-            return CmdResult {
-                stdout: String::new(),
-                stderr: format!("Wait failed: {}", e),
-                returncode: None,
-            };
-        }
-    };
-
-    CmdResult {
-        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-        returncode: output.status.code(),
-    }
-}
+// ---- Helpers ----
 
 fn hex_digest(bytes: impl AsRef<[u8]>) -> String {
     bytes
@@ -341,33 +266,7 @@ fn file_metadata(path: &Path, data: &[u8]) -> FileMetadata {
     }
 }
 
-fn detect_tools() -> BTreeMap<String, Option<String>> {
-    let tool_names = ["qpdf"];
-    let mut tools = BTreeMap::new();
-    for name in &tool_names {
-        let found = which_tool(name);
-        tools.insert(name.to_string(), found);
-    }
-    tools
-}
-
-fn which_tool(name: &str) -> Option<String> {
-    let output = Command::new("which")
-        .arg(name)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if output.status.success() {
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !path.is_empty() {
-            return Some(path);
-        }
-    }
-    None
-}
-
-// ── Parsing Functions ────────────────────────────────────────────────────────
+// ---- Parsing Functions ----
 
 fn extract_urls(text: &str) -> Vec<String> {
     let re = Regex::new(r#"(?i)https?://[^\s\)\]>"']+"#).unwrap();
@@ -674,7 +573,7 @@ fn exploit_signal_summary(features: &Features) -> ExploitSignals {
     }
 }
 
-// ── Risk Scoring ─────────────────────────────────────────────────────────────
+// ---- Risk Scoring ----
 
 fn score_risk(features: &Features) -> Triage {
     let mut score: i64 = 0;
@@ -843,7 +742,7 @@ fn score_risk(features: &Features) -> Triage {
     }
 }
 
-// ── Report Writing ───────────────────────────────────────────────────────────
+// ---- Report Writing ----
 
 fn write_text_report(path: &Path, report: &Report) {
     let mut lines: Vec<String> = Vec::new();
@@ -860,13 +759,6 @@ fn write_text_report(path: &Path, report: &Report) {
         lines.push(format!("{}: {}", h, v));
     }
     lines.push(String::new());
-    lines.push("Tool Availability".into());
-    lines.push("---------------".into());
-    for (t, p) in &report.tools {
-        lines.push(format!("{}: {}", t, p.as_deref().unwrap_or("not found")));
-    }
-    lines.push(String::new());
-
     lines.push("Risk Assessment".into());
     lines.push("---------------".into());
     lines.push(format!("Severity: {}", report.triage.severity));
@@ -995,7 +887,39 @@ fn write_text_report(path: &Path, report: &Report) {
         lines.push(String::new());
     }
 
-    lines.push("Raw command output is available in JSON report under 'commands'.".into());
+    lines.push("Encryption".into());
+    lines.push("----------".into());
+    match &report.features.encryption {
+        None => lines.push("None".into()),
+        Some(encryption) => {
+            let number = |value: Option<i64>| {
+                value.map_or("not given".to_string(), |value| value.to_string())
+            };
+            lines.push(format!(
+                "handler: {}",
+                encryption.filter.as_deref().unwrap_or("not given")
+            ));
+            lines.push(format!(
+                "version={} revision={} key_length={} permissions={}",
+                number(encryption.version),
+                number(encryption.revision),
+                number(encryption.key_length),
+                number(encryption.permissions)
+            ));
+        }
+    }
+    lines.push(String::new());
+
+    if !report.features.analysis_notes.is_empty() {
+        lines.push("Notes".into());
+        lines.push("-----".into());
+        for note in &report.features.analysis_notes {
+            lines.push(format!("- {}", note));
+        }
+        lines.push(String::new());
+    }
+
+    lines.push("Full details are in the JSON report.".into());
     let _ = fs::write(path, lines.join("\n"));
 }
 
@@ -1045,29 +969,14 @@ fn write_batch_text_report(path: &Path, batch_report: &BatchReport) {
     let _ = fs::write(path, lines.join("\n"));
 }
 
-// ── Core Analysis ────────────────────────────────────────────────────────────
+// ---- Core Analysis ----
 
 /// The report on one PDF, and where it was saved as JSON and as text.
 type Analysis = Result<(Report, PathBuf, PathBuf), String>;
 
-fn analyze_pdf(
-    pdf_path: &Path,
-    out_dir: &Path,
-    timeout: u64,
-    tools: &BTreeMap<String, Option<String>>,
-) -> Analysis {
+fn analyze_pdf(pdf_path: &Path, out_dir: &Path) -> Analysis {
     let data = fs::read(pdf_path).map_err(|e| format!("cannot read the file: {e}"))?;
     let metadata = file_metadata(pdf_path, &data);
-    let mut commands: BTreeMap<String, CmdResult> = BTreeMap::new();
-    let pdf_str = pdf_path.to_string_lossy().to_string();
-
-    // qpdf encryption check
-    if tools.get("qpdf").and_then(|v| v.as_ref()).is_some() {
-        commands.insert(
-            "qpdf_show_encryption".into(),
-            run_cmd(&["qpdf", "--show-encryption", &pdf_str], timeout, None),
-        );
-    }
 
     // Names, words and entropy, counted in the bytes of the file
     let counted = keywords::count(&data);
@@ -1084,16 +993,16 @@ fn analyze_pdf(
     let uri_object_ids = found.uri_objects;
     let object_uri_count = found.uris;
     let uri_objects_dump = found.uri_object_text;
-    let analysis_notes = found.notes;
+    let encryption = found.encryption;
+    let mut analysis_notes = found.notes;
+    if encryption.is_some() {
+        analysis_notes
+            .push("the file is encrypted: its strings and streams were searched as they are, without decrypting them".to_string());
+    }
 
     // The text in which URLs, actions and keywords are searched: the decoded object streams and
     // the readable text of the file. The objects with a URI are in one of the two already
-    let mut combined_text: String = commands
-        .values()
-        .map(|v| format!("{}\n{}", v.stdout, v.stderr))
-        .collect::<Vec<_>>()
-        .join("\n");
-    combined_text.push('\n');
+    let mut combined_text = String::new();
     combined_text.push_str(&found.decoded_text);
     combined_text.push('\n');
     combined_text.push_str(&keywords::readable_text(&data, 6));
@@ -1159,6 +1068,7 @@ fn analyze_pdf(
         objstm_ids,
         uri_object_ids,
         uri_objects_dump,
+        encryption,
         analysis_notes,
     };
 
@@ -1168,10 +1078,8 @@ fn analyze_pdf(
     let report = Report {
         generated_utc: Utc::now().to_rfc3339(),
         metadata,
-        tools: tools.clone(),
         features,
         triage,
-        commands,
     };
 
     let stem = pdf_path
@@ -1189,7 +1097,7 @@ fn analyze_pdf(
     Ok((report, json_path, txt_path))
 }
 
-// ── Batch & Main ─────────────────────────────────────────────────────────────
+// ---- Batch & Main ----
 
 fn discover_pdfs(directory: &Path, recursive: bool) -> Vec<PathBuf> {
     if recursive {
@@ -1251,7 +1159,9 @@ fn main() {
         std::process::exit(2);
     }
 
-    let tools = detect_tools();
+    if cli.timeout.is_some() {
+        eprintln!("note: --timeout is no longer used, as the program runs no other programs");
+    }
 
     if let Some(ref batch_dir_str) = cli.batch_dir {
         let batch_dir = PathBuf::from(batch_dir_str)
@@ -1280,15 +1190,13 @@ fn main() {
             .build()
             .expect("Failed to build thread pool");
 
-        let timeout = cli.timeout;
         let out_dir_clone = out_dir.clone();
-        let tools_clone = tools.clone();
 
         let results: Vec<(PathBuf, Analysis)> = pool.install(|| {
             pdf_files
                 .par_iter()
                 .map(|pdf_path| {
-                    let result = analyze_pdf(pdf_path, &out_dir_clone, timeout, &tools_clone);
+                    let result = analyze_pdf(pdf_path, &out_dir_clone);
                     (pdf_path.clone(), result)
                 })
                 .collect()
@@ -1392,7 +1300,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    match analyze_pdf(&pdf_path, &out_dir, cli.timeout, &tools) {
+    match analyze_pdf(&pdf_path, &out_dir) {
         Ok((report, json_path, txt_path)) => {
             println!("Analysis complete: {}", pdf_path.display());
             println!(
