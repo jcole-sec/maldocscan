@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use walkdir::WalkDir;
 
+mod filters;
 mod keywords;
+mod objects;
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
@@ -138,6 +140,9 @@ struct Features {
     objstm_ids: Vec<i64>,
     uri_object_ids: Vec<i64>,
     uri_objects_dump: BTreeMap<String, String>,
+    /// What of the file could not be read, and why.
+    #[serde(default)]
+    analysis_notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,7 +342,7 @@ fn file_metadata(path: &Path, data: &[u8]) -> FileMetadata {
 }
 
 fn detect_tools() -> BTreeMap<String, Option<String>> {
-    let tool_names = ["pdf-parser.py", "peepdf", "qpdf"];
+    let tool_names = ["qpdf"];
     let mut tools = BTreeMap::new();
     for name in &tool_names {
         let found = which_tool(name);
@@ -363,56 +368,6 @@ fn which_tool(name: &str) -> Option<String> {
 }
 
 // ── Parsing Functions ────────────────────────────────────────────────────────
-
-fn parse_unreferenced_count(pdf_parser_stats: &str) -> i64 {
-    let re = Regex::new(r"Unreferenced indirect objects:\s*(.*)").unwrap();
-    if let Some(cap) = re.captures(pdf_parser_stats) {
-        let line = cap[1].trim();
-        if line.is_empty() {
-            return 0;
-        }
-        let ref_re = Regex::new(r"\b\d+\s+0\s+R\b").unwrap();
-        return ref_re.find_iter(line).count() as i64;
-    }
-    0
-}
-
-fn parse_object_stream_ids(pdf_parser_stats: &str) -> Vec<i64> {
-    let re = Regex::new(r"/ObjStm\s+\d+:\s*(.*)").unwrap();
-    if let Some(cap) = re.captures(pdf_parser_stats) {
-        return cap[1]
-            .split(',')
-            .filter_map(|s| s.trim().parse::<i64>().ok())
-            .collect();
-    }
-    vec![]
-}
-
-fn parse_uri_object_ids(peepdf_info: &str) -> Vec<i64> {
-    let re = Regex::new(r"Objects with URIs\s*\(\d+\):\s*\[([^\]]*)\]").unwrap();
-    if let Some(cap) = re.captures(peepdf_info) {
-        return cap[1]
-            .split(',')
-            .filter_map(|s| {
-                let t = s.trim();
-                if t.is_empty() {
-                    None
-                } else {
-                    t.parse::<i64>().ok()
-                }
-            })
-            .collect();
-    }
-    vec![]
-}
-
-fn parse_peepdf_uri_count(peepdf_info: &str) -> i64 {
-    let re = Regex::new(r"\bURIs:\s*(\d+)\b").unwrap();
-    if let Some(cap) = re.captures(peepdf_info) {
-        return cap[1].parse().unwrap_or(0);
-    }
-    0
-}
 
 fn extract_urls(text: &str) -> Vec<String> {
     let re = Regex::new(r#"(?i)https?://[^\s\)\]>"']+"#).unwrap();
@@ -1121,78 +1076,25 @@ fn analyze_pdf(
     let pdfid_meta_counts = counted.words;
     let entropy = counted.entropy;
 
-    // pdf-parser stats
-    let mut unreferenced_object_count: i64 = 0;
-    let mut objstm_ids: Vec<i64> = vec![];
-    if tools
-        .get("pdf-parser.py")
-        .and_then(|v| v.as_ref())
-        .is_some()
-    {
-        let stats_result = run_cmd(&["pdf-parser.py", "--stats", &pdf_str], timeout, None);
-        unreferenced_object_count = parse_unreferenced_count(&stats_result.stdout);
-        objstm_ids = parse_object_stream_ids(&stats_result.stdout);
-        commands.insert("pdf_parser_stats".into(), stats_result);
-    }
+    // The objects of the file: which nothing refers to, the object streams and what they hold,
+    // and the objects with a URI
+    let found = objects::examine(&data);
+    let unreferenced_object_count = found.unreferenced.len() as i64;
+    let objstm_ids = found.object_streams;
+    let uri_object_ids = found.uri_objects;
+    let object_uri_count = found.uris;
+    let uri_objects_dump = found.uri_object_text;
+    let analysis_notes = found.notes;
 
-    // Decompress object streams
-    if tools
-        .get("pdf-parser.py")
-        .and_then(|v| v.as_ref())
-        .is_some()
-    {
-        for oid in objstm_ids.iter().take(20) {
-            let key = format!("pdf_parser_objstm_{}", oid);
-            let oid_str = oid.to_string();
-            let result = run_cmd(
-                &["pdf-parser.py", "--object", &oid_str, "--filter", &pdf_str],
-                timeout,
-                None,
-            );
-            commands.insert(key, result);
-        }
-    }
-
-    // peepdf info
-    let mut uri_object_ids: Vec<i64> = vec![];
-    let mut peepdf_uri_count: i64 = 0;
-    if tools.get("peepdf").and_then(|v| v.as_ref()).is_some() {
-        let peepdf_result = run_cmd(&["peepdf", "-i", &pdf_str], timeout, Some("info\n"));
-        let peepdf_blob = format!("{}\n{}", peepdf_result.stdout, peepdf_result.stderr);
-        uri_object_ids = parse_uri_object_ids(&peepdf_blob);
-        peepdf_uri_count = parse_peepdf_uri_count(&peepdf_blob);
-        commands.insert("peepdf_info".into(), peepdf_result);
-    }
-
-    // URI-bearing object extraction
-    let mut uri_objects_dump: BTreeMap<String, String> = BTreeMap::new();
-    if tools
-        .get("pdf-parser.py")
-        .and_then(|v| v.as_ref())
-        .is_some()
-    {
-        for oid in uri_object_ids.iter().take(20) {
-            let key = format!("pdf_parser_object_{}", oid);
-            let oid_str = oid.to_string();
-            let result = run_cmd(
-                &["pdf-parser.py", "--object", &oid_str, &pdf_str],
-                timeout,
-                None,
-            );
-            let dump = format!("{}\n{}", result.stdout, result.stderr);
-            let dump_truncated: String = dump.chars().take(12000).collect();
-            uri_objects_dump.insert(oid.to_string(), dump_truncated);
-            commands.insert(key, result);
-        }
-    }
-
-    // URL extraction from all available outputs + strings fallback
+    // The text in which URLs, actions and keywords are searched: the decoded object streams and
+    // the readable text of the file. The objects with a URI are in one of the two already
     let mut combined_text: String = commands
         .values()
         .map(|v| format!("{}\n{}", v.stdout, v.stderr))
         .collect::<Vec<_>>()
         .join("\n");
-
+    combined_text.push('\n');
+    combined_text.push_str(&found.decoded_text);
     combined_text.push('\n');
     combined_text.push_str(&keywords::readable_text(&data, 6));
 
@@ -1225,7 +1127,7 @@ fn analyze_pdf(
 
     let combined_uri_count = *[
         pdfid_counts.get("/URI").copied().unwrap_or(0),
-        peepdf_uri_count,
+        object_uri_count,
         action_types.get("URI").copied().unwrap_or(0),
         uri_object_ids.len() as i64,
         urls.len() as i64,
@@ -1257,6 +1159,7 @@ fn analyze_pdf(
         objstm_ids,
         uri_object_ids,
         uri_objects_dump,
+        analysis_notes,
     };
 
     features.exploit_signals = exploit_signal_summary(&features);
