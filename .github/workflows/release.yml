@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  BIN_NAME: pdf_malware_analyzer
+  BIN_NAME: maldocscan
 
 jobs:
   build:
