@@ -189,10 +189,7 @@ struct BatchReport {
 // ---- CLI ----
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "pdf_malware_analyzer",
-    about = "Static PDF malware triage tool"
-)]
+#[command(name = "maldocscan", about = "Static PDF malware triage tool")]
 struct Cli {
     /// Path to suspect PDF
     pdf: Option<String>,

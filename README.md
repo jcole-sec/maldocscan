@@ -1,6 +1,8 @@
-# pdf_malware_analyzer
+# maldocscan
 
-Fast static PDF malware triage tool written in Rust.
+Fast static triage tool for malicious documents, written in Rust. Today it reads PDF files.
+
+Up to version 0.1.1 the program was named `pdf_malware_analyzer`.
 
 It is one program file that reads the PDF files itself, and builds on Linux, Windows and macOS. Nothing else has to be installed. Up to version 0.1.1 it ran `pdfid.py`, `pdf-parser.py`, `peepdf`, `qpdf` and `strings`, and so needed a system such as REMnux where those are installed.
 
@@ -50,7 +52,7 @@ flowchart LR
 
 ## Install
 
-The [releases](https://github.com/jcole-sec/pdf_malware_analyzer/releases/latest) have the program for Linux and Windows. For another system, or the newest state, build it:
+The [releases](https://github.com/jcole-sec/maldocscan/releases/latest) have the program for Linux and Windows. For another system, or the newest state, build it:
 
 ```bash
 cargo build --release
@@ -61,13 +63,13 @@ cargo build --release
 Single file:
 
 ```bash
-./target/release/pdf_malware_analyzer "suspect.pdf" -o ./reports
+./target/release/maldocscan "suspect.pdf" -o ./reports
 ```
 
 Batch:
 
 ```bash
-./target/release/pdf_malware_analyzer --batch-dir /path/to/pdfs --recursive --workers 4 -o ./reports
+./target/release/maldocscan --batch-dir /path/to/pdfs --recursive --workers 4 -o ./reports
 ```
 
 Options:

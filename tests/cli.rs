@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 fn analyzer() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_pdf_malware_analyzer"))
+    Command::new(env!("CARGO_BIN_EXE_maldocscan"))
 }
 
 /// An empty folder for one test.

@@ -1,5 +1,5 @@
 [package]
-name = "pdf_malware_analyzer"
+name = "maldocscan"
 version = "0.2.0"
 edition = "2021"
 description = "Fast static PDF malware triage tool that needs no other tools"
