@@ -71,9 +71,7 @@ const SUSPICIOUS_FILTER_NAMES: &[&str] = &[
     "/Crypt",
 ];
 
-const SUSPICIOUS_TLDS: &[&str] = &[
-    ".zip", ".top", ".xyz", ".click", ".work", ".rest", ".cfd",
-];
+const SUSPICIOUS_TLDS: &[&str] = &[".zip", ".top", ".xyz", ".click", ".work", ".rest", ".cfd"];
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -189,7 +187,10 @@ struct BatchReport {
 // ── CLI ──────────────────────────────────────────────────────────────────────
 
 #[derive(Parser, Debug)]
-#[command(name = "pdf_malware_analyzer", about = "Static PDF malware triage tool")]
+#[command(
+    name = "pdf_malware_analyzer",
+    about = "Static PDF malware triage tool"
+)]
 struct Cli {
     /// Path to suspect PDF
     pdf: Option<String>,
@@ -219,7 +220,7 @@ fn default_worker_count() -> usize {
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2);
-    cpus.min(8).max(1)
+    cpus.clamp(1, 8)
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -569,7 +570,8 @@ fn assess_url_risks(u: &str) -> Vec<String> {
     }
 
     // Long token in path or query
-    let path_and_query = format!("{}?{}", parsed.path(), parsed.query().unwrap_or("")).to_lowercase();
+    let path_and_query =
+        format!("{}?{}", parsed.path(), parsed.query().unwrap_or("")).to_lowercase();
     let long_token_re = Regex::new(r"[a-z0-9_-]{24,}").unwrap();
     if long_token_re.is_match(&path_and_query) {
         risks.insert("long_token_in_path_or_query".to_string());
@@ -601,7 +603,12 @@ fn parse_suspicious_filter_chains(combined_text: &str) -> Vec<FilterChainEntry> 
         if filters.len() < 2 {
             continue;
         }
-        let mut unique: Vec<String> = filters.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+        let mut unique: Vec<String> = filters
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         unique.sort();
         let suspicious = unique.iter().any(|f| filter_set.contains(f.as_str()));
         if suspicious {
@@ -619,8 +626,12 @@ fn parse_action_dictionary_anomalies(combined_text: &str) -> Vec<String> {
     let mut anomalies = BTreeSet::new();
 
     // /Type /Action without /S /SomeAction
-    if Regex::new(r"/Type\s*/Action").unwrap().is_match(combined_text)
-        && !Regex::new(r"/S\s*/[A-Za-z]+").unwrap().is_match(combined_text)
+    if Regex::new(r"/Type\s*/Action")
+        .unwrap()
+        .is_match(combined_text)
+        && !Regex::new(r"/S\s*/[A-Za-z]+")
+            .unwrap()
+            .is_match(combined_text)
     {
         anomalies.insert("action_dictionary_without_S_key".to_string());
     }
@@ -633,15 +644,21 @@ fn parse_action_dictionary_anomalies(combined_text: &str) -> Vec<String> {
     }
 
     // /SubmitForm to remote URL
-    if Regex::new(r"/S\s*/SubmitForm").unwrap().is_match(combined_text)
-        && Regex::new(r"(?i)/F\s*\(https?://").unwrap().is_match(combined_text)
+    if Regex::new(r"/S\s*/SubmitForm")
+        .unwrap()
+        .is_match(combined_text)
+        && Regex::new(r"(?i)/F\s*\(https?://")
+            .unwrap()
+            .is_match(combined_text)
     {
         anomalies.insert("submitform_to_remote_url".to_string());
     }
 
     // /GoToR to remote URL
     if Regex::new(r"/S\s*/GoToR").unwrap().is_match(combined_text)
-        && Regex::new(r"(?i)/F\s*\(https?://").unwrap().is_match(combined_text)
+        && Regex::new(r"(?i)/F\s*\(https?://")
+            .unwrap()
+            .is_match(combined_text)
     {
         anomalies.insert("gotor_action_to_remote_url".to_string());
     }
@@ -761,7 +778,11 @@ fn score_risk(features: &Features) -> Triage {
         ("/AA", 3, "Additional actions present"),
         ("/Launch", 6, "Launch action present"),
         ("/EmbeddedFile", 4, "Embedded file present"),
-        ("/JBIG2Decode", 4, "JBIG2 decode present (historically abused)"),
+        (
+            "/JBIG2Decode",
+            4,
+            "JBIG2 decode present (historically abused)",
+        ),
         ("/RichMedia", 3, "Rich media present"),
         ("/XFA", 2, "XFA present"),
     ];
@@ -931,11 +952,7 @@ fn write_text_report(path: &Path, report: &Report) {
     lines.push("Tool Availability".into());
     lines.push("---------------".into());
     for (t, p) in &report.tools {
-        lines.push(format!(
-            "{}: {}",
-            t,
-            p.as_deref().unwrap_or("not found")
-        ));
+        lines.push(format!("{}: {}", t, p.as_deref().unwrap_or("not found")));
     }
     lines.push(String::new());
 
@@ -1046,12 +1063,7 @@ fn write_text_report(path: &Path, report: &Report) {
         lines.push("PDFiD Keyword Counts".into());
         lines.push("-------------------".into());
         for key in SUSPICIOUS_KEYWORDS {
-            let val = report
-                .features
-                .pdfid_counts
-                .get(*key)
-                .copied()
-                .unwrap_or(0);
+            let val = report.features.pdfid_counts.get(*key).copied().unwrap_or(0);
             lines.push(format!("{}: {}", key, val));
         }
         lines.push(String::new());
@@ -1118,12 +1130,15 @@ fn write_batch_text_report(path: &Path, batch_report: &BatchReport) {
 
 // ── Core Analysis ────────────────────────────────────────────────────────────
 
+/// The report on one PDF, and where it was saved as JSON and as text.
+type Analysis = Result<(Report, PathBuf, PathBuf), String>;
+
 fn analyze_pdf(
     pdf_path: &Path,
     out_dir: &Path,
     timeout: u64,
     tools: &BTreeMap<String, Option<String>>,
-) -> Result<(Report, PathBuf, PathBuf), String> {
+) -> Analysis {
     let metadata = file_metadata(pdf_path);
     let mut commands: BTreeMap<String, CmdResult> = BTreeMap::new();
     let pdf_str = pdf_path.to_string_lossy().to_string();
@@ -1419,17 +1434,15 @@ fn main() {
         let out_dir_clone = out_dir.clone();
         let tools_clone = tools.clone();
 
-        let results: Vec<(PathBuf, Result<(Report, PathBuf, PathBuf), String>)> =
-            pool.install(|| {
-                pdf_files
-                    .par_iter()
-                    .map(|pdf_path| {
-                        let result =
-                            analyze_pdf(pdf_path, &out_dir_clone, timeout, &tools_clone);
-                        (pdf_path.clone(), result)
-                    })
-                    .collect()
-            });
+        let results: Vec<(PathBuf, Analysis)> = pool.install(|| {
+            pdf_files
+                .par_iter()
+                .map(|pdf_path| {
+                    let result = analyze_pdf(pdf_path, &out_dir_clone, timeout, &tools_clone);
+                    (pdf_path.clone(), result)
+                })
+                .collect()
+        });
 
         let mut severity_counts: BTreeMap<String, usize> = BTreeMap::new();
         for sev in &["high", "medium", "low", "informational", "unknown"] {
