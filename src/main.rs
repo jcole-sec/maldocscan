@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use walkdir::WalkDir;
 
+mod keywords;
+
 // ── Constants ────────────────────────────────────────────────────────────────
 
 const SUSPICIOUS_KEYWORDS: &[&str] = &[
@@ -117,6 +119,9 @@ struct FilterChainEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Features {
     pdfid_counts: BTreeMap<String, i64>,
+    /// How many of the counted names were written with #xx codes to hide them.
+    #[serde(default)]
+    pdfid_hidden_counts: BTreeMap<String, i64>,
     pdfid_meta_counts: BTreeMap<String, i64>,
     entropy: BTreeMap<String, f64>,
     urls: Vec<String>,
@@ -318,12 +323,11 @@ fn sha256_digest(data: &[u8]) -> String {
     hex_digest(sha2::Sha256::digest(data))
 }
 
-fn file_metadata(path: &Path) -> FileMetadata {
-    let data = fs::read(path).unwrap_or_default();
+fn file_metadata(path: &Path, data: &[u8]) -> FileMetadata {
     let mut hashes = BTreeMap::new();
-    hashes.insert("md5".into(), md5_digest(&data));
-    hashes.insert("sha1".into(), sha1_digest(&data));
-    hashes.insert("sha256".into(), sha256_digest(&data));
+    hashes.insert("md5".into(), md5_digest(data));
+    hashes.insert("sha1".into(), sha1_digest(data));
+    hashes.insert("sha256".into(), sha256_digest(data));
 
     FileMetadata {
         path: path.to_string_lossy().to_string(),
@@ -333,7 +337,7 @@ fn file_metadata(path: &Path) -> FileMetadata {
 }
 
 fn detect_tools() -> BTreeMap<String, Option<String>> {
-    let tool_names = ["pdfid.py", "pdf-parser.py", "peepdf", "qpdf", "strings"];
+    let tool_names = ["pdf-parser.py", "peepdf", "qpdf"];
     let mut tools = BTreeMap::new();
     for name in &tool_names {
         let found = which_tool(name);
@@ -359,53 +363,6 @@ fn which_tool(name: &str) -> Option<String> {
 }
 
 // ── Parsing Functions ────────────────────────────────────────────────────────
-
-fn parse_pdfid_counts(pdfid_out: &str) -> BTreeMap<String, i64> {
-    let mut counts = BTreeMap::new();
-    let re = Regex::new(r"(?m)^\s*(/[A-Za-z0-9>^]+)\s+(\d+)\s*$").unwrap();
-    for cap in re.captures_iter(pdfid_out) {
-        let key = cap[1].to_string();
-        let val: i64 = cap[2].parse().unwrap_or(0);
-        counts.insert(key, val);
-    }
-    counts
-}
-
-fn parse_pdfid_meta_counts(pdfid_out: &str) -> BTreeMap<String, i64> {
-    let mut counts = BTreeMap::new();
-    let keys = ["obj", "stream", "xref", "trailer", "startxref", "%%EOF"];
-    for key in &keys {
-        let escaped = regex::escape(key);
-        let pattern = format!(r"(?m)^\s*{}\s+(\d+)\s*$", escaped);
-        let re = Regex::new(&pattern).unwrap();
-        if let Some(cap) = re.captures(pdfid_out) {
-            let val: i64 = cap[1].parse().unwrap_or(0);
-            counts.insert(key.to_string(), val);
-        }
-    }
-    counts
-}
-
-fn parse_entropy(pdfid_e_output: &str) -> BTreeMap<String, f64> {
-    let mut out = BTreeMap::new();
-    let patterns: &[(&str, &str)] = &[
-        ("total", r"Total entropy:\s+([0-9]+\.[0-9]+)"),
-        ("streams", r"Entropy inside streams:\s+([0-9]+\.[0-9]+)"),
-        (
-            "outside_streams",
-            r"Entropy outside streams:\s+([0-9]+\.[0-9]+)",
-        ),
-    ];
-    for (key, pat) in patterns {
-        let re = Regex::new(pat).unwrap();
-        if let Some(cap) = re.captures(pdfid_e_output) {
-            if let Ok(val) = cap[1].parse::<f64>() {
-                out.insert(key.to_string(), val);
-            }
-        }
-    }
-    out
-}
 
 fn parse_unreferenced_count(pdf_parser_stats: &str) -> i64 {
     let re = Regex::new(r"Unreferenced indirect objects:\s*(.*)").unwrap();
@@ -666,8 +623,7 @@ fn parse_action_dictionary_anomalies(combined_text: &str) -> Vec<String> {
     anomalies.into_iter().collect()
 }
 
-fn analyze_raw_pdf_structure(path: &Path) -> RawStructure {
-    let data = fs::read(path).unwrap_or_default();
+fn analyze_raw_pdf_structure(data: &[u8]) -> RawStructure {
     // Use lossy conversion to preserve byte positions while enabling regex scans
     let text = data.iter().map(|&b| b as char).collect::<String>();
 
@@ -1060,11 +1016,17 @@ fn write_text_report(path: &Path, report: &Report) {
     lines.push(String::new());
 
     if !report.features.pdfid_counts.is_empty() {
-        lines.push("PDFiD Keyword Counts".into());
-        lines.push("-------------------".into());
+        lines.push("Keyword Counts".into());
+        lines.push("--------------".into());
         for key in SUSPICIOUS_KEYWORDS {
             let val = report.features.pdfid_counts.get(*key).copied().unwrap_or(0);
-            lines.push(format!("{}: {}", key, val));
+            match report.features.pdfid_hidden_counts.get(*key) {
+                Some(hidden) => lines.push(format!(
+                    "{}: {} ({} hidden with #xx codes)",
+                    key, val, hidden
+                )),
+                None => lines.push(format!("{}: {}", key, val)),
+            }
         }
         lines.push(String::new());
     }
@@ -1139,7 +1101,8 @@ fn analyze_pdf(
     timeout: u64,
     tools: &BTreeMap<String, Option<String>>,
 ) -> Analysis {
-    let metadata = file_metadata(pdf_path);
+    let data = fs::read(pdf_path).map_err(|e| format!("cannot read the file: {e}"))?;
+    let metadata = file_metadata(pdf_path, &data);
     let mut commands: BTreeMap<String, CmdResult> = BTreeMap::new();
     let pdf_str = pdf_path.to_string_lossy().to_string();
 
@@ -1151,25 +1114,12 @@ fn analyze_pdf(
         );
     }
 
-    // pdfid quick + entropy
-    let mut pdfid_counts = BTreeMap::new();
-    let mut entropy = BTreeMap::new();
-    if tools.get("pdfid.py").and_then(|v| v.as_ref()).is_some() {
-        let pdfid_result = run_cmd(&["pdfid.py", &pdf_str], timeout, None);
-        pdfid_counts = parse_pdfid_counts(&pdfid_result.stdout);
-        commands.insert("pdfid".into(), pdfid_result);
-
-        let pdfid_e_result = run_cmd(&["pdfid.py", "-e", &pdf_str], timeout, None);
-        entropy = parse_entropy(&pdfid_e_result.stdout);
-        commands.insert("pdfid_entropy".into(), pdfid_e_result);
-    }
-
-    let pdfid_meta_counts = parse_pdfid_meta_counts(
-        commands
-            .get("pdfid")
-            .map(|c| c.stdout.as_str())
-            .unwrap_or(""),
-    );
+    // Names, words and entropy, counted in the bytes of the file
+    let counted = keywords::count(&data);
+    let pdfid_counts = counted.names;
+    let pdfid_hidden_counts = counted.hidden_names;
+    let pdfid_meta_counts = counted.words;
+    let entropy = counted.entropy;
 
     // pdf-parser stats
     let mut unreferenced_object_count: i64 = 0;
@@ -1243,12 +1193,8 @@ fn analyze_pdf(
         .collect::<Vec<_>>()
         .join("\n");
 
-    if tools.get("strings").and_then(|v| v.as_ref()).is_some() {
-        let strings_result = run_cmd(&["strings", "-n", "6", &pdf_str], timeout, None);
-        combined_text.push('\n');
-        combined_text.push_str(&strings_result.stdout);
-        commands.insert("strings".into(), strings_result);
-    }
+    combined_text.push('\n');
+    combined_text.push_str(&keywords::readable_text(&data, 6));
 
     let urls = extract_urls(&combined_text);
     let domains: Vec<String> = {
@@ -1275,7 +1221,7 @@ fn analyze_pdf(
         .collect();
     let suspicious_filter_chains = parse_suspicious_filter_chains(&combined_text);
     let action_dictionary_anomalies = parse_action_dictionary_anomalies(&combined_text);
-    let raw_structure = analyze_raw_pdf_structure(pdf_path);
+    let raw_structure = analyze_raw_pdf_structure(&data);
 
     let combined_uri_count = *[
         pdfid_counts.get("/URI").copied().unwrap_or(0),
@@ -1290,6 +1236,7 @@ fn analyze_pdf(
 
     let mut features = Features {
         pdfid_counts,
+        pdfid_hidden_counts,
         pdfid_meta_counts,
         entropy,
         urls,
