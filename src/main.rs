@@ -13,6 +13,7 @@ use walkdir::WalkDir;
 
 mod archive;
 mod cfb;
+mod crypt;
 mod document;
 mod filters;
 mod html;
@@ -465,6 +466,11 @@ struct Cli {
     /// Print the JSON report of a single file instead of the summary
     #[arg(long, default_value_t = false)]
     json: bool,
+
+    /// A password to try on encrypted Office files, next to the one that Excel tries by
+    /// itself. Can be given more than once
+    #[arg(long, value_name = "TEXT")]
+    password: Vec<String>,
 
     /// End with exit code 3 if a file is of this severity or above: low, medium or high
     #[arg(long, value_name = "SEVERITY", value_parser = ["low", "medium", "high"])]
@@ -1787,6 +1793,7 @@ fn main() {
     }
 
     document::KEEP_BYTES.store(cli.extract, std::sync::atomic::Ordering::Relaxed);
+    let _ = crypt::GIVEN.set(cli.password.clone());
 
     if cli.timeout.is_some() {
         eprintln!("note: --timeout is no longer used, as the program runs no other programs");
