@@ -219,3 +219,100 @@ fn wrong_use_is_refused() {
         text(&output)
     );
 }
+
+/// An RTF file with an embedded object of the given class, whose data is written as hex digits.
+fn rtf_with_object(class: &str, data: &[u8]) -> Vec<u8> {
+    let mut object = vec![1, 5, 0, 0, 2, 0, 0, 0];
+    object.extend(((class.len() + 1) as u32).to_le_bytes());
+    object.extend(class.bytes());
+    object.extend([0u8; 9]); // the end of the class name, no topic and no item
+    object.extend((data.len() as u32).to_le_bytes());
+    object.extend(data);
+    let digits: String = object.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{{\\rtf1\\ansi Text with http://198.51.100.7/login {{\\object\\objemb\\objupdate{{\\*\\objdata {digits}}}}}\\par}}").into_bytes()
+}
+
+#[test]
+fn an_rtf_file_is_known_by_its_content_and_analyzed() {
+    let folder = folder("rtf");
+    // The name says nothing: Word opens an RTF file that is named .doc
+    let file = folder.join("invoice.doc");
+    fs::write(&file, rtf_with_object("Equation.3", b"equation data")).unwrap();
+    let reports = folder.join("reports");
+
+    let output = analyzer()
+        .arg(&file)
+        .arg("-o")
+        .arg(&reports)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        text(&output).contains("Severity: high"),
+        "{}",
+        text(&output)
+    );
+
+    let report = json(&saved(&reports, ".json")[0]);
+    assert_eq!(report["file_type"], "rtf");
+    assert!(report.get("features").is_none());
+    let document = &report["document"];
+    let ids: Vec<&str> = document["indicators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|indicator| indicator["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["auto_update_object", "ole_object", "equation_editor"]);
+    assert_eq!(document["embedded"][0]["size"], 13);
+    assert_eq!(
+        document["urls"],
+        serde_json::json!(["http://198.51.100.7/login"])
+    );
+    assert_eq!(
+        document["url_risks"]["http://198.51.100.7/login"][0],
+        "credential_or_token_lure_terms"
+    );
+
+    let written = fs::read_to_string(&saved(&reports, ".txt")[0]).unwrap();
+    assert!(
+        written.contains("Type: rtf") && written.contains("equation_editor (found 1, weight 9)"),
+        "{written}"
+    );
+}
+
+#[test]
+fn a_folder_with_several_kinds_of_files_is_analyzed() {
+    let folder = folder("kinds");
+    fs::write(folder.join("a.pdf"), harmless()).unwrap();
+    fs::write(
+        folder.join("b.rtf"),
+        rtf_with_object("Package", b"not a package"),
+    )
+    .unwrap();
+    fs::write(folder.join("c.txt"), "left alone").unwrap();
+    let reports = folder.join("reports");
+
+    let output = analyzer()
+        .arg("--batch-dir")
+        .arg(&folder)
+        .arg("-o")
+        .arg(&reports)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let batch = json(
+        &saved(&reports, ".json")
+            .into_iter()
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("batch_")
+            })
+            .unwrap(),
+    );
+    assert_eq!(batch["summary"]["total_files"], 2);
+    assert_eq!(batch["files"][1]["relative_path"], "b.rtf");
+    assert_eq!(batch["files"][1]["url_count"], 1);
+}

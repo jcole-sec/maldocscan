@@ -1,0 +1,310 @@
+//! What is found in a document that is not a PDF.
+//!
+//! Every reader of a document format fills in the same structure: a list of indicators, each
+//! with a weight for the score, the files that are embedded in the document, and the text in
+//! which URLs are searched.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// How many pieces of evidence are kept for one indicator.
+const MOST_EVIDENCE: usize = 10;
+/// How many characters one piece of evidence may have.
+const LONGEST_EVIDENCE: usize = 200;
+
+/// One thing about a document that says something on its risk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Indicator {
+    /// A short fixed name, for example `auto_update_object`.
+    pub id: String,
+    pub description: String,
+    /// What it adds to the score, once, however often it was found.
+    pub weight: i64,
+    /// How often it was found.
+    pub count: i64,
+    /// Where or as what it was found, for the first few times.
+    pub evidence: Vec<String>,
+}
+
+/// A file or object that is embedded in a document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Embedded {
+    /// The name the document gives it, or where it is in the document.
+    pub name: String,
+    /// What its first bytes show it to be.
+    pub kind: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// What was found in one document.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DocumentFeatures {
+    pub indicators: Vec<Indicator>,
+    pub embedded: Vec<Embedded>,
+    pub urls: Vec<String>,
+    pub domains: Vec<String>,
+    pub url_risks: BTreeMap<String, Vec<String>>,
+    /// What of the file could not be read, and why.
+    pub analysis_notes: Vec<String>,
+    /// The text in which URLs are searched. It is not part of the report.
+    #[serde(skip)]
+    pub text: String,
+}
+
+impl DocumentFeatures {
+    /// Notes an indicator. Found again, it is counted and its evidence is added.
+    pub fn found(&mut self, id: &str, description: &str, weight: i64, evidence: &str) {
+        let evidence: String = evidence.chars().take(LONGEST_EVIDENCE).collect();
+        let at = match self
+            .indicators
+            .iter()
+            .position(|indicator| indicator.id == id)
+        {
+            Some(at) => at,
+            None => {
+                self.indicators.push(Indicator {
+                    id: id.to_string(),
+                    description: description.to_string(),
+                    weight,
+                    count: 0,
+                    evidence: Vec::new(),
+                });
+                self.indicators.len() - 1
+            }
+        };
+        let indicator = &mut self.indicators[at];
+        indicator.count += 1;
+        if !evidence.is_empty()
+            && indicator.evidence.len() < MOST_EVIDENCE
+            && !indicator.evidence.contains(&evidence)
+        {
+            indicator.evidence.push(evidence);
+        }
+    }
+
+    /// Whether an indicator was found.
+    #[cfg(test)]
+    pub fn has(&self, id: &str) -> bool {
+        self.indicators.iter().any(|indicator| indicator.id == id)
+    }
+
+    /// Notes an embedded file, and what kind of file makes it a risk.
+    pub fn embed(&mut self, name: &str, bytes: &[u8]) {
+        let kind = kind_of(bytes);
+        match kind {
+            "Windows program" | "Linux program" => {
+                self.found("embedded_program", "A program is embedded", 6, name)
+            }
+            "Windows shortcut" => self.found(
+                "embedded_shortcut",
+                "A Windows shortcut is embedded",
+                6,
+                name,
+            ),
+            "script" | "HTML application" => {
+                self.found("embedded_script", "A script is embedded", 5, name)
+            }
+            _ => {}
+        }
+        self.embedded.push(Embedded {
+            name: name.chars().take(LONGEST_EVIDENCE).collect(),
+            kind: kind.to_string(),
+            size: bytes.len() as u64,
+            sha256: crate::sha256_digest(bytes),
+        });
+    }
+
+    /// Adds bytes to the text in which URLs are searched: their readable text, both as single
+    /// bytes and as the two-byte characters that Windows programs write.
+    pub fn search(&mut self, bytes: &[u8]) {
+        self.text
+            .push_str(&crate::keywords::readable_text(bytes, 6));
+        self.text.push_str(&wide_text(bytes, 6));
+    }
+}
+
+/// The readable text that is written with two bytes for each character (UTF-16, low byte
+/// first): every run of at least `shortest` printable ASCII characters, one on each line.
+pub fn wide_text(data: &[u8], shortest: usize) -> String {
+    let mut text = String::new();
+    let mut run = String::new();
+    let mut at = 0;
+    while at < data.len() {
+        let printable = at + 1 < data.len()
+            && data[at + 1] == 0
+            && (data[at] == b'\t' || (0x20..0x7f).contains(&data[at]));
+        if printable {
+            run.push(data[at] as char);
+            at += 2;
+            continue;
+        }
+        if run.len() >= shortest {
+            text.push_str(&run);
+            text.push('\n');
+        }
+        run.clear();
+        at += 1;
+    }
+    if run.len() >= shortest {
+        text.push_str(&run);
+        text.push('\n');
+    }
+    text
+}
+
+/// What the first bytes of a file show it to be.
+pub fn kind_of(bytes: &[u8]) -> &'static str {
+    let start = &bytes[..bytes.len().min(512)];
+    let lower = String::from_utf8_lossy(start).to_ascii_lowercase();
+    let text = lower.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    if start.starts_with(b"MZ") {
+        "Windows program"
+    } else if start.starts_with(b"\x7fELF") {
+        "Linux program"
+    } else if start.starts_with(&[0x4c, 0, 0, 0, 0x01, 0x14, 0x02, 0]) {
+        "Windows shortcut"
+    } else if start.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) {
+        "OLE file"
+    } else if start.starts_with(b"PK\x03\x04") {
+        "ZIP file"
+    } else if start.starts_with(b"%PDF") {
+        "PDF"
+    } else if text.starts_with("{\\rt") {
+        "RTF"
+    } else if text.contains("<hta:application") {
+        "HTML application"
+    } else if [
+        "<script",
+        "<?xml",
+        "<html",
+        "<!doctype",
+        "<scriptlet",
+        "<job",
+    ]
+    .iter()
+    .any(|tag| text.starts_with(tag))
+    {
+        if text.contains("<script") || text.contains("<scriptlet") || text.contains("<job") {
+            "script"
+        } else {
+            "markup text"
+        }
+    } else if [
+        "wscript.",
+        "createobject(",
+        "powershell",
+        "cmd /c",
+        "cmd.exe",
+        "function ",
+        "sub ",
+        "dim ",
+        "var ",
+        "@echo off",
+        "#!/",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
+    {
+        "script"
+    } else if start.starts_with(&[0x89, b'P', b'N', b'G'])
+        || start.starts_with(&[0xff, 0xd8, 0xff])
+        || start.starts_with(b"GIF8")
+    {
+        "picture"
+    } else {
+        "unknown"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_indicator_found_again_is_counted_once_in_the_list() {
+        let mut features = DocumentFeatures::default();
+        features.found("thing", "A thing", 3, "first");
+        features.found("thing", "A thing", 3, "second");
+        features.found("thing", "A thing", 3, "first");
+        features.found("other", "Another", 1, "");
+        assert_eq!(features.indicators.len(), 2);
+        assert_eq!(
+            (features.indicators[0].count, features.indicators[0].weight),
+            (3, 3)
+        );
+        assert_eq!(features.indicators[0].evidence, ["first", "second"]);
+        assert!(features.indicators[1].evidence.is_empty());
+        assert!(features.has("thing") && !features.has("missing"));
+    }
+
+    #[test]
+    fn evidence_is_kept_short_and_few() {
+        let mut features = DocumentFeatures::default();
+        for number in 0..50 {
+            features.found("many", "Many", 1, &format!("{number}{}", "x".repeat(500)));
+        }
+        assert_eq!(features.indicators[0].count, 50);
+        assert_eq!(features.indicators[0].evidence.len(), MOST_EVIDENCE);
+        assert!(features.indicators[0]
+            .evidence
+            .iter()
+            .all(|evidence| evidence.len() == LONGEST_EVIDENCE));
+    }
+
+    #[test]
+    fn the_kind_of_a_file_is_told_from_its_start() {
+        assert_eq!(kind_of(b"MZ\x90\x00"), "Windows program");
+        assert_eq!(kind_of(b"\x7fELF\x02"), "Linux program");
+        assert_eq!(
+            kind_of(&[0x4c, 0, 0, 0, 0x01, 0x14, 0x02, 0, 0]),
+            "Windows shortcut"
+        );
+        assert_eq!(
+            kind_of(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
+            "OLE file"
+        );
+        assert_eq!(kind_of(b"PK\x03\x04rest"), "ZIP file");
+        assert_eq!(kind_of(b"%PDF-1.7"), "PDF");
+        assert_eq!(kind_of(b"{\\rtf1 text}"), "RTF");
+        assert_eq!(kind_of(b"<html><HTA:APPLICATION id=x>"), "HTML application");
+        assert_eq!(kind_of(b"<?XML version=\"1.0\"?><scriptlet>"), "script");
+        assert_eq!(kind_of(b"<html><body>hello"), "markup text");
+        assert_eq!(
+            kind_of(b"Set s = CreateObject(\"WScript.Shell\")"),
+            "script"
+        );
+        assert_eq!(kind_of(b"\x89PNG\r\n"), "picture");
+        assert_eq!(kind_of(b"plain words"), "unknown");
+        assert_eq!(kind_of(b""), "unknown");
+    }
+
+    #[test]
+    fn embedded_files_are_listed_and_risky_kinds_are_indicators() {
+        let mut features = DocumentFeatures::default();
+        features.embed("a.exe", b"MZ program");
+        features.embed("b.png", b"\x89PNG picture");
+        features.embed("c.vbs", b"CreateObject(\"WScript.Shell\").Run \"calc\"");
+        assert_eq!(features.embedded.len(), 3);
+        assert_eq!(features.embedded[0].kind, "Windows program");
+        assert_eq!(features.embedded[0].size, 10);
+        assert_eq!(features.embedded[0].sha256.len(), 64);
+        assert!(features.has("embedded_program") && features.has("embedded_script"));
+        assert_eq!(features.indicators.len(), 2);
+    }
+
+    #[test]
+    fn text_of_two_byte_characters_is_found() {
+        let wide: Vec<u8> = "http://example.test/x"
+            .bytes()
+            .flat_map(|byte| [byte, 0])
+            .collect();
+        let mut data = vec![0xff, 0x01, 0x02];
+        data.extend(&wide);
+        data.extend([0x01, 0x02, b'a', 0, b'b', 0, 0xff]);
+        assert_eq!(wide_text(&data, 6), "http://example.test/x\n");
+        let mut features = DocumentFeatures::default();
+        features.search(&data);
+        assert!(features.text.contains("http://example.test/x"));
+    }
+}

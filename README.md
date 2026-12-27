@@ -1,14 +1,15 @@
 # maldocscan
 
-Fast static triage tool for malicious documents, written in Rust. Today it reads PDF files.
+Fast static triage tool for malicious documents, written in Rust. It reads PDF and RTF files.
 
 Up to version 0.1.1 the program was named `pdf_malware_analyzer`.
 
-It is one program file that reads the PDF files itself, and builds on Linux, Windows and macOS. Nothing else has to be installed. Up to version 0.1.1 it ran `pdfid.py`, `pdf-parser.py`, `peepdf`, `qpdf` and `strings`, and so needed a system such as REMnux where those are installed.
+It is one program file that reads the files itself, and builds on Linux, Windows and macOS. Nothing else has to be installed. Up to version 0.1.1 it ran `pdfid.py`, `pdf-parser.py`, `peepdf`, `qpdf` and `strings`, and so needed a system such as REMnux where those are installed.
 
 ## What It Does
 
-- Scans PDF files for suspicious indicators and exploit-related patterns
+- Scans PDF and RTF files for suspicious indicators and exploit-related patterns
+- Tells the kind of a file from its content, whatever its name says
 - Produces risk scoring and severity (`informational`, `low`, `medium`, `high`)
 - Generates JSON and text reports
 - Supports single-file and parallel batch scanning
@@ -16,6 +17,8 @@ It is one program file that reads the PDF files itself, and builds on Linux, Win
 The files are only read. Nothing in them is run or opened in a viewer.
 
 ## How
+
+### PDF files
 
 ```mermaid
 flowchart LR
@@ -43,11 +46,26 @@ flowchart LR
 | Structure | Several `%%EOF` markers, data after the last one, `startxref` values outside the file |
 | Encryption | The security handler, version, revision, key length and permissions that the file states |
 
+### RTF files
+
+| What is examined | How |
+|---|---|
+| Embedded objects | The data of every `\objdata` group is read, also when its hex digits are mixed with control words, braces, line ends or raw `\bin` bytes to hide it. The class of the object and its size are reported |
+| Equation Editor | An object of the class `Equation`, or one that holds the class identifier of the Equation Editor, which the exploits of CVE-2017-11882 and CVE-2018-0802 use |
+| Link objects | `OLE2Link` objects, which load content from an address as the exploit of CVE-2017-0199 does, and objects that update by themselves (`\objupdate`) |
+| Packaged files | A file embedded with the Packager: its name, size, SHA-256 and what its first bytes show it to be (program, script, shortcut and others) |
+| Fields and templates | DDE fields, fields that include content from an address, and a template that is loaded from an address |
+| Structure | A header that is not `{\rtf1`, and data after the end of the document |
+| URLs | In the text and inside the objects, also as two-byte characters, with the same checks as for a PDF |
+
+Each of these is an indicator with a weight. The weights of the indicators that were found, and the URL checks, add up to the score.
+
 ## Limits
 
 - An encrypted file is not decrypted. Its names and structure are examined as they are, the report says that it is encrypted, and what is inside its strings and streams stays unseen
 - Of the streams, only object streams are decoded. JavaScript in another packed stream is seen as a `/JS` or `/JavaScript` name, but its text is not searched
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
+- In an RTF file, an embedded Office document is reported but not looked into
 - The score is a help for sorting files, not a verdict. A low score does not show that a file is harmless
 
 ## Install
@@ -76,8 +94,8 @@ Options:
 
 | Option | Meaning |
 |---|---|
-| `<PDF>` | Path to the suspect PDF |
-| `--batch-dir <DIR>` | Analyze every `.pdf` file in a folder |
+| `<FILE>` | Path to the suspect file |
+| `--batch-dir <DIR>` | Analyze every `.pdf` and `.rtf` file in a folder |
 | `--recursive` | With `--batch-dir`, also the folders below it |
 | `--workers <N>` | With `--batch-dir`, how many files are analyzed at the same time (default: the number of processors, at most 8) |
 | `-o, --output-dir <DIR>` | Where the reports are saved (default: `pdf_analysis_reports`) |
@@ -86,7 +104,11 @@ For each file a JSON report and a text report are saved, and for a batch also a 
 
 ## Report
 
-The JSON report has the hashes of the file (`metadata`), what was found (`features`) and the score with its reasons (`triage`). Some names in `features` come from the tools that earlier versions ran and are kept so that existing readers of the report still work:
+The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf` or `rtf`), what was found and the score with its reasons (`triage`).
+
+For an RTF file, what was found is in `document`: the `indicators` (each with `id`, `description`, `weight`, `count` and `evidence`), the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`.
+
+For a PDF, what was found is in `features`. Some names in `features` come from the tools that earlier versions ran and are kept so that existing readers of the report still work:
 
 | Field | Content |
 |---|---|
@@ -112,4 +134,4 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders). `tests/cli.rs` runs the program on PDFs that it puts together itself. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.

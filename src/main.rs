@@ -1,4 +1,5 @@
-//! Static PDF malware triage tool. It reads the files itself and runs no other program.
+//! Static triage tool for malicious documents. It reads the files itself and runs no other
+//! program.
 
 use chrono::Utc;
 use clap::Parser;
@@ -10,9 +11,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+mod document;
 mod filters;
 mod keywords;
 mod objects;
+mod rtf;
 
 // ---- Constants ----
 
@@ -150,8 +153,56 @@ struct Triage {
 struct Report {
     generated_utc: String,
     metadata: FileMetadata,
-    features: Features,
+    /// What kind of file it is: `pdf` or `rtf`.
+    #[serde(default = "pdf")]
+    file_type: String,
+    /// What was found in a PDF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    features: Option<Features>,
+    /// What was found in a document that is not a PDF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    document: Option<document::DocumentFeatures>,
     triage: Triage,
+}
+
+fn pdf() -> String {
+    "pdf".to_string()
+}
+
+impl Report {
+    fn url_count(&self) -> usize {
+        match (&self.features, &self.document) {
+            (Some(features), _) => features.urls.len(),
+            (None, Some(document)) => document.urls.len(),
+            (None, None) => 0,
+        }
+    }
+}
+
+/// The endings of the file names that are analyzed in a folder.
+const DOCUMENT_ENDINGS: &[&str] = &["pdf", "rtf"];
+
+/// The kinds of files that are read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FileKind {
+    Pdf,
+    Rtf,
+}
+
+/// Tells the kind of a file from its content, whatever its name says. A file that is none of
+/// the other kinds is read as a PDF, since a PDF may be damaged or start with other bytes.
+fn file_kind(data: &[u8]) -> FileKind {
+    let start = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data);
+    let start = &start[start
+        .iter()
+        .take(64)
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(0)..];
+    if start.starts_with(b"{\\rt") {
+        FileKind::Rtf
+    } else {
+        FileKind::Pdf
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,12 +240,16 @@ struct BatchReport {
 // ---- CLI ----
 
 #[derive(Parser, Debug)]
-#[command(name = "maldocscan", about = "Static PDF malware triage tool")]
+#[command(
+    name = "maldocscan",
+    about = "Static triage tool for malicious documents: PDF and RTF files"
+)]
 struct Cli {
-    /// Path to suspect PDF
+    /// Path to the suspect file
+    #[arg(value_name = "FILE")]
     pdf: Option<String>,
 
-    /// Directory containing PDFs to analyze in batch mode
+    /// Directory containing files to analyze in batch mode (those named .pdf or .rtf)
     #[arg(long)]
     batch_dir: Option<String>,
 
@@ -742,6 +797,9 @@ fn score_risk(features: &Features) -> Triage {
 // ---- Report Writing ----
 
 fn write_text_report(path: &Path, report: &Report) {
+    let Some(features) = &report.features else {
+        return write_document_text_report(path, report);
+    };
     let mut lines: Vec<String> = Vec::new();
     lines.push("PDF Malware Analysis Report".into());
     lines.push("=".repeat(28));
@@ -770,22 +828,22 @@ fn write_text_report(path: &Path, report: &Report) {
 
     lines.push("Indicators".into());
     lines.push("----------".into());
-    lines.push(format!("URLs ({}):", report.features.urls.len()));
-    for u in &report.features.urls {
+    lines.push(format!("URLs ({}):", features.urls.len()));
+    for u in &features.urls {
         lines.push(format!("- {}", u));
     }
-    lines.push(format!("Domains ({}):", report.features.domains.len()));
-    for d in &report.features.domains {
+    lines.push(format!("Domains ({}):", features.domains.len()));
+    for d in &features.domains {
         lines.push(format!("- {}", d));
     }
     lines.push(String::new());
 
     lines.push("Action Types".into());
     lines.push("------------".into());
-    if report.features.action_types.is_empty() {
+    if features.action_types.is_empty() {
         lines.push("None detected".into());
     } else {
-        for (action, count) in &report.features.action_types {
+        for (action, count) in &features.action_types {
             lines.push(format!("{}: {}", action, count));
         }
     }
@@ -793,10 +851,10 @@ fn write_text_report(path: &Path, report: &Report) {
 
     lines.push("Decoded Stream Keyword Hits".into());
     lines.push("--------------------------".into());
-    if report.features.decoded_stream_keyword_hits.is_empty() {
+    if features.decoded_stream_keyword_hits.is_empty() {
         lines.push("None detected".into());
     } else {
-        for (key, count) in &report.features.decoded_stream_keyword_hits {
+        for (key, count) in &features.decoded_stream_keyword_hits {
             lines.push(format!("{}: {}", key, count));
         }
     }
@@ -804,10 +862,10 @@ fn write_text_report(path: &Path, report: &Report) {
 
     lines.push("URL Risk Indicators".into());
     lines.push("-------------------".into());
-    if report.features.url_risks.is_empty() {
+    if features.url_risks.is_empty() {
         lines.push("None detected".into());
     } else {
-        for (url, risks) in &report.features.url_risks {
+        for (url, risks) in &features.url_risks {
             lines.push(url.clone());
             lines.push(format!("  risks: {}", risks.join(", ")));
         }
@@ -817,7 +875,7 @@ fn write_text_report(path: &Path, report: &Report) {
     lines.push("Exploit-Focused Checks".into());
     lines.push("----------------------".into());
 
-    let raw = &report.features.raw_structure;
+    let raw = &features.raw_structure;
     let anomalies_str = if raw.anomalies.is_empty() {
         "none".to_string()
     } else {
@@ -833,7 +891,7 @@ fn write_text_report(path: &Path, report: &Report) {
         raw.eof_count, raw.trailing_bytes_after_last_eof
     ));
 
-    let exploit = &report.features.exploit_signals;
+    let exploit = &features.exploit_signals;
     lines.push(format!(
         "objstm_density={} stream_count={}",
         exploit.objstm_density, exploit.stream_count
@@ -845,26 +903,26 @@ fn write_text_report(path: &Path, report: &Report) {
     };
     lines.push(format!("exploit_findings: {}", findings_str));
 
-    if !report.features.suspicious_filter_chains.is_empty() {
+    if !features.suspicious_filter_chains.is_empty() {
         lines.push(format!(
             "suspicious_filter_chains={}",
-            report.features.suspicious_filter_chains.len()
+            features.suspicious_filter_chains.len()
         ));
     }
-    if !report.features.action_dictionary_anomalies.is_empty() {
+    if !features.action_dictionary_anomalies.is_empty() {
         lines.push(format!(
             "action_dictionary_anomalies={}",
-            report.features.action_dictionary_anomalies.join(", ")
+            features.action_dictionary_anomalies.join(", ")
         ));
     }
     lines.push(String::new());
 
-    if !report.features.pdfid_counts.is_empty() {
+    if !features.pdfid_counts.is_empty() {
         lines.push("Keyword Counts".into());
         lines.push("--------------".into());
         for key in SUSPICIOUS_KEYWORDS {
-            let val = report.features.pdfid_counts.get(*key).copied().unwrap_or(0);
-            match report.features.pdfid_hidden_counts.get(*key) {
+            let val = features.pdfid_counts.get(*key).copied().unwrap_or(0);
+            match features.pdfid_hidden_counts.get(*key) {
                 Some(hidden) => lines.push(format!(
                     "{}: {} ({} hidden with #xx codes)",
                     key, val, hidden
@@ -875,10 +933,10 @@ fn write_text_report(path: &Path, report: &Report) {
         lines.push(String::new());
     }
 
-    if !report.features.entropy.is_empty() {
+    if !features.entropy.is_empty() {
         lines.push("Entropy".into());
         lines.push("-------".into());
-        for (k, v) in &report.features.entropy {
+        for (k, v) in &features.entropy {
             lines.push(format!("{}: {}", k, v));
         }
         lines.push(String::new());
@@ -886,7 +944,7 @@ fn write_text_report(path: &Path, report: &Report) {
 
     lines.push("Encryption".into());
     lines.push("----------".into());
-    match &report.features.encryption {
+    match &features.encryption {
         None => lines.push("None".into()),
         Some(encryption) => {
             let number = |value: Option<i64>| {
@@ -907,10 +965,10 @@ fn write_text_report(path: &Path, report: &Report) {
     }
     lines.push(String::new());
 
-    if !report.features.analysis_notes.is_empty() {
+    if !features.analysis_notes.is_empty() {
         lines.push("Notes".into());
         lines.push("-----".into());
-        for note in &report.features.analysis_notes {
+        for note in &features.analysis_notes {
             lines.push(format!("- {}", note));
         }
         lines.push(String::new());
@@ -918,6 +976,173 @@ fn write_text_report(path: &Path, report: &Report) {
 
     lines.push("Full details are in the JSON report.".into());
     let _ = fs::write(path, lines.join("\n"));
+}
+
+/// The text report on a document that is not a PDF.
+fn write_document_text_report(path: &Path, report: &Report) {
+    let Some(document) = &report.document else {
+        return;
+    };
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("Document Malware Analysis Report".into());
+    lines.push("=".repeat(32));
+    lines.push(String::new());
+    lines.push(format!("Generated UTC: {}", report.generated_utc));
+    lines.push(format!("Target: {}", report.metadata.path));
+    lines.push(format!("Type: {}", report.file_type));
+    lines.push(format!("Size: {} bytes", report.metadata.size_bytes));
+    lines.push(String::new());
+    lines.push("Hashes".into());
+    lines.push("------".into());
+    for (h, v) in &report.metadata.hashes {
+        lines.push(format!("{}: {}", h, v));
+    }
+    lines.push(String::new());
+
+    lines.push("Risk Assessment".into());
+    lines.push("---------------".into());
+    lines.push(format!("Severity: {}", report.triage.severity));
+    lines.push(format!("Score: {}", report.triage.score));
+    if !report.triage.reasons.is_empty() {
+        lines.push("Reasons:".into());
+        for r in &report.triage.reasons {
+            lines.push(format!("- {}", r));
+        }
+    }
+    lines.push(String::new());
+
+    lines.push("Indicators".into());
+    lines.push("----------".into());
+    if document.indicators.is_empty() {
+        lines.push("None detected".into());
+    }
+    for indicator in &document.indicators {
+        lines.push(format!(
+            "{} (found {}, weight {}): {}",
+            indicator.id, indicator.count, indicator.weight, indicator.description
+        ));
+        for evidence in &indicator.evidence {
+            lines.push(format!("  - {}", evidence));
+        }
+    }
+    lines.push(String::new());
+
+    lines.push(format!("Embedded Files ({})", document.embedded.len()));
+    lines.push("--------------".into());
+    for embedded in &document.embedded {
+        lines.push(format!(
+            "{}: {}, {} bytes, sha256 {}",
+            embedded.name, embedded.kind, embedded.size, embedded.sha256
+        ));
+    }
+    lines.push(String::new());
+
+    lines.push(format!("URLs ({}):", document.urls.len()));
+    for u in &document.urls {
+        lines.push(format!("- {}", u));
+    }
+    lines.push(format!("Domains ({}):", document.domains.len()));
+    for d in &document.domains {
+        lines.push(format!("- {}", d));
+    }
+    lines.push(String::new());
+
+    lines.push("URL Risk Indicators".into());
+    lines.push("-------------------".into());
+    if document.url_risks.is_empty() {
+        lines.push("None detected".into());
+    } else {
+        for (url, risks) in &document.url_risks {
+            lines.push(url.clone());
+            lines.push(format!("  risks: {}", risks.join(", ")));
+        }
+    }
+    lines.push(String::new());
+
+    if !document.analysis_notes.is_empty() {
+        lines.push("Notes".into());
+        lines.push("-----".into());
+        for note in &document.analysis_notes {
+            lines.push(format!("- {}", note));
+        }
+        lines.push(String::new());
+    }
+
+    lines.push("Full details are in the JSON report.".into());
+    let _ = fs::write(path, lines.join("\n"));
+}
+
+/// Finds the URLs in the text of a document and what is unusual about them.
+fn find_urls(document: &mut document::DocumentFeatures) {
+    // A URL ends where the markup of the document goes on, and a full stop or comma after it
+    // belongs to the sentence
+    let urls: BTreeSet<String> = extract_urls(&document.text)
+        .iter()
+        .map(|u| u.split(['\\', '{', '}', '<']).next().unwrap_or(u))
+        .map(|u| u.trim_end_matches(['.', ',', ';', ':']).to_string())
+        .filter(|u| domain_from_url(u).is_some())
+        .collect();
+    document.urls = urls.into_iter().collect();
+    let domains: BTreeSet<String> = document
+        .urls
+        .iter()
+        .filter_map(|u| domain_from_url(u))
+        .collect();
+    document.domains = domains.into_iter().collect();
+    document.url_risks = document
+        .urls
+        .iter()
+        .filter_map(|u| {
+            let risks = assess_url_risks(u);
+            (!risks.is_empty()).then(|| (u.clone(), risks))
+        })
+        .collect();
+}
+
+/// Scores a document that is not a PDF: each indicator adds its weight once, and URLs add as
+/// they do for a PDF.
+fn score_document(document: &document::DocumentFeatures) -> Triage {
+    let mut score: i64 = 0;
+    let mut reasons: Vec<String> = Vec::new();
+    for indicator in &document.indicators {
+        if indicator.weight > 0 {
+            score += indicator.weight;
+            reasons.push(match indicator.count {
+                1 => indicator.description.clone(),
+                count => format!("{} ({})", indicator.description, count),
+            });
+        }
+    }
+    for domain in &document.domains {
+        if looks_suspicious_domain(domain) {
+            score += 2;
+            reasons.push(format!("Suspicious domain pattern: {}", domain));
+        }
+    }
+    let risk_instances: usize = document.url_risks.values().map(|v| v.len()).sum();
+    if risk_instances > 0 {
+        score += (risk_instances as i64).min(6);
+        reasons.push(format!("URL risk indicators found ({})", risk_instances));
+    }
+    reasons.sort();
+    reasons.dedup();
+    Triage {
+        score,
+        severity: severity_of(score).to_string(),
+        reasons,
+    }
+}
+
+fn severity_of(score: i64) -> &'static str {
+    if score >= 10 {
+        "high"
+    } else if score >= 5 {
+        "medium"
+    } else if score >= 1 {
+        "low"
+    } else {
+        "informational"
+    }
 }
 
 fn write_batch_text_report(path: &Path, batch_report: &BatchReport) {
@@ -971,12 +1196,52 @@ fn write_batch_text_report(path: &Path, batch_report: &BatchReport) {
 /// The report on one PDF, and where it was saved as JSON and as text.
 type Analysis = Result<(Report, PathBuf, PathBuf), String>;
 
-fn analyze_pdf(pdf_path: &Path, out_dir: &Path) -> Analysis {
+fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
     let data = fs::read(pdf_path).map_err(|e| format!("cannot read the file: {e}"))?;
     let metadata = file_metadata(pdf_path, &data);
 
+    let (file_type, features, document, triage) = match file_kind(&data) {
+        FileKind::Pdf => {
+            let features = pdf_features(&data);
+            let triage = score_risk(&features);
+            ("pdf", Some(features), None, triage)
+        }
+        FileKind::Rtf => {
+            let mut document = rtf::examine(&data);
+            find_urls(&mut document);
+            let triage = score_document(&document);
+            ("rtf", None, Some(document), triage)
+        }
+    };
+
+    let report = Report {
+        generated_utc: Utc::now().to_rfc3339(),
+        metadata,
+        file_type: file_type.to_string(),
+        features,
+        document,
+        triage,
+    };
+
+    let stem = pdf_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let ts = Utc::now().format("%Y%m%d_%H%M%SZ").to_string();
+    let json_path = out_dir.join(format!("{}_analysis_{}.json", stem, ts));
+    let txt_path = out_dir.join(format!("{}_analysis_{}.txt", stem, ts));
+
+    let json_str = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+    fs::write(&json_path, json_str).map_err(|e| e.to_string())?;
+    write_text_report(&txt_path, &report);
+
+    Ok((report, json_path, txt_path))
+}
+
+/// Looks at a PDF.
+fn pdf_features(data: &[u8]) -> Features {
     // Names, words and entropy, counted in the bytes of the file
-    let counted = keywords::count(&data);
+    let counted = keywords::count(data);
     let pdfid_counts = counted.names;
     let pdfid_hidden_counts = counted.hidden_names;
     let pdfid_meta_counts = counted.words;
@@ -984,7 +1249,7 @@ fn analyze_pdf(pdf_path: &Path, out_dir: &Path) -> Analysis {
 
     // The objects of the file: which nothing refers to, the object streams and what they hold,
     // and the objects with a URI
-    let found = objects::examine(&data);
+    let found = objects::examine(data);
     let unreferenced_object_count = found.unreferenced.len() as i64;
     let objstm_ids = found.object_streams;
     let uri_object_ids = found.uri_objects;
@@ -1002,7 +1267,7 @@ fn analyze_pdf(pdf_path: &Path, out_dir: &Path) -> Analysis {
     let mut combined_text = String::new();
     combined_text.push_str(&found.decoded_text);
     combined_text.push('\n');
-    combined_text.push_str(&keywords::readable_text(&data, 6));
+    combined_text.push_str(&keywords::readable_text(data, 6));
 
     let urls = extract_urls(&combined_text);
     let domains: Vec<String> = {
@@ -1029,7 +1294,7 @@ fn analyze_pdf(pdf_path: &Path, out_dir: &Path) -> Analysis {
         .collect();
     let suspicious_filter_chains = parse_suspicious_filter_chains(&combined_text);
     let action_dictionary_anomalies = parse_action_dictionary_anomalies(&combined_text);
-    let raw_structure = analyze_raw_pdf_structure(&data);
+    let raw_structure = analyze_raw_pdf_structure(data);
 
     let combined_uri_count = *[
         pdfid_counts.get("/URI").copied().unwrap_or(0),
@@ -1070,28 +1335,7 @@ fn analyze_pdf(pdf_path: &Path, out_dir: &Path) -> Analysis {
     };
 
     features.exploit_signals = exploit_signal_summary(&features);
-    let triage = score_risk(&features);
-
-    let report = Report {
-        generated_utc: Utc::now().to_rfc3339(),
-        metadata,
-        features,
-        triage,
-    };
-
-    let stem = pdf_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "unknown".into());
-    let ts = Utc::now().format("%Y%m%d_%H%M%SZ").to_string();
-    let json_path = out_dir.join(format!("{}_analysis_{}.json", stem, ts));
-    let txt_path = out_dir.join(format!("{}_analysis_{}.txt", stem, ts));
-
-    let json_str = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-    fs::write(&json_path, json_str).map_err(|e| e.to_string())?;
-    write_text_report(&txt_path, &report);
-
-    Ok((report, json_path, txt_path))
+    features
 }
 
 // ---- Batch & Main ----
@@ -1105,7 +1349,11 @@ fn discover_pdfs(directory: &Path, recursive: bool) -> Vec<PathBuf> {
                 e.file_type().is_file()
                     && e.path()
                         .extension()
-                        .map(|ext| ext.eq_ignore_ascii_case("pdf"))
+                        .map(|ext| {
+                            DOCUMENT_ENDINGS
+                                .iter()
+                                .any(|ending| ext.eq_ignore_ascii_case(ending))
+                        })
                         .unwrap_or(false)
             })
             .map(|e| e.into_path())
@@ -1120,7 +1368,11 @@ fn discover_pdfs(directory: &Path, recursive: bool) -> Vec<PathBuf> {
                 if path.is_file()
                     && path
                         .extension()
-                        .map(|ext| ext.eq_ignore_ascii_case("pdf"))
+                        .map(|ext| {
+                            DOCUMENT_ENDINGS
+                                .iter()
+                                .any(|ending| ext.eq_ignore_ascii_case(ending))
+                        })
                         .unwrap_or(false)
                 {
                     result.push(path);
@@ -1193,7 +1445,7 @@ fn main() {
             pdf_files
                 .par_iter()
                 .map(|pdf_path| {
-                    let result = analyze_pdf(pdf_path, &out_dir_clone);
+                    let result = analyze_file(pdf_path, &out_dir_clone);
                     (pdf_path.clone(), result)
                 })
                 .collect()
@@ -1226,7 +1478,7 @@ fn main() {
                         relative_path: rel_path,
                         status: "ok".into(),
                         triage: Some(report.triage.clone()),
-                        url_count: Some(report.features.urls.len()),
+                        url_count: Some(report.url_count()),
                         json_report: Some(json_path.to_string_lossy().to_string()),
                         text_report: Some(txt_path.to_string_lossy().to_string()),
                         error: None,
@@ -1297,7 +1549,7 @@ fn main() {
         std::process::exit(2);
     }
 
-    match analyze_pdf(&pdf_path, &out_dir) {
+    match analyze_file(&pdf_path, &out_dir) {
         Ok((report, json_path, txt_path)) => {
             println!("Analysis complete: {}", pdf_path.display());
             println!(
