@@ -346,6 +346,10 @@ pub fn examine(features: &mut DocumentFeatures, within: &str, file: &cfb::File, 
             size: bytes.len() as u64,
             sha256: crate::sha256_digest(&bytes),
             source: cut,
+            bytes: match crate::document::KEEP_BYTES.load(std::sync::atomic::Ordering::Relaxed) {
+                true => bytes,
+                false => Vec::new(),
+            },
         });
     }
 }

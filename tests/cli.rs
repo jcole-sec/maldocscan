@@ -185,7 +185,7 @@ fn a_folder_is_analyzed_file_by_file() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", text(&output));
-    assert!(text(&output).contains("3 PDF(s)"), "{}", text(&output));
+    assert!(text(&output).contains("3 file(s)"), "{}", text(&output));
 }
 
 #[test]
@@ -403,6 +403,75 @@ fn an_office_file_is_known_by_its_content_and_analyzed() {
         "{}",
         text(&output)
     );
+}
+
+#[test]
+fn embedded_files_are_saved_when_asked_for() {
+    let folder = folder("extract");
+    let file = folder.join("order.docm");
+    fs::write(&file, word_with_macros()).unwrap();
+    let extracted = |reports: &Path| -> Vec<PathBuf> {
+        fs::read_dir(reports)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect()
+    };
+
+    // Not without the option
+    let plain = folder.join("plain");
+    let output = analyzer()
+        .arg(&file)
+        .arg("-o")
+        .arg(&plain)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(extracted(&plain).is_empty());
+    assert!(json(&saved(&plain, ".json")[0])
+        .get("extracted_to")
+        .is_none());
+
+    let reports = folder.join("reports");
+    let output = analyzer()
+        .arg(&file)
+        .arg("--extract")
+        .arg("-o")
+        .arg(&reports)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        text(&output).contains("Extracted files: "),
+        "{}",
+        text(&output)
+    );
+    let folders = extracted(&reports);
+    assert_eq!(folders.len(), 1);
+    let name = folders[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    assert!(name.starts_with("order_extracted_"), "{name}");
+    let report = json(&saved(&reports, ".json")[0]);
+    assert!(report["extracted_to"].as_str().unwrap().ends_with(&name));
+    assert!(report["document"]["embedded"][0].get("bytes").is_none());
+
+    // The file is saved under a name that says nothing of what it is, and listed in the index
+    let sha256 = report["document"]["embedded"][0]["sha256"]
+        .as_str()
+        .unwrap();
+    let saved_file = folders[0].join(format!("file_01_{}.bin", &sha256[..16]));
+    assert_eq!(fs::read(&saved_file).unwrap(), b"not a real project");
+    let index = fs::read_to_string(folders[0].join("index.txt")).unwrap();
+    assert!(
+        index.contains("\tunknown\t18 bytes\tword/vbaProject.bin"),
+        "{index}"
+    );
+    let written = fs::read_to_string(&saved(&reports, ".txt")[0]).unwrap();
+    assert!(written.contains("Extracted to: "), "{written}");
 }
 
 #[test]

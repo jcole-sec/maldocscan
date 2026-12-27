@@ -9,7 +9,7 @@ It is one program file that reads the files itself, and builds on Linux, Windows
 ## What It Does
 
 - Scans PDF, RTF, Office, email, MHTML and OneNote files for suspicious indicators and exploit-related patterns
-- Extracts the source of VBA macros and reports what they do
+- Extracts the source of VBA macros and reports what they do, and saves macros and embedded files on request
 - Looks into documents that are inside documents
 - Tells the kind of a file from its content, whatever its name says
 - Produces risk scoring and severity (`informational`, `low`, `medium`, `high`)
@@ -220,9 +220,12 @@ Options:
 | `--recursive` | With `--batch-dir`, also the folders below it |
 | `--workers <N>` | With `--batch-dir`, how many files are analyzed at the same time (default: the number of processors, at most 8) |
 | `-o, --output-dir <DIR>` | Where the reports are saved (default: `pdf_analysis_reports`) |
+| `--extract` | Save the source of macros and the embedded files next to the reports |
 | `-V, --version` | Print the version |
 
 For each file a JSON report and a text report are saved, and for a batch also a summary of all files.
+
+With `--extract`, the source of every macro and every embedded or attached file is saved into a folder `<name>_extracted_<time>` next to the reports. The files are named `macro_01_<module>.txt` and `file_01_<start of the SHA-256>.bin`, whatever they are, so that nothing can be started from the folder by mistake. `index.txt` in the folder says which file is what, and the report names the folder in `extracted_to`. The saved files may be harmful: handle them as you handle the document itself. Nothing is extracted from a PDF.
 
 ## Report
 

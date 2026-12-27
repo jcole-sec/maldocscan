@@ -161,7 +161,7 @@ struct Triage {
 struct Report {
     generated_utc: String,
     metadata: FileMetadata,
-    /// What kind of file it is: `pdf`, `rtf` or `ooxml`.
+    /// What kind of file it is: `pdf`, `rtf`, `ooxml`, `ole`, `onenote` or `mime`.
     #[serde(default = "pdf")]
     file_type: String,
     /// What was found in a PDF.
@@ -171,6 +171,9 @@ struct Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     document: Option<document::DocumentFeatures>,
     triage: Triage,
+    /// The folder the macros and embedded files were saved to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extracted_to: Option<String>,
 }
 
 fn pdf() -> String {
@@ -295,7 +298,7 @@ struct Cli {
     #[arg(value_name = "FILE")]
     pdf: Option<String>,
 
-    /// Directory containing files to analyze in batch mode (PDF, RTF and Office Open XML files, by the ending of their names)
+    /// Directory containing files to analyze in batch mode (documents of every kind that is read, by the ending of their names)
     #[arg(long)]
     batch_dir: Option<String>,
 
@@ -310,6 +313,11 @@ struct Cli {
     /// Directory for JSON/TXT output
     #[arg(short, long, default_value = "pdf_analysis_reports")]
     output_dir: String,
+
+    /// Save the source of macros and the embedded files next to the reports. The files are
+    /// named so that they cannot be started by mistake
+    #[arg(long, default_value_t = false)]
+    extract: bool,
 
     /// No longer used: the program runs no other programs that could hang
     #[arg(long, hide = true)]
@@ -1039,6 +1047,9 @@ fn write_document_text_report(path: &Path, report: &Report) {
     if !document.description.is_empty() {
         lines.push(format!("Kind: {}", document.description));
     }
+    if let Some(folder) = &report.extracted_to {
+        lines.push(format!("Extracted to: {folder}"));
+    }
     lines.push(format!("Size: {} bytes", report.metadata.size_bytes));
     lines.push(String::new());
     lines.push("Hashes".into());
@@ -1304,6 +1315,18 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
         FileKind::Other(why) => return Err(why.to_string()),
     };
 
+    let stem = pdf_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let ts = Utc::now().format("%Y%m%d_%H%M%SZ").to_string();
+    let extracted_to = match &document {
+        Some(document) if document::KEEP_BYTES.load(std::sync::atomic::Ordering::Relaxed) => {
+            extract(document, &out_dir.join(format!("{stem}_extracted_{ts}")))?
+        }
+        _ => None,
+    };
+
     let report = Report {
         generated_utc: Utc::now().to_rfc3339(),
         metadata,
@@ -1311,13 +1334,9 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
         features,
         document,
         triage,
+        extracted_to,
     };
 
-    let stem = pdf_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "unknown".into());
-    let ts = Utc::now().format("%Y%m%d_%H%M%SZ").to_string();
     let json_path = out_dir.join(format!("{}_analysis_{}.json", stem, ts));
     let txt_path = out_dir.join(format!("{}_analysis_{}.txt", stem, ts));
 
@@ -1326,6 +1345,55 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
     write_text_report(&txt_path, &report);
 
     Ok((report, json_path, txt_path))
+}
+
+/// Saves the source of the macros and the embedded files of a document into a folder, with an
+/// index of what is what. The names of the files are made here and end in `.txt` and `.bin`,
+/// whatever the files are, so that nothing can be started from the folder by mistake. `None`
+/// if the document has nothing to save.
+fn extract(document: &document::DocumentFeatures, folder: &Path) -> Result<Option<String>, String> {
+    let mut index = Vec::new();
+    let mut files: Vec<(String, &[u8])> = Vec::new();
+    for (number, module) in document.macros.iter().enumerate() {
+        let safe: String = module
+            .name
+            .chars()
+            .map(|character| match character.is_ascii_alphanumeric() {
+                true => character,
+                false => '_',
+            })
+            .take(60)
+            .collect();
+        let name = format!("macro_{:02}_{safe}.txt", number + 1);
+        index.push(format!(
+            "{name}\tmacro\t{} bytes\t{}",
+            module.size, module.name
+        ));
+        files.push((name, &module.bytes));
+    }
+    let mut saved = BTreeSet::new();
+    for embedded in &document.embedded {
+        // A file that is in the document more than once is saved once
+        if embedded.bytes.is_empty() || !saved.insert(embedded.sha256.as_str()) {
+            continue;
+        }
+        let name = format!("file_{:02}_{}.bin", saved.len(), &embedded.sha256[..16]);
+        index.push(format!(
+            "{name}\t{}\t{} bytes\t{}",
+            embedded.kind, embedded.size, embedded.name
+        ));
+        files.push((name, &embedded.bytes));
+    }
+    if files.is_empty() {
+        return Ok(None);
+    }
+    let failed = |error: std::io::Error| format!("cannot save the extracted files: {error}");
+    fs::create_dir_all(folder).map_err(failed)?;
+    for (name, bytes) in files {
+        fs::write(folder.join(name), bytes).map_err(failed)?;
+    }
+    fs::write(folder.join("index.txt"), index.join("\n") + "\n").map_err(failed)?;
+    Ok(Some(folder.display().to_string()))
 }
 
 /// Looks at a PDF.
@@ -1478,7 +1546,7 @@ fn main() {
     let cli = Cli::parse();
 
     if cli.pdf.is_none() && cli.batch_dir.is_none() {
-        eprintln!("error: provide either a PDF path or --batch-dir");
+        eprintln!("error: provide either the path of a file or --batch-dir");
         std::process::exit(2);
     }
 
@@ -1498,6 +1566,8 @@ fn main() {
         std::process::exit(2);
     }
 
+    document::KEEP_BYTES.store(cli.extract, std::sync::atomic::Ordering::Relaxed);
+
     if cli.timeout.is_some() {
         eprintln!("note: --timeout is no longer used, as the program runs no other programs");
     }
@@ -1514,12 +1584,12 @@ fn main() {
         let mut pdf_files = discover_pdfs(&batch_dir, cli.recursive);
         pdf_files.sort();
         if pdf_files.is_empty() {
-            println!("No PDF files found in: {}", batch_dir.display());
+            println!("No documents found in: {}", batch_dir.display());
             std::process::exit(0);
         }
 
         println!(
-            "Batch scan started: {} PDF(s), workers={}",
+            "Batch scan started: {} file(s), workers={}",
             pdf_files.len(),
             cli.workers
         );
@@ -1646,6 +1716,9 @@ fn main() {
                 "Severity: {} (score={})",
                 report.triage.severity, report.triage.score
             );
+            if let Some(folder) = &report.extracted_to {
+                println!("Extracted files: {folder}");
+            }
             println!("JSON report: {}", json_path.display());
             println!("Text report: {}", txt_path.display());
         }
@@ -1713,6 +1786,19 @@ mod tests {
                 && written.contains("\nThisDocument: "),
             "{written}"
         );
+
+        // The macros are saved when the bytes are kept
+        document::KEEP_BYTES.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (report, _, _) = analyze_file(&file, &folder).unwrap();
+        document::KEEP_BYTES.store(false, std::sync::atomic::Ordering::Relaxed);
+        let extracted = PathBuf::from(report.extracted_to.unwrap());
+        assert_eq!(
+            fs::read_to_string(extracted.join("macro_01_ThisDocument.txt")).unwrap(),
+            source
+        );
+        assert!(fs::read_to_string(extracted.join("index.txt"))
+            .unwrap()
+            .starts_with("macro_01_ThisDocument.txt\tmacro\t"));
 
         // A OneNote section with a script attached
         let section = folder.join("notes.one");

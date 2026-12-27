@@ -6,6 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Whether the bytes of embedded files and macros are kept, to be saved as files.
+pub static KEEP_BYTES: AtomicBool = AtomicBool::new(false);
 
 /// How many pieces of evidence are kept for one indicator.
 const MOST_EVIDENCE: usize = 10;
@@ -35,6 +39,9 @@ pub struct Embedded {
     pub kind: String,
     pub size: u64,
     pub sha256: String,
+    /// The file itself, if files are to be saved. It is not part of the report.
+    #[serde(skip)]
+    pub bytes: Vec<u8>,
 }
 
 /// The source of one module of VBA macros.
@@ -48,6 +55,9 @@ pub struct Macro {
     pub sha256: String,
     /// The source, or its start if it is very long.
     pub source: String,
+    /// The whole source, if files are to be saved. It is not part of the report.
+    #[serde(skip)]
+    pub bytes: Vec<u8>,
 }
 
 /// What was found in one document.
@@ -164,6 +174,10 @@ impl DocumentFeatures {
             kind: kind.to_string(),
             size: bytes.len() as u64,
             sha256: crate::sha256_digest(bytes),
+            bytes: match KEEP_BYTES.load(Ordering::Relaxed) {
+                true => bytes.to_vec(),
+                false => Vec::new(),
+            },
         });
     }
 
