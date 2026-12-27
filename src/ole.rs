@@ -6,7 +6,7 @@
 
 use crate::cfb;
 use crate::document::{kind_of, wide_text, DocumentFeatures};
-use crate::{filters, keywords, onenote, ooxml, rtf, vba, xlm, zip};
+use crate::{filters, keywords, mime, onenote, ooxml, rtf, vba, xlm, zip};
 
 /// The largest stream that is read.
 const LARGEST_STREAM: usize = 32 << 20;
@@ -72,7 +72,7 @@ const CLASSES: &[(&str, &str, &str, i64)] = &[
 ];
 
 /// Endings of attachments that run when they are opened.
-const RUNNING_ENDINGS: &[&str] = &[
+pub const RUNNING_ENDINGS: &[&str] = &[
     "exe", "scr", "com", "pif", "cpl", "js", "jse", "vbs", "vbe", "wsf", "wsh", "hta", "lnk",
     "bat", "cmd", "ps1", "jar", "msi", "chm", "iso", "img", "vhd", "vhdx", "url", "reg", "dll",
 ];
@@ -90,8 +90,42 @@ pub fn inside(bytes: &[u8], depth: usize) -> Option<DocumentFeatures> {
         "ZIP file" if ooxml::is_document(&zip::entries(bytes)) => {
             Some(ooxml::examine_inside(bytes, depth + 1))
         }
+        "PDF" => Some(pdf(bytes)),
+        _ if mime::is_message(bytes) => Some(mime::examine_inside(bytes, depth + 1)),
         _ => None,
     }
+}
+
+/// Looks at a PDF that is inside another file. What the PDF is scored as is one indicator.
+fn pdf(bytes: &[u8]) -> DocumentFeatures {
+    let found = crate::pdf_features(bytes);
+    let triage = crate::score_risk(&found);
+    let mut features = DocumentFeatures::default();
+    let weight = match triage.severity.as_str() {
+        "high" => 8,
+        "medium" => 4,
+        "low" => 1,
+        _ => 0,
+    };
+    if weight > 0 {
+        let reasons: Vec<&str> = triage.reasons.iter().take(3).map(String::as_str).collect();
+        features.found(
+            "risky_pdf",
+            "A PDF inside the file has indicators of its own",
+            weight,
+            &format!(
+                "{} (score {}): {}",
+                triage.severity,
+                triage.score,
+                reasons.join("; ")
+            ),
+        );
+    }
+    for url in &found.urls {
+        features.text.push_str(url);
+        features.text.push('\n');
+    }
+    features
 }
 
 fn u16_at(data: &[u8], at: usize) -> Option<usize> {
@@ -806,6 +840,16 @@ mod tests {
         assert_eq!(features.embedded[0].name, "C:\\Users\\a\\invoice.exe");
         assert_eq!(features.embedded[0].kind, "Windows program");
         assert_eq!(features.embedded[0].size, 4);
+
+        // A PDF and a message inside the file
+        let harmful = b"%PDF-1.4\n1 0 obj\n<< /Type /Catalog /OpenAction 2 0 R >>\nendobj\n2 0 obj\n<< /S /JavaScript /JS (app.alert(1)) >>\nendobj\n3 0 obj\n<< /S /Launch /F (cmd.exe) >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n";
+        let features = examine(&ole(&[("Attachment", harmful.as_slice())]));
+        assert_eq!(ids(&features), ["embedded_object", "risky_pdf"]);
+        assert!(evidence(&features, "risky_pdf")[0].starts_with("Attachment: high (score "));
+        let letter = b"From: a@example.test\r\nTo: b@example.test\r\nContent-Type: text/plain\r\n\r\nsee https://example.test/inner\r\n";
+        let features = examine(&ole(&[("Letter", letter.as_slice())]));
+        assert_eq!(ids(&features), ["embedded_object"]);
+        assert!(features.text.contains("https://example.test/inner"));
 
         // The class of the file itself
         let installer = [

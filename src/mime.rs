@@ -1,0 +1,747 @@
+//! Looks at email messages (`.eml`) and MHTML documents (`.mht`).
+//!
+//! Both are text in the MIME format: header lines, then a body that may be made of parts,
+//! each with header lines of its own. The parts are decoded. Text is searched for URLs,
+//! attachments are examined as the files they are, and an HTML attachment is searched for
+//! what phishing pages do. Word opens an MHTML file that is named `.doc`, and reads macros
+//! from a part that is packed in the ActiveMime format.
+
+use crate::document::{kind_of, DocumentFeatures};
+use crate::{filters, ole};
+
+/// How deep parts inside parts are followed.
+const DEEPEST_PART: usize = 8;
+/// The most parts of one message that are read.
+const MOST_PARTS: usize = 1_000;
+/// The largest decoded part that is unpacked further.
+const LARGEST_UNPACKED: usize = 32 << 20;
+
+/// The header lines of a message or part, and its body.
+struct Part<'a> {
+    /// The names in small letters, and the values with folded lines joined.
+    headers: Vec<(String, String)>,
+    body: &'a [u8],
+}
+
+impl Part<'_> {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|header| header.0 == name)
+            .map(|header| header.1.as_str())
+    }
+}
+
+/// Splits a message or part into its header lines and its body.
+fn part(data: &[u8]) -> Part<'_> {
+    // The header ends at the first empty line
+    let mut end = data.len();
+    let mut body_at = data.len();
+    let mut at = 0;
+    while at < data.len() {
+        let line_end = data[at..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(data.len(), |found| at + found + 1);
+        let line = &data[at..line_end];
+        if line.iter().all(|byte| byte.is_ascii_whitespace()) {
+            end = at;
+            body_at = line_end;
+            break;
+        }
+        at = line_end;
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in String::from_utf8_lossy(&data[..end]).lines() {
+        if line.starts_with([' ', '\t']) {
+            // A line that goes on from the one before
+            if let Some(last) = headers.last_mut() {
+                last.1.push(' ');
+                last.1.push_str(line.trim());
+            }
+        } else if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    Part {
+        headers,
+        body: &data[body_at..],
+    }
+}
+
+/// Whether the bytes start as an email message or an MHTML document does.
+pub fn is_message(data: &[u8]) -> bool {
+    let start = message_start(&data[..data.len().min(16_384)]);
+    let first_line = start.split(|&byte| byte == b'\n').next().unwrap_or(&[]);
+    let is_header = first_line
+        .iter()
+        .position(|&byte| byte == b':')
+        .is_some_and(|colon| {
+            colon > 0
+                && first_line[..colon]
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        });
+    if !is_header {
+        return false;
+    }
+    let found = part(start);
+    let has = |name: &str| found.header(name).is_some();
+    let is_divided = found.header("content-type").is_some_and(|kind| {
+        kind.to_ascii_lowercase().starts_with("multipart/") && kind.contains("boundary")
+    });
+    has("mime-version")
+        || is_divided
+        || (has("content-type") && has("content-transfer-encoding"))
+        || (has("from") && (has("to") || has("subject") || has("received") || has("date")))
+}
+
+/// The message without what may be before its header lines: empty lines, and the line that a
+/// mailbox file puts before every message.
+fn message_start(data: &[u8]) -> &[u8] {
+    let start = &data[data
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(0)..];
+    match start.starts_with(b"From ") {
+        true => {
+            let line = start.iter().position(|&byte| byte == b'\n');
+            line.map_or(&[][..], |end| &start[end + 1..])
+        }
+        false => start,
+    }
+}
+
+/// A parameter of a header value, as `boundary` in `multipart/mixed; boundary="x"`.
+fn parameter(value: &str, name: &str) -> Option<String> {
+    for piece in value.split(';').skip(1) {
+        let Some((key, text)) = piece.split_once('=') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        let text = text.trim().trim_matches('"');
+        if key == name {
+            return Some(words(text));
+        }
+        // The form for other character sets: name*=utf-8''text
+        if key == format!("{name}*") || key == format!("{name}*0*") || key == format!("{name}*0") {
+            let text = text.rsplit("''").next().unwrap_or(text);
+            return Some(String::from_utf8_lossy(&percent(text)).to_string());
+        }
+    }
+    None
+}
+
+/// Text with `%xx` codes turned into the bytes they stand for.
+fn percent(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let code = bytes
+            .get(at + 1..at + 3)
+            .filter(|_| bytes[at] == b'%')
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        match code {
+            Some(byte) => {
+                decoded.push(byte);
+                at += 3;
+            }
+            None => {
+                decoded.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    decoded
+}
+
+/// Header text with its encoded words (`=?utf-8?B?...?=`) written out.
+fn words(text: &str) -> String {
+    let mut written = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("=?") {
+        let fields: Vec<&str> = rest[start + 2..].splitn(3, '?').collect();
+        let end = fields.get(2).and_then(|last| last.find("?="));
+        let (Some(end), 3) = (end, fields.len()) else {
+            break;
+        };
+        let bytes = match fields[1].to_ascii_lowercase().as_str() {
+            "b" => base64(&fields[2].as_bytes()[..end]),
+            _ => quoted_printable(fields[2][..end].replace('_', " ").as_bytes()),
+        };
+        written.push_str(&rest[..start]);
+        written.push_str(&String::from_utf8_lossy(&bytes));
+        let word_length = 2 + fields[0].len() + 1 + fields[1].len() + 1 + end + 2;
+        rest = &rest[start + word_length..];
+        // Blanks between two encoded words are not part of the text
+        if rest.trim_start().starts_with("=?") {
+            rest = rest.trim_start();
+        }
+    }
+    written.push_str(rest);
+    written
+}
+
+/// Decodes base64. Characters that are not part of it are passed over.
+pub fn base64(text: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(text.len() / 4 * 3);
+    let mut bits = 0u32;
+    let mut count = 0;
+    for &character in text {
+        let value = match character {
+            b'A'..=b'Z' => character - b'A',
+            b'a'..=b'z' => character - b'a' + 26,
+            b'0'..=b'9' => character - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => break,
+            _ => continue,
+        };
+        bits = bits << 6 | value as u32;
+        count += 1;
+        if count == 4 {
+            decoded.extend([(bits >> 16) as u8, (bits >> 8) as u8, bits as u8]);
+            bits = 0;
+            count = 0;
+        }
+    }
+    match count {
+        2 => decoded.push((bits >> 4) as u8),
+        3 => decoded.extend([(bits >> 10) as u8, (bits >> 2) as u8]),
+        _ => {}
+    }
+    decoded
+}
+
+/// Decodes quoted-printable text: `=xx` is a byte, and `=` at the end of a line joins lines.
+fn quoted_printable(text: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        if text[at] != b'=' {
+            decoded.push(text[at]);
+            at += 1;
+            continue;
+        }
+        let code = text
+            .get(at + 1..at + 3)
+            .and_then(|digits| std::str::from_utf8(digits).ok())
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        if let Some(byte) = code {
+            decoded.push(byte);
+            at += 3;
+        } else if text.get(at + 1) == Some(&b'\n') {
+            at += 2;
+        } else if text.get(at + 1..at + 3) == Some(b"\r\n") {
+            at += 3;
+        } else {
+            decoded.push(b'=');
+            at += 1;
+        }
+    }
+    decoded
+}
+
+/// The parts of a body that is made of parts, which are divided by lines with the boundary.
+fn divided<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
+    let mark = format!("--{boundary}").into_bytes();
+    let mut marks = Vec::new();
+    let mut at = 0;
+    while let Some(found) = body[at..]
+        .windows(mark.len())
+        .position(|window| window == mark)
+    {
+        marks.push(at + found);
+        at += found + mark.len();
+        if marks.len() > MOST_PARTS {
+            break;
+        }
+    }
+    let mut parts = Vec::new();
+    for (index, &start) in marks.iter().enumerate() {
+        let after = start + mark.len();
+        if body[after..].starts_with(b"--") {
+            break; // the mark of the end
+        }
+        let from = body[after..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(body.len(), |found| after + found + 1);
+        let to = marks.get(index + 1).copied().unwrap_or(body.len());
+        if from <= to {
+            parts.push(&body[from..to]);
+        }
+    }
+    parts
+}
+
+/// What an HTML attachment does that phishing pages do.
+fn html(features: &mut DocumentFeatures, name: &str, bytes: &[u8]) {
+    let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    let builds_file = [
+        "mssaveoropenblob",
+        "createobjecturl",
+        "new blob(",
+        "download=",
+    ]
+    .iter()
+    .any(|word| text.contains(word));
+    let unpacks = ["atob(", "fromcharcode", "unescape(", "decodeuricomponent("]
+        .iter()
+        .any(|word| text.contains(word));
+    if builds_file && unpacks {
+        features.found(
+            "html_smuggling",
+            "An HTML attachment puts a file together in the browser and offers it for download, which carries the file past scanners",
+            6,
+            name,
+        );
+    }
+    if text.contains("type=\"password\"")
+        || text.contains("type='password'")
+        || text.contains("type=password")
+    {
+        features.found(
+            "credential_form",
+            "An HTML attachment asks for a password",
+            5,
+            name,
+        );
+    } else if unpacks && text.contains("<script") && text.contains("document.write") {
+        features.found(
+            "html_obfuscation",
+            "An HTML attachment writes its page from packed text when it is opened",
+            3,
+            name,
+        );
+    }
+}
+
+/// Reads one part, and the parts inside it.
+fn read(
+    features: &mut DocumentFeatures,
+    data: &[u8],
+    part_depth: usize,
+    depth: usize,
+    count: &mut usize,
+) {
+    let found = part(data);
+    let kind = found.header("content-type").unwrap_or("text/plain");
+    let lower_kind = kind.to_ascii_lowercase();
+    let kind_name = lower_kind
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if kind_name.starts_with("multipart/") {
+        let Some(boundary) = parameter(kind, "boundary").filter(|boundary| !boundary.is_empty())
+        else {
+            features
+                .analysis_notes
+                .push("a part made of parts does not say how they are divided".to_string());
+            return;
+        };
+        if part_depth >= DEEPEST_PART {
+            features
+                .analysis_notes
+                .push("parts are nested too deep: the inner ones were not read".to_string());
+            return;
+        }
+        for inner in divided(found.body, &boundary) {
+            *count += 1;
+            if *count > MOST_PARTS {
+                return;
+            }
+            read(features, inner, part_depth + 1, depth, count);
+        }
+        return;
+    }
+
+    let encoding = found
+        .header("content-transfer-encoding")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let bytes = match encoding.as_str() {
+        "base64" => base64(found.body),
+        "quoted-printable" => quoted_printable(found.body),
+        _ => found.body.to_vec(),
+    };
+    let name = found
+        .header("content-disposition")
+        .and_then(|value| parameter(value, "filename"))
+        .or_else(|| parameter(kind, "name"))
+        .or_else(|| {
+            // An MHTML document names its parts by where they were
+            found
+                .header("content-location")
+                .map(|place| words(place.rsplit(['/', '\\']).next().unwrap_or(place)))
+        })
+        .unwrap_or_default();
+    let is_attached = found
+        .header("content-disposition")
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("attachment"));
+    let ending = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let shown = match name.is_empty() {
+        true => format!("part {count} ({kind_name})"),
+        false => name.clone(),
+    };
+    features.parts.push(format!("{shown}: {kind_name}"));
+
+    // A message inside the message
+    if kind_name == "message/rfc822" && part_depth < DEEPEST_PART {
+        read(features, &bytes, part_depth + 1, depth, count);
+        return;
+    }
+    // Macros that are packed in the ActiveMime format: a header, then a packed OLE file
+    if bytes.starts_with(b"ActiveMime") {
+        features.found(
+            "activemime_object",
+            "Macros are kept in an ActiveMime part, which Word reads and many scanners do not",
+            4,
+            &shown,
+        );
+        let unpacked = bytes
+            .get(50..)
+            .and_then(|packed| filters::inflate(packed, LARGEST_UNPACKED, true));
+        match unpacked
+            .as_deref()
+            .and_then(|file| ole::inside(file, depth))
+        {
+            Some(inner) => features.absorb(inner, &shown),
+            None => features.analysis_notes.push(format!(
+                "{shown}: the ActiveMime part could not be unpacked"
+            )),
+        }
+        return;
+    }
+
+    let file_kind = kind_of(&bytes);
+    let is_html = matches!(ending.as_str(), "htm" | "html" | "shtml" | "xhtml" | "svg")
+        || kind_name == "text/html";
+    let is_text = (kind_name.starts_with("text/") || kind_name.ends_with("/xml")) && !is_attached;
+    if is_text {
+        // The text of the message
+        features.search(&bytes);
+        features.text.push_str(&String::from_utf8_lossy(&bytes));
+        features.text.push('\n');
+        return;
+    }
+    if file_kind == "picture" && !is_attached {
+        return; // the pictures of the text
+    }
+
+    features.embed(&shown, &bytes);
+    features.search(&bytes);
+    if name.contains('.') && ole::RUNNING_ENDINGS.contains(&ending.as_str()) {
+        features.found(
+            "risky_attachment",
+            "An attachment is of a kind that runs when it is opened",
+            5,
+            &shown,
+        );
+    }
+    if is_html {
+        features.text.push_str(&String::from_utf8_lossy(&bytes));
+        features.text.push('\n');
+        html(features, &shown, &bytes);
+    }
+    if let Some(inner) = ole::inside(&bytes, depth) {
+        features.absorb(inner, &shown);
+    }
+}
+
+/// Looks at an email message or MHTML document.
+pub fn examine(data: &[u8]) -> DocumentFeatures {
+    examine_inside(data, 0)
+}
+
+/// Looks at an email message or MHTML document that is `depth` documents deep inside another.
+pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
+    let mut features = DocumentFeatures::default();
+    let start = message_start(data);
+    let top = part(start);
+    let is_email = ["from", "to", "received", "subject", "return-path"]
+        .iter()
+        .any(|name| top.header(name).is_some());
+    features.description = match is_email {
+        true => "Email message",
+        false => "MHTML document",
+    }
+    .to_string();
+
+    // An answer that goes to another address than the one the message seems to come from
+    let domain = |name: &str| {
+        top.header(name).and_then(|value| {
+            let address = value.rsplit('<').next().unwrap_or(value);
+            let domain = address.rsplit_once('@')?.1;
+            let domain: String = domain
+                .chars()
+                .take_while(|character| {
+                    character.is_ascii_alphanumeric() || ".-".contains(*character)
+                })
+                .collect();
+            Some(domain.to_ascii_lowercase()).filter(|domain| !domain.is_empty())
+        })
+    };
+    if let (Some(from), Some(reply)) = (domain("from"), domain("reply-to")) {
+        if from != reply {
+            features.found(
+                "reply_to_differs",
+                "Answers go to another domain than the one the message says it is from",
+                1,
+                &format!("from {from}, reply to {reply}"),
+            );
+        }
+    }
+
+    let mut count = 0;
+    read(&mut features, start, 0, depth, &mut count);
+    if count > MOST_PARTS {
+        features.analysis_notes.push(format!(
+            "the message has more than {MOST_PARTS} parts: the rest was not read"
+        ));
+    }
+    features
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(features: &DocumentFeatures) -> Vec<&str> {
+        features
+            .indicators
+            .iter()
+            .map(|indicator| indicator.id.as_str())
+            .collect()
+    }
+
+    fn evidence<'a>(features: &'a DocumentFeatures, id: &str) -> Vec<&'a str> {
+        features
+            .indicators
+            .iter()
+            .find(|indicator| indicator.id == id)
+            .map(|indicator| indicator.evidence.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    /// Bytes as base64, in lines.
+    fn to_base64(bytes: &[u8]) -> String {
+        const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut text = String::new();
+        for (index, three) in bytes.chunks(3).enumerate() {
+            let bits = (three[0] as u32) << 16
+                | (*three.get(1).unwrap_or(&0) as u32) << 8
+                | *three.get(2).unwrap_or(&0) as u32;
+            for place in 0..4 {
+                text.push(match place <= three.len() {
+                    true => LETTERS[(bits >> (18 - 6 * place) & 63) as usize] as char,
+                    false => '=',
+                });
+            }
+            if index % 19 == 18 {
+                text.push_str("\r\n");
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn the_codings_are_decoded() {
+        assert_eq!(base64(b"aGVsbG8gd29ybGQ="), b"hello world");
+        assert_eq!(base64(b"aGVs\r\nbG8gd29y bGQh"), b"hello world!");
+        assert_eq!(base64(b"YQ=="), b"a");
+        for length in 0..40usize {
+            let bytes: Vec<u8> = (0..length)
+                .map(|number| (number * 37 % 256) as u8)
+                .collect();
+            assert_eq!(base64(to_base64(&bytes).as_bytes()), bytes);
+        }
+        assert_eq!(
+            quoted_printable(b"caf=C3=A9 is =\r\nopen =3D yes =\n= =zz"),
+            b"caf\xc3\xa9 is open = yes = =zz"
+        );
+        assert_eq!(
+            words("=?utf-8?B?aW52b2ljZQ==?= =?UTF-8?Q?_2026=2Epdf?="),
+            "invoice 2026.pdf"
+        );
+        assert_eq!(words("plain =? text"), "plain =? text");
+        assert_eq!(
+            parameter("attachment; filename*=UTF-8''pay%20now.html", "filename").unwrap(),
+            "pay now.html"
+        );
+        assert_eq!(
+            parameter("multipart/mixed; charset=x; boundary=\"a;b\"", "boundary"),
+            Some("a".to_string())
+        );
+    }
+
+    #[test]
+    fn messages_are_told_from_other_text() {
+        assert!(is_message(
+            b"From MAILER-DAEMON Fri Apr 06 16:46:09 2001\nReceived: from a\nFrom: a@example.test\nTo: b\n\nhi"
+        ));
+        assert!(is_message(
+            b"Content-Type: multipart/mixed; boundary=ABCDE\n\n--ABCDE\n\nhi\n--ABCDE--\n"
+        ));
+        assert!(!is_message(
+            b"From here on it is plain text\nwithout: a header"
+        ));
+        assert!(is_message(
+            b"MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nhello"
+        ));
+        assert!(is_message(
+            b"\r\nReceived: from a\r\n by b\r\nFrom: a@example.test\r\nSubject: x\r\n\r\nhi"
+        ));
+        assert!(!is_message(
+            b"Dear reader: this is a letter\r\n\r\nFrom: nobody"
+        ));
+        assert!(!is_message(b"%PDF-1.4\nFrom: a\nTo: b\n"));
+        assert!(!is_message(b"Note: nothing else\r\n\r\n"));
+        assert!(!is_message(b""));
+    }
+
+    fn message(attachments: &str) -> Vec<u8> {
+        format!(
+            "Received: from mail.example.test\r\n\tby mx.example.test\r\nFrom: \"Billing\" <billing@example.test>\r\nReply-To: someone@other.test\r\nTo: reader@example.test\r\nSubject: =?utf-8?Q?Invoice?=\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed;\r\n boundary=\"outer\"\r\n\r\nThis is a message in MIME format.\r\n--outer\r\nContent-Type: multipart/alternative; boundary=inner\r\n\r\n--inner\r\nContent-Type: text/plain\r\n\r\nSee http://198.51.100.7/login for the invoice\r\n--inner\r\nContent-Type: text/html\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<a href=3D\"https://example.test/pay=\r\nnow\">pay</a>\r\n--inner--\r\n{attachments}--outer--\r\nafter the end\r\n"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn the_text_and_the_attachments_of_a_message_are_read() {
+        let rels = crate::ooxml::samples::relationship(
+            "attachedTemplate",
+            "https://example.test/t.dotm",
+            true,
+        );
+        let document = crate::ooxml::samples::word("", &[("word/_rels/settings.xml.rels", &rels)]);
+        let attachments = format!(
+            "--outer\r\nContent-Type: application/octet-stream; name=\"invoice.docx\"\r\nContent-Disposition: attachment; filename=\"invoice.docx\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--outer\r\nContent-Type: application/x-msdownload\r\nContent-Disposition: attachment; filename=\"=?utf-8?B?{}?=\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n--outer\r\nContent-Type: image/png\r\nContent-ID: <logo>\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            to_base64(&document),
+            to_base64(b"report.pdf.exe"),
+            to_base64(b"MZ\x90\x00program"),
+            to_base64(b"\x89PNG\r\n\x1a\npicture"),
+        );
+        let features = examine(&message(&attachments));
+        assert_eq!(features.description, "Email message");
+        assert_eq!(
+            ids(&features),
+            [
+                "reply_to_differs",
+                "remote_template",
+                "embedded_program",
+                "risky_attachment"
+            ]
+        );
+        assert_eq!(
+            evidence(&features, "reply_to_differs"),
+            ["from example.test, reply to other.test"]
+        );
+        assert_eq!(
+            evidence(&features, "remote_template"),
+            ["invoice.docx: word/_rels/settings.xml.rels: https://example.test/t.dotm"]
+        );
+        assert_eq!(evidence(&features, "risky_attachment"), ["report.pdf.exe"]);
+        let names: Vec<&str> = features
+            .embedded
+            .iter()
+            .map(|embedded| embedded.name.as_str())
+            .collect();
+        assert_eq!(names, ["invoice.docx", "report.pdf.exe"]);
+        assert_eq!(features.embedded[1].size, 11);
+        assert!(features.text.contains("http://198.51.100.7/login"));
+        assert!(features.text.contains("https://example.test/paynow"));
+        assert!(!features.text.contains("after the end"));
+        assert_eq!(features.parts.len(), 5);
+        assert!(features.analysis_notes.is_empty());
+    }
+
+    #[test]
+    fn html_attachments_are_searched() {
+        let smuggling = "<html><script>var d = atob('TVqQAA=='); var b = new Blob([d]); var u = URL.createObjectURL(b);</script></html>";
+        let form = "<html><form action=\"https://example.test/collect\"><input type=\"password\" name=p></form></html>";
+        let packed = "<html><script>document.write(unescape('%3Cp%3E'))</script></html>";
+        let attachment = |name: &str, text: &str| {
+            format!("--outer\r\nContent-Type: text/html; name=\"{name}\"\r\nContent-Disposition: attachment; filename=\"{name}\"\r\n\r\n{text}\r\n")
+        };
+        let features = examine(&message(&format!(
+            "{}{}{}",
+            attachment("scan.html", smuggling),
+            attachment("login.htm", form),
+            attachment("page.html", packed)
+        )));
+        assert_eq!(
+            ids(&features),
+            [
+                "reply_to_differs",
+                // A page with a script in it is a script
+                "embedded_script",
+                "html_smuggling",
+                "credential_form",
+                "html_obfuscation"
+            ]
+        );
+        assert_eq!(evidence(&features, "credential_form"), ["login.htm"]);
+        assert!(features.text.contains("https://example.test/collect"));
+        assert_eq!(features.embedded.len(), 3);
+    }
+
+    #[test]
+    fn macros_in_an_mhtml_document_are_unpacked() {
+        let source = "Attribute VB_Name = \"ThisDocument\"\r\nSub AutoOpen()\r\n  Shell \"calc\"\r\nEnd Sub\r\n";
+        let project = crate::vba::samples::project_file(&[("ThisDocument", source)]);
+        let mut packed = b"ActiveMime".to_vec();
+        packed.resize(50, 0);
+        packed.extend(miniz_oxide::deflate::compress_to_vec_zlib(&project, 6));
+        let document = format!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"----=_NextPart\"\r\n\r\n------=_NextPart\r\nContent-Location: file:///C:/doc/invoice.htm\r\nContent-Type: text/html\r\n\r\n<html><body>text</body></html>\r\n------=_NextPart\r\nContent-Location: file:///C:/doc/invoice_files/editdata.mso\r\nContent-Transfer-Encoding: base64\r\nContent-Type: application/x-mso\r\n\r\n{}\r\n------=_NextPart\r\nContent-Location: file:///C:/doc/invoice_files/broken.mso\r\nContent-Type: application/x-mso\r\n\r\nActiveMime and nothing more\r\n------=_NextPart--\r\n",
+            to_base64(&packed)
+        );
+        let features = examine(document.as_bytes());
+        assert_eq!(features.description, "MHTML document");
+        assert_eq!(
+            ids(&features),
+            [
+                "activemime_object",
+                "vba_macros",
+                "auto_run_macro",
+                "macro_runs_program"
+            ]
+        );
+        assert_eq!(features.macros[0].name, "editdata.mso: ThisDocument");
+        assert_eq!(
+            features.analysis_notes,
+            ["broken.mso: the ActiveMime part could not be unpacked"]
+        );
+    }
+
+    #[test]
+    fn broken_messages_do_no_harm() {
+        let good = message("--outer\r\nContent-Type: message/rfc822\r\n\r\nFrom: a@example.test\r\nContent-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\n\r\ninner\r\n");
+        for length in (0..good.len()).step_by(3) {
+            examine(&good[..length]);
+        }
+        // Parts that hold themselves, and a part made of parts without a boundary
+        let features = examine(b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed\r\n\r\nbody");
+        assert_eq!(
+            features.analysis_notes,
+            ["a part made of parts does not say how they are divided"]
+        );
+        let mut nested = String::from("MIME-Version: 1.0\r\n");
+        for level in 0..20 {
+            nested.push_str(&format!(
+                "Content-Type: multipart/mixed; boundary=b{level}x\r\n\r\n--b{level}x\r\n"
+            ));
+        }
+        let features = examine(nested.as_bytes());
+        assert_eq!(
+            features.analysis_notes,
+            ["parts are nested too deep: the inner ones were not read"]
+        );
+    }
+}
