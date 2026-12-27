@@ -79,6 +79,10 @@ flowchart LR
 | Structure | Several `%%EOF` markers, data after the last one, `startxref` values outside the file |
 | Encryption | The security handler, version, revision, key length and permissions that the file states |
 
+#### Files embedded in a PDF
+
+A PDF can carry other files, and a reader can be made to save or open them. Every embedded file is taken out of its stream and decoded, named by its file specification (`/UF` or `/F`), and listed in the report under `document` with its size, SHA-256 and kind. A document among them is examined as it would be on its own, a file of a kind that runs is an indicator, and what is found adds to the score of the PDF with reasons that start with `Embedded file:`. With `--extract` the files are saved. In an encrypted PDF the embedded files are not read.
+
 ### RTF files
 
 | What is examined | How |
@@ -231,6 +235,7 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - The header lines of an email are not checked for forgery (SPF, DKIM, the path of the message), and the HTML of the message itself is searched only for URLs
 - Script in a page is searched as text and not run, so what it builds while it runs stays unseen
 - Files in archives that are protected with a password are not read, and RAR, 7-Zip and Cabinet archives and VHD and VHDX images are not unpacked. Of an ISO image the ISO 9660 and Joliet lists of files are read, not a UDF list alone. At most 1,000 files and 128 MB are read from one archive
+- The embedded files of an encrypted PDF are not read, as the program does not decrypt PDFs
 - A file that is named as a document and is none of the kinds that are read is refused
 - The score is a help for sorting files, not a verdict. A low score does not show that a file is harmless
 

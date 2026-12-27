@@ -483,6 +483,85 @@ fn embedded_files_are_saved_when_asked_for() {
 }
 
 #[test]
+fn files_embedded_in_a_pdf_are_examined_and_saved() {
+    let folder = folder("pdf_attachment");
+    let hex: String = word_with_macros()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let attached = format!(
+        "<< /Type /EmbeddedFile /Filter /ASCIIHexDecode /Length {} >>\nstream\n{hex}>\nendstream",
+        hex.len() + 1
+    );
+    let mut objects = vec![
+        (
+            1,
+            "<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(a) 4 0 R] >> >> >>",
+        ),
+        (
+            4,
+            "<< /Type /Filespec /F (invoice.docm) /EF << /F 5 0 R >> >>",
+        ),
+        (5, attached.as_str()),
+    ];
+    objects.extend(PAGES);
+    let file = folder.join("carrier.pdf");
+    fs::write(&file, pdf(&objects)).unwrap();
+    let reports = folder.join("reports");
+    let output = analyzer()
+        .arg(&file)
+        .arg("--extract")
+        .arg("--iocs")
+        .arg("-o")
+        .arg(&reports)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+
+    let report = json(&saved(&reports, ".json")[0]);
+    assert_eq!(report["file_type"], "pdf");
+    assert_eq!(report["features"]["pdfid_counts"]["/EmbeddedFile"], 1);
+    let document = &report["document"];
+    assert_eq!(document["embedded"][0]["name"], "invoice.docm");
+    assert_eq!(document["embedded"][0]["size"], word_with_macros().len());
+    let ids: Vec<&str> = document["indicators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|indicator| indicator["id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&"remote_template") && ids.contains(&"vba_macros"),
+        "{ids:?}"
+    );
+    assert_eq!(
+        document["urls"],
+        serde_json::json!(["http://198.51.100.7/login/t.dotm"])
+    );
+    // The embedded file counts: without it the PDF has the weight of its one name alone
+    assert_eq!(report["triage"]["severity"], "high");
+    assert!(report["triage"]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|reason| reason.as_str().unwrap().starts_with("Embedded file: ")));
+
+    let written = fs::read_to_string(&saved(&reports, ".txt")[0]).unwrap();
+    assert!(
+        written.contains("Embedded Files (2)") && written.contains("- invoice.docm (ZIP file, "),
+        "{written}"
+    );
+    let extracted = PathBuf::from(report["extracted_to"].as_str().unwrap());
+    let index = fs::read_to_string(extracted.join("index.txt")).unwrap();
+    assert!(index.contains("invoice.docm"), "{index}");
+    let iocs = fs::read_to_string(&saved(&reports, ".csv")[0]).unwrap();
+    assert!(
+        iocs.contains("http://198.51.100.7/login/t.dotm") && iocs.contains("embedded_sha256"),
+        "{iocs}"
+    );
+}
+
+#[test]
 fn reports_can_be_printed_listed_and_turned_into_an_exit_code() {
     let folder = folder("automation");
     let file = folder.join("order.docm");

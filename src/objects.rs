@@ -9,6 +9,8 @@ use crate::filters;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// The most embedded files that are taken out of one file.
+const MOST_ATTACHMENTS: usize = 200;
 /// The most bytes that one decoded stream may have.
 const LARGEST_STREAM: usize = 16 << 20;
 /// The most decoded bytes of all object streams of one file together.
@@ -487,8 +489,162 @@ pub struct Findings {
     pub decoded_text: String,
     /// What the file says about its encryption, if it is encrypted.
     pub encryption: Option<Encryption>,
+    /// The files that are embedded in the file, decoded.
+    pub attachments: Vec<Attachment>,
     /// What could not be read, and why.
     pub notes: Vec<String>,
+}
+
+/// A file that is embedded in a PDF.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Attachment {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Reads the text string that starts at `at`, written `(...)` or `<...>`.
+fn text_string(bytes: &[u8], at: usize) -> Option<String> {
+    let mut raw = Vec::new();
+    match bytes.get(at)? {
+        b'(' => {
+            let mut depth = 1;
+            let mut at = at + 1;
+            while let Some(&byte) = bytes.get(at) {
+                at += 1;
+                match byte {
+                    b'\\' => {
+                        let next = *bytes.get(at)?;
+                        at += 1;
+                        match next {
+                            b'n' => raw.push(b'\n'),
+                            b'r' => raw.push(b'\r'),
+                            b't' => raw.push(b'\t'),
+                            b'b' => raw.push(8),
+                            b'f' => raw.push(12),
+                            b'0'..=b'7' => {
+                                let mut value = (next - b'0') as u32;
+                                for _ in 0..2 {
+                                    match bytes.get(at) {
+                                        Some(&digit @ b'0'..=b'7') => {
+                                            value = value * 8 + (digit - b'0') as u32;
+                                            at += 1;
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                                raw.push(value as u8);
+                            }
+                            // A backslash at the end of a line joins the lines
+                            b'\r' => {
+                                if bytes.get(at) == Some(&b'\n') {
+                                    at += 1;
+                                }
+                            }
+                            b'\n' => {}
+                            other => raw.push(other),
+                        }
+                    }
+                    b'(' => {
+                        depth += 1;
+                        raw.push(byte);
+                    }
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        raw.push(byte);
+                    }
+                    _ => raw.push(byte),
+                }
+                if raw.len() > 1024 {
+                    break;
+                }
+            }
+        }
+        b'<' if bytes.get(at + 1) != Some(&b'<') => {
+            let digits: Vec<u8> = bytes[at + 1..]
+                .iter()
+                .copied()
+                .take_while(|&byte| byte != b'>')
+                .filter(u8::is_ascii_hexdigit)
+                .take(2048)
+                .collect();
+            for pair in digits.chunks(2) {
+                let text = std::str::from_utf8(pair).ok()?;
+                // A last digit that stands alone is followed by a zero
+                let value = u8::from_str_radix(text, 16).ok()?;
+                raw.push(if pair.len() == 2 { value } else { value << 4 });
+            }
+        }
+        _ => return None,
+    }
+    Some(match raw.strip_prefix(&[0xfe, 0xff]) {
+        Some(wide) => {
+            let units: Vec<u16> = wide
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        None => match raw.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+            Some(text) => String::from_utf8_lossy(text).to_string(),
+            None => raw.iter().map(|&byte| byte as char).collect(),
+        },
+    })
+}
+
+/// The text string that is the value of the key in the bytes, if the key has one.
+fn string_of(bytes: &[u8], key: &[u8]) -> Option<String> {
+    let mut from = 0;
+    while let Some(at) = find(bytes, from, bytes.len(), key) {
+        from = at + key.len();
+        let value = from
+            + bytes[from..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_whitespace())
+                .count();
+        if matches!(bytes.get(value), Some(b'(' | b'<')) {
+            if let Some(text) = text_string(bytes, value) {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+/// The embedded file streams that the file specifications in the bytes name: the number of
+/// each stream and the name of its file. A file specification has the name under `/UF` or
+/// `/F` and the stream under `/EF`.
+fn named_files(bytes: &[u8]) -> Vec<(u64, String)> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = find(bytes, from, bytes.len(), b"/EF") {
+        from = at + 3;
+        let Some(open) = find(bytes, from, (from + 16).min(bytes.len()), b"<<") else {
+            continue;
+        };
+        let close = find(bytes, open, bytes.len(), b">>").unwrap_or(bytes.len());
+        let inner = &bytes[open..close];
+        // The file specification around it: from the `<<` before to the `>>` after
+        let start = bytes[..at]
+            .windows(2)
+            .rposition(|pair| pair == b"<<")
+            .unwrap_or(0);
+        let end = find(bytes, close + 2, bytes.len(), b">>").map_or(bytes.len(), |at| at + 2);
+        let mut around = bytes[start..at].to_vec();
+        around.extend(bytes.get(close + 2..end).unwrap_or(&[]));
+        let name = string_of(&around, b"/UF")
+            .or_else(|| string_of(&around, b"/F"))
+            .unwrap_or_default();
+        for (number, _) in references(inner, &tokens_of(inner)) {
+            if !found.iter().any(|(known, _)| *known == number) {
+                found.push((number, name.clone()));
+            }
+        }
+        from = close;
+    }
+    found
 }
 
 /// Bytes as text: what is not printable ASCII or white space becomes a dot.
@@ -641,7 +797,14 @@ pub fn examine(data: &[u8]) -> Findings {
     let mut uri_objects = BTreeSet::new();
     let mut texts: Vec<(i64, String)> = Vec::new();
     let mut decoded_total = 0;
+    // The embedded files that file specifications name, by the number of their stream
+    let mut names: Vec<(u64, String)> = Vec::new();
     for object in &document.objects {
+        let dictionary_end = object
+            .stream
+            .as_ref()
+            .map_or(object.end, |stream| stream.start);
+        names.extend(named_files(&data[object.start..dictionary_end]));
         if object.uris > 0 {
             findings.uris += object.uris as i64;
             if uri_objects.insert(object.number as i64) {
@@ -694,6 +857,7 @@ pub fn examine(data: &[u8]) -> Findings {
             continue;
         };
         for (number, bytes) in held_objects(&decoded, count, first) {
+            names.extend(named_files(bytes));
             let content = tokens_of(bytes);
             let uris = uri_keys(bytes, &content);
             if uris > 0 {
@@ -702,6 +866,57 @@ pub fn examine(data: &[u8]) -> Findings {
                     texts.push((number, as_text(bytes)));
                 }
             }
+        }
+    }
+
+    // The embedded files: the streams that say they are one, and those that a file
+    // specification names
+    let mut taken = BTreeSet::new();
+    for object in &document.objects {
+        let name = names
+            .iter()
+            .find(|(number, _)| *number == object.number)
+            .map(|(_, name)| name.clone());
+        let Some(stream) = &object.stream else {
+            continue;
+        };
+        if object.kind.as_deref() != Some("/EmbeddedFile") && name.is_none() {
+            continue;
+        }
+        if findings.encryption.is_some() {
+            findings.notes.push(format!(
+                "the embedded file in object {} was not read: the file is encrypted",
+                object.number
+            ));
+            continue;
+        }
+        if decoded_total >= LARGEST_TOTAL || findings.attachments.len() >= MOST_ATTACHMENTS {
+            findings.notes.push(format!(
+                "the embedded file in object {} was not read: the size limit is reached",
+                object.number
+            ));
+            continue;
+        }
+        match filters::decode(
+            &data[stream.start..stream.end],
+            &stream.filters,
+            LARGEST_STREAM,
+        ) {
+            Ok(bytes) => {
+                decoded_total += bytes.len();
+                if taken.insert((object.number, bytes.len())) {
+                    findings.attachments.push(Attachment {
+                        name: name
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or_else(|| format!("embedded file (object {})", object.number)),
+                        bytes,
+                    });
+                }
+            }
+            Err(error) => findings.notes.push(format!(
+                "the embedded file in object {} was not decoded: {error}",
+                object.number
+            )),
         }
     }
 
@@ -1005,6 +1220,85 @@ mod tests {
             let findings = examine(&data);
             assert_eq!(findings.object_streams, [5], "{dictionary}");
         }
+    }
+
+    #[test]
+    fn embedded_files_are_taken_out_with_their_names() {
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(b"MZ\x90\x00 a program", 6);
+        let first = stream("/Type /EmbeddedFile /Filter /FlateDecode", &packed);
+        // A stream that does not say what it is, and that a file specification names
+        let second = stream("/Subtype /text#2Fplain", b"WScript.Echo 1");
+        let third = stream("/Type /EmbeddedFile", b"no name");
+        let (held, first_at) = object_stream(&[(
+            9,
+            "<< /Type /Filespec /F (b.js) /EF << /F 6 0 R >> /Desc (\\(a\\) note) >>",
+        )]);
+        let holder = stream(&format!("/Type /ObjStm /N 1 /First {first_at}"), &held);
+        let data = pdf(
+            &[
+                (1, b"<< /Type /Catalog /Names << /EmbeddedFiles << /Names [(a) 4 0 R (b) 9 0 R] >> >> >>"),
+                (
+                    4,
+                    b"<< /Type /Filespec /F (old name.exe) /UF <FEFF0052006500630068006E0075006E0067002E007000640066002E006500780065> /EF << /F 5 0 R /UF 5 0 R >> >>",
+                ),
+                (5, &first),
+                (6, &second),
+                (7, &third),
+                (8, &holder),
+            ],
+            "",
+        );
+        let found = examine(&data);
+        assert_eq!(
+            found.attachments,
+            [
+                Attachment {
+                    name: "Rechnung.pdf.exe".to_string(),
+                    bytes: b"MZ\x90\x00 a program".to_vec()
+                },
+                Attachment {
+                    name: "b.js".to_string(),
+                    bytes: b"WScript.Echo 1".to_vec()
+                },
+                Attachment {
+                    name: "embedded file (object 7)".to_string(),
+                    bytes: b"no name".to_vec()
+                },
+            ]
+        );
+        assert_eq!(found.notes, Vec::<String>::new());
+
+        // In an encrypted file the embedded files are not readable
+        let locked = pdf(
+            &[(5, &first), (10, b"<< /Filter /Standard /V 2 /R 3 >>")],
+            "/Encrypt 10 0 R ",
+        );
+        let found = examine(&locked);
+        assert!(found.attachments.is_empty());
+        assert_eq!(
+            found.notes,
+            ["the embedded file in object 5 was not read: the file is encrypted"]
+        );
+    }
+
+    #[test]
+    fn text_strings_are_read_as_they_are_written() {
+        let read = |text: &[u8]| text_string(text, 0);
+        assert_eq!(read(b"(plain)").as_deref(), Some("plain"));
+        assert_eq!(
+            read(b"(a \\(b\\) (c) \\101\\\\\\n)").as_deref(),
+            Some("a (b) (c) A\\\n")
+        );
+        assert_eq!(read(b"(two\\\nlines)").as_deref(), Some("twolines"));
+        assert_eq!(read(b"<41 42 4>").as_deref(), Some("AB@"));
+        assert_eq!(read(b"(\xfe\xff\x00\xe4\x00b)").as_deref(), Some("\u{e4}b"));
+        assert_eq!(read(b"<< /F 1 >>"), None);
+        assert_eq!(read(b"(never closed"), Some("never closed".to_string()));
+        assert_eq!(
+            string_of(b"/Filter /FlateDecode /F (x.txt)", b"/F").as_deref(),
+            Some("x.txt")
+        );
+        assert_eq!(string_of(b"/F 5 0 R", b"/F"), None);
     }
 
     #[test]
