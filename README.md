@@ -124,10 +124,22 @@ A `.doc`, `.xls` or `.ppt` file is an OLE file: a small file system of storages 
 | Workbooks | Excel 4.0 macro sheets and their formulas, hidden and very hidden sheets, names that run when the workbook is opened (`Auto_Open` and others, also in the short form Excel writes them in), DDE links |
 | Word documents | DDE fields and fields that include content from an address, in text of one or of two bytes for a character |
 | Objects | The class of every storage: Equation Editor, OLE link objects and the classes that exploits use to load code from an address (as in CVE-2017-0199 and CVE-2017-8759). Files embedded with the Packager, with name, size and SHA-256. What a linked object is linked to |
-| Protection | A file, document or workbook that is protected with a password is reported, since its content cannot be read |
+| Protection | A file, document or workbook that is protected with a password is reported. If the password is the one that Excel tries by itself, or one that was given with `--password`, the file is decrypted and read |
 | Messages | Every attachment of an Outlook message with its name, size, SHA-256 and kind. An attachment of a kind that runs when it is opened is an indicator, and an attachment that is a document is examined |
 | Documents inside | A stream that holds an RTF file, an Office file or another OLE file is examined in the same way |
 | URLs | In all streams, as single bytes and as two-byte characters, and in the source of the macros |
+
+#### Files protected with a password
+
+Excel opens a file that is encrypted with the password `VelvetSweatshop` without asking for it. Files are sent this way because the reader notices nothing, while a scanner sees only encrypted bytes. That password is tried on every encrypted Office file, and so are the passwords given with `--password`, as a message often names the password of its attachment.
+
+| Indicator | Meaning |
+| --- | --- |
+| `default_password` | The file is encrypted with the password that Excel tries by itself. It was decrypted and read |
+| `decrypted` | The file was decrypted with a password that was given, and read |
+| `encrypted` | The file is protected with a password that is not known. Its content was not read |
+
+Decrypted are the new Office files, in the standard and the agile form of encryption (AES), and the workbook of the older Excel files (RC4 and RC4 CryptoAPI). What is found in the decrypted file is reported as for any other file, and with `--extract` the decrypted file is saved.
 
 ### Email messages and MHTML documents
 
@@ -249,7 +261,7 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - Of the streams, only object streams are decoded. JavaScript in another packed stream is seen as a `/JS` or `/JavaScript` name, but its text is not searched
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
 - The compiled form of a macro is not taken apart. It is searched for a list of telling words that the source does not have, so a stomped file is flagged, but what its macro does is not shown. A name that was deleted from the source can stay in the compiled form and be flagged as well
-- A file that is protected with a password is reported as such and not decrypted
+- A file that is protected with a password that is not known is reported as such and not read. Decrypted are the new Office files and the workbook stream of the older Excel files; the older Word and PowerPoint files, PDFs and archives are not
 - Excel 4.0 macros are not run. A macro that builds its formulas while it runs is reported as doing so, and what it builds stays unseen. In `.xlsb` files the formulas of macro sheets are read, and those of other sheets are not
 - In the older Word, Excel and PowerPoint files the text is searched as bytes. Their structure is read only as far as the tables above say
 - Of a OneNote section only the attached files and the text are read, not the structure of its pages. Notebooks that are packed into one file (`.onepkg`) are not read
@@ -294,6 +306,7 @@ Options:
 | `--extract` | Save the source of macros and the embedded files next to the reports |
 | `--iocs` | Save a CSV file of hashes, URLs, domains, embedded files, macros and indicators |
 | `--json` | For a single file, print the JSON report instead of the summary |
+| `--password <TEXT>` | A password to try on encrypted Office files. Can be given more than once |
 | `--fail-on <SEVERITY>` | End with exit code 3 if a file is `low`, `medium` or `high`, or above |
 | `-V, --version` | Print the version |
 
@@ -344,4 +357,4 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/archive.rs` for archives and disk images, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/archive.rs` for archives and disk images, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.

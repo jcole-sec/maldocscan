@@ -6,7 +6,9 @@
 
 use crate::cfb;
 use crate::document::{kind_of, wide_text, DocumentFeatures};
-use crate::{archive, filters, html, keywords, lnk, mime, onenote, ooxml, rtf, vba, xlm, zip};
+use crate::{
+    archive, crypt, filters, html, keywords, lnk, mime, onenote, ooxml, rtf, vba, xlm, zip,
+};
 
 /// The largest stream that is read.
 const LARGEST_STREAM: usize = 32 << 20;
@@ -266,8 +268,40 @@ fn characters(data: &[u8], count: usize, has_flags: bool) -> String {
     }
 }
 
-/// The records of a workbook stream: its sheets, the names that start macros, DDE links.
+/// Notes that a part of the file was decrypted, and with what.
+fn decrypted(features: &mut DocumentFeatures, path: &str, opened: &crypt::Opened) {
+    match opened.is_default() {
+        true => features.found(
+            "default_password",
+            "The file is encrypted with the password that Excel tries by itself (VelvetSweatshop): it opens without asking, while scanners see encrypted bytes. It was decrypted and read",
+            4,
+            path,
+        ),
+        false => features.found(
+            "decrypted",
+            "The file is protected with a password that was given. It was decrypted and read. Files are sent this way to get past scanners",
+            2,
+            path,
+        ),
+    }
+}
+
+/// Looks at a workbook stream, which is decrypted first if its password is known.
 fn workbook(features: &mut DocumentFeatures, path: &str, bytes: &[u8]) {
+    match crypt::workbook(bytes) {
+        Some(opened) => {
+            decrypted(features, path, &opened);
+            features.search(&opened.bytes);
+            features.embed(&format!("{path} (decrypted)"), &opened.bytes);
+            workbook_records(features, path, &opened.bytes, true);
+        }
+        None => workbook_records(features, path, bytes, false),
+    }
+}
+
+/// The records of a workbook stream: its sheets, the names that start macros, DDE links.
+/// `opened` says that the stream was decrypted.
+fn workbook_records(features: &mut DocumentFeatures, path: &str, bytes: &[u8], opened: bool) {
     let mut at = 0;
     let mut newer = true;
     let mut sheets: Vec<String> = Vec::new();
@@ -300,7 +334,7 @@ fn workbook(features: &mut DocumentFeatures, path: &str, bytes: &[u8]) {
                 );
                 xlm::token_formula(features, &place, tokens);
             }
-            0x002f => {
+            0x002f if !opened => {
                 features.found("encrypted", ENCRYPTED, 2, path);
                 break;
             }
@@ -498,7 +532,28 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
             continue;
         }
         if lower == "encryptedpackage" {
-            features.found("encrypted", ENCRYPTED, 2, &entry.path);
+            // The package of a new Office file, which is read if its password is known
+            let info = file
+                .stream("EncryptionInfo")
+                .map(|info| file.read(info, LARGEST_STREAM))
+                .unwrap_or_default();
+            match crypt::package(&info, &file.read(entry, LARGEST_STREAM)) {
+                Some(opened) => {
+                    decrypted(&mut features, &entry.path, &opened);
+                    features.embed("decrypted package", &opened.bytes);
+                    match inside(&opened.bytes, depth) {
+                        Some(inner) => {
+                            if !inner.description.is_empty() {
+                                features.description =
+                                    format!("{}, protected with a password", inner.description);
+                            }
+                            features.absorb(inner, "decrypted package");
+                        }
+                        None => features.search(&opened.bytes),
+                    }
+                }
+                None => features.found("encrypted", ENCRYPTED, 2, &entry.path),
+            }
             continue;
         }
 
@@ -710,6 +765,82 @@ mod tests {
         protected[11] = 1;
         let features = examine(&ole(&[("WordDocument", &protected)]));
         assert_eq!(ids(&features), ["encrypted"]);
+    }
+
+    #[test]
+    fn files_with_a_known_password_are_decrypted_and_read() {
+        use crate::crypt::samples::{agile_file, standard_file, workbook_stream};
+        use crate::crypt::DEFAULT_PASSWORD;
+        let rels = crate::ooxml::samples::relationship(
+            "attachedTemplate",
+            "https://example.test/t.dotm",
+            true,
+        );
+        let document = crate::ooxml::samples::word("", &[("word/_rels/settings.xml.rels", &rels)]);
+
+        // A new Office file with the password that Excel tries by itself, in both forms
+        for (info, package) in [
+            standard_file(DEFAULT_PASSWORD, &document),
+            agile_file(DEFAULT_PASSWORD, &document),
+        ] {
+            let features = examine(&ole(&[
+                ("EncryptionInfo", &info),
+                ("EncryptedPackage", &package),
+            ]));
+            assert_eq!(ids(&features), ["default_password", "remote_template"]);
+            assert_eq!(
+                features.description,
+                "Word document (Office Open XML), protected with a password"
+            );
+            assert_eq!(
+                evidence(&features, "remote_template"),
+                ["decrypted package: word/_rels/settings.xml.rels: https://example.test/t.dotm"]
+            );
+            assert_eq!(features.embedded[0].name, "decrypted package");
+            assert_eq!(features.embedded[0].size, document.len() as u64);
+        }
+
+        // A password that was given
+        let _ = crate::crypt::GIVEN.set(vec!["letmein".to_string()]);
+        let (info, package) = agile_file("letmein", &document);
+        let features = examine(&ole(&[
+            ("EncryptionInfo", &info),
+            ("EncryptedPackage", &package),
+        ]));
+        assert_eq!(ids(&features), ["decrypted", "remote_template"]);
+
+        // A password that is not known
+        let (info, package) = agile_file("another", &document);
+        let features = examine(&ole(&[
+            ("EncryptionInfo", &info),
+            ("EncryptedPackage", &package),
+        ]));
+        assert_eq!(ids(&features), ["encrypted"]);
+        assert_eq!(
+            features.description,
+            "Office file protected with a password"
+        );
+
+        // An older workbook: its sheets are read after it is decrypted
+        let mut sheet = vec![0, 0, 0, 0, 2, 1, 6, 0];
+        sheet.extend(b"Macro1");
+        let mut text = vec![0u8; 40];
+        text.extend(b"http://198.51.100.7/hidden-in-a-cell");
+        let records = vec![(0x0085u16, sheet), (0x00fc, text)];
+        for crypto_api in [false, true] {
+            let book = workbook_stream(DEFAULT_PASSWORD, &records, crypto_api);
+            let features = examine(&ole(&[("Workbook", &book)]));
+            assert_eq!(
+                ids(&features),
+                ["default_password", "excel4_macros", "hidden_sheet"]
+            );
+            assert_eq!(evidence(&features, "default_password"), ["Workbook"]);
+            assert!(features
+                .text
+                .contains("http://198.51.100.7/hidden-in-a-cell"));
+            let book = workbook_stream("another", &records, crypto_api);
+            assert_eq!(ids(&examine(&ole(&[("Workbook", &book)]))), ["encrypted"]);
+        }
     }
 
     #[test]
