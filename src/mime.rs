@@ -277,48 +277,6 @@ fn divided<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
     parts
 }
 
-/// What an HTML attachment does that phishing pages do.
-fn html(features: &mut DocumentFeatures, name: &str, bytes: &[u8]) {
-    let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
-    let builds_file = [
-        "mssaveoropenblob",
-        "createobjecturl",
-        "new blob(",
-        "download=",
-    ]
-    .iter()
-    .any(|word| text.contains(word));
-    let unpacks = ["atob(", "fromcharcode", "unescape(", "decodeuricomponent("]
-        .iter()
-        .any(|word| text.contains(word));
-    if builds_file && unpacks {
-        features.found(
-            "html_smuggling",
-            "An HTML attachment puts a file together in the browser and offers it for download, which carries the file past scanners",
-            6,
-            name,
-        );
-    }
-    if text.contains("type=\"password\"")
-        || text.contains("type='password'")
-        || text.contains("type=password")
-    {
-        features.found(
-            "credential_form",
-            "An HTML attachment asks for a password",
-            5,
-            name,
-        );
-    } else if unpacks && text.contains("<script") && text.contains("document.write") {
-        features.found(
-            "html_obfuscation",
-            "An HTML attachment writes its page from packed text when it is opened",
-            3,
-            name,
-        );
-    }
-}
-
 /// Reads one part, and the parts inside it.
 fn read(
     features: &mut DocumentFeatures,
@@ -444,10 +402,11 @@ fn read(
             &shown,
         );
     }
-    if is_html {
+    // A page that starts as one is examined as a document inside, below
+    if is_html && !crate::html::is_page(&bytes) {
         features.text.push_str(&String::from_utf8_lossy(&bytes));
         features.text.push('\n');
-        html(features, &shown, &bytes);
+        crate::html::checks(features, &shown, &bytes, depth);
     }
     if let Some(inner) = ole::inside(&bytes, depth) {
         features.absorb(inner, &shown);
@@ -686,7 +645,10 @@ mod tests {
                 "html_obfuscation"
             ]
         );
-        assert_eq!(evidence(&features, "credential_form"), ["login.htm"]);
+        assert_eq!(
+            evidence(&features, "credential_form"),
+            ["login.htm: the page"]
+        );
         assert!(features.text.contains("https://example.test/collect"));
         assert_eq!(features.embedded.len(), 3);
     }

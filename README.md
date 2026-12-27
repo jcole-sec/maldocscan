@@ -1,6 +1,6 @@
 # maldocscan
 
-Fast static triage tool for malicious documents, written in Rust. It reads PDF and RTF files, Office files old and new (`.doc`, `.xls`, `.ppt`, `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx` and their kin), Outlook messages (`.msg`), email files (`.eml`), MHTML documents (`.mht`) and OneNote sections (`.one`), and it extracts the VBA macros of Office files.
+Fast static triage tool for malicious documents, written in Rust. It reads PDF and RTF files, Office files old and new (`.doc`, `.xls`, `.ppt`, `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx` and their kin), Outlook messages (`.msg`), email files (`.eml`), MHTML documents (`.mht`), OneNote sections (`.one`), Windows shortcuts (`.lnk`) and HTML pages (`.html`, `.hta`, `.svg`), and it extracts the VBA macros of Office files.
 
 Up to version 0.1.1 the program was named `pdf_malware_analyzer`.
 
@@ -8,7 +8,7 @@ It is one program file that reads the files itself, and builds on Linux, Windows
 
 ## What It Does
 
-- Scans PDF, RTF, Office, email, MHTML and OneNote files for suspicious indicators and exploit-related patterns
+- Scans PDF, RTF, Office, email, MHTML, OneNote, shortcut and HTML files for suspicious indicators and exploit-related patterns
 - Extracts the source of VBA macros and reports what they do, and saves macros and embedded files on request
 - Looks into documents that are inside documents
 - Tells the kind of a file from its content, whatever its name says
@@ -136,6 +136,35 @@ An `.eml` file and an `.mht` file are text in the MIME format: header lines, and
 
 A PDF inside any of these files is scored as a PDF, and a score of low or more is one indicator (`risky_pdf`) of the file it is in.
 
+### Windows shortcuts
+
+A `.lnk` file names a program and what it is told. Shortcuts are sent in place of documents, alone or inside archives, messages and OneNote sections.
+
+| Indicator | What it says |
+|---|---|
+| `lnk_runs_command` | The target is `cmd`, `powershell`, `mshta`, `wscript`, `rundll32`, `regsvr32` or another program that runs what it is told on its command line |
+| `lnk_loads_code` | The command line has an address, a download command, or packed text that is unpacked and run |
+| `lnk_hidden_arguments` | The command line is longer than the 260 characters Windows shows, or padded with blanks |
+| `lnk_document_icon` | The shortcut shows the icon of a document and starts a command line |
+| `lnk_data_after_end` | Data follows the end of the shortcut, where the command line can read it from |
+| `lnk_window_minimized` | The window of the program is minimized |
+
+The target is read from the path on a disk or from the path with variables (`%windir%\...`), and the whole command line is in the report.
+
+### HTML pages, HTML applications and SVG pictures
+
+| Indicator | What it says |
+|---|---|
+| `html_smuggling` | The page unpacks data and offers it as a download, which carries a file past scanners |
+| `html_packed_file` | A file is packed into the text of the page as base64. It is unpacked, reported with its SHA-256 and examined |
+| `credential_form` | The page asks for a password |
+| `html_application` | The file is an HTML application (`<hta:application>`), which runs with the rights of a program |
+| `html_runs_program` | Script reaches for `WScript.Shell`, `Shell.Application` or `ActiveXObject` |
+| `svg_script` | An SVG picture with script in it |
+| `html_obfuscation`, `html_redirect` | A page that writes itself from packed text, or sends the browser on to another address |
+
+The same checks are made for pages that are attached to a message or inside another file.
+
 ### Excel 4.0 macros
 
 An Excel 4.0 macro is a sheet of formulas. In `.xlsm` files the formulas are text, in `.xls` files they are rows of tokens. Both are read, and the text in them is searched for URLs.
@@ -186,6 +215,7 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - In the older Word, Excel and PowerPoint files the text is searched as bytes. Their structure is read only as far as the tables above say
 - Of a OneNote section only the attached files and the text are read, not the structure of its pages. Notebooks that are packed into one file (`.onepkg`) are not read
 - The header lines of an email are not checked for forgery (SPF, DKIM, the path of the message), and the HTML of the message itself is searched only for URLs
+- Script in a page is searched as text and not run, so what it builds while it runs stays unseen
 - A ZIP file that is not an Office document is refused, as is a file that is named as a document and is none
 - The score is a help for sorting files, not a verdict. A low score does not show that a file is harmless
 
@@ -216,7 +246,7 @@ Options:
 | Option | Meaning |
 |---|---|
 | `<FILE>` | Path to the suspect file |
-| `--batch-dir <DIR>` | Analyze every document in a folder, chosen by the ending of its name (`.pdf`, `.rtf`, `.doc`, `.dot`, `.xls`, `.xlt`, `.xla`, `.xlm`, `.ppt`, `.pot`, `.pps`, `.ppa`, `.msg`, `.eml`, `.mht`, `.mhtml`, `.one`, `.docx`, `.docm`, `.dotx`, `.dotm`, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam`, `.xlsb`, `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm`, `.ppam`, `.sldx`, `.sldm`) |
+| `--batch-dir <DIR>` | Analyze every document in a folder, chosen by the ending of its name (`.pdf`, `.rtf`, `.doc`, `.dot`, `.xls`, `.xlt`, `.xla`, `.xlm`, `.ppt`, `.pot`, `.pps`, `.ppa`, `.msg`, `.eml`, `.mht`, `.mhtml`, `.one`, `.lnk`, `.htm`, `.html`, `.hta`, `.svg`, `.docx`, `.docm`, `.dotx`, `.dotm`, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam`, `.xlsb`, `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm`, `.ppam`, `.sldx`, `.sldm`) |
 | `--recursive` | With `--batch-dir`, also the folders below it |
 | `--workers <N>` | With `--batch-dir`, how many files are analyzed at the same time (default: the number of processors, at most 8) |
 | `-o, --output-dir <DIR>` | Where the reports are saved (default: `pdf_analysis_reports`) |
@@ -243,7 +273,7 @@ maldocscan --batch-dir ./incoming --iocs --fail-on high -o ./reports || echo "ho
 
 ## Report
 
-The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml`, `ole`, `onenote` or `mime`), what was found and the score with its reasons (`triage`).
+The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml`, `ole`, `onenote`, `mime`, `lnk` or `html`), what was found and the score with its reasons (`triage`).
 
 For every kind of file but a PDF, what was found is in `document`: a `description` of the file, its `parts`, the `macros` (each with `name`, `size`, `sha256` and `source`), the `indicators` (each with `id`, `description`, `weight`, `count` and `evidence`), the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`.
 
@@ -273,4 +303,4 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs` and `src/ooxml.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs` and `src/ooxml.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.

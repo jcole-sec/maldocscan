@@ -6,7 +6,7 @@
 
 use crate::cfb;
 use crate::document::{kind_of, wide_text, DocumentFeatures};
-use crate::{filters, keywords, mime, onenote, ooxml, rtf, vba, xlm, zip};
+use crate::{filters, html, keywords, lnk, mime, onenote, ooxml, rtf, vba, xlm, zip};
 
 /// The largest stream that is read.
 const LARGEST_STREAM: usize = 32 << 20;
@@ -91,6 +91,10 @@ pub fn inside(bytes: &[u8], depth: usize) -> Option<DocumentFeatures> {
             Some(ooxml::examine_inside(bytes, depth + 1))
         }
         "PDF" => Some(pdf(bytes)),
+        "Windows shortcut" => Some(lnk::examine(bytes)),
+        "HTML application" | "script" | "markup text" if html::is_page(bytes) => {
+            Some(html::examine_inside(bytes, depth + 1))
+        }
         _ if mime::is_message(bytes) => Some(mime::examine_inside(bytes, depth + 1)),
         _ => None,
     }
