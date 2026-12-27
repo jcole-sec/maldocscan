@@ -137,6 +137,20 @@ An `.eml` file and an `.mht` file are text in the MIME format: header lines, and
 | HTML attachments | A page that puts a file together in the browser (HTML smuggling), asks for a password, or writes itself from packed text |
 | ActiveMime | A part in the ActiveMime format, in which an MHTML document carries its macros, is unpacked and its macros are read |
 | Sender | A `Reply-To` address in another domain than the `From` address |
+| Header lines | The results of SPF, DKIM and DMARC that the receiving server noted, a shown name that is an address of another domain, a sender domain in punycode, a `Return-Path` of another domain, and the address the message was first sent from |
+
+| Indicator | Meaning |
+| --- | --- |
+| `authentication_failed` | SPF, DKIM or DMARC failed (`Authentication-Results`, `Received-SPF`) |
+| `authentication_weak` | A check ended in `softfail` or `permerror` |
+| `authentication_results` | The other results, for the record. No weight |
+| `display_name_address` | The name of the sender is written as an address of another domain, as in `"ceo@bank.example" <x@other.example>` |
+| `punycode_sender` | The domain of the sender has a label that starts with `xn--` |
+| `return_path_differs` | The `Return-Path` is in another domain than `From`. Mailing services do this as well, so the weight is small |
+| `reply_to_differs` | Answers go to another domain |
+| `origin_address` | The address in the last `Received` line and in `X-Originating-IP`. No weight |
+
+Header lines are written by the sender, apart from those that the servers of the receiver add on top. Of several `Authentication-Results` lines the first is read. Two domains count as one when their last two labels are the same.
 
 A PDF inside any of these files is scored as a PDF, and a score of low or more is one indicator (`risky_pdf`) of the file it is in.
 
