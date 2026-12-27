@@ -92,7 +92,7 @@ A `.docx`, `.xlsx` or `.pptx` file, and their macro, template and add-in variant
 
 | What is examined | How |
 |---|---|
-| Macros | The VBA project (`vbaProject.bin`) is read as described under [VBA macros](#vba-macros). Excel 4.0 macro sheets, and a ribbon that runs a macro when the file is loaded |
+| Macros | The VBA project (`vbaProject.bin`) is read as described under [VBA macros](#vba-macros). Excel 4.0 macro sheets, whose formulas are read as described under [Excel 4.0 macros](#excel-40-macros), and a ribbon that runs a macro when the file is loaded |
 | Content from outside | Relationships that point outside the file: a template that is loaded from an address (template injection), a linked OLE object, an `mhtml:` link as in the exploit of CVE-2021-40444, links to handlers such as `ms-msdt:` as in the exploit of CVE-2022-30190, frames and imported documents. A template or object on the reader's own disk is not counted as a risk |
 | File shares | A picture, media file or link that points to a file share, which sends the reader's Windows login to that server |
 | Fields and formulas | DDE fields in Word, also when the field is split over several runs, DDE links and DDE formulas in Excel, and fields that include content from an address |
@@ -108,13 +108,24 @@ A `.doc`, `.xls` or `.ppt` file is an OLE file: a small file system of storages 
 | What is examined | How |
 |---|---|
 | Macros | Every VBA project in the file, as described under [VBA macros](#vba-macros). In a presentation the project is unpacked from the records it is kept in |
-| Workbooks | Excel 4.0 macro sheets, hidden and very hidden sheets, names that run when the workbook is opened (`Auto_Open` and others, also in the short form Excel writes them in), DDE links |
+| Workbooks | Excel 4.0 macro sheets and their formulas, hidden and very hidden sheets, names that run when the workbook is opened (`Auto_Open` and others, also in the short form Excel writes them in), DDE links |
 | Word documents | DDE fields and fields that include content from an address, in text of one or of two bytes for a character |
 | Objects | The class of every storage: Equation Editor, OLE link objects and the classes that exploits use to load code from an address (as in CVE-2017-0199 and CVE-2017-8759). Files embedded with the Packager, with name, size and SHA-256. What a linked object is linked to |
 | Protection | A file, document or workbook that is protected with a password is reported, since its content cannot be read |
 | Messages | Every attachment of an Outlook message with its name, size, SHA-256 and kind. An attachment of a kind that runs when it is opened is an indicator, and an attachment that is a document is examined |
 | Documents inside | A stream that holds an RTF file, an Office file or another OLE file is examined in the same way |
 | URLs | In all streams, as single bytes and as two-byte characters, and in the source of the macros |
+
+### Excel 4.0 macros
+
+An Excel 4.0 macro is a sheet of formulas. In `.xlsm` files the formulas are text, in `.xls` files they are rows of tokens. Both are read, and the text in them is searched for URLs.
+
+| Indicator | Functions |
+|---|---|
+| `xlm_runs_program` | `EXEC`, `CALL`, `REGISTER`: starting a program or calling a function of a Windows library |
+| `xlm_writes_file` | `FOPEN`, `FWRITE`, `FWRITELN` |
+| `xlm_obfuscation` | `FORMULA` and `FORMULA.FILL`, which write formulas while the macro runs, and text put together from `CHAR` calls |
+| `xlm_checks_environment` | `GET.WORKSPACE`, `GET.CELL`, `GET.DOCUMENT`, which macros use to find out whether they are being analyzed |
 
 ### OneNote sections
 
@@ -151,7 +162,7 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
 - Only the source of a macro is read. The compiled form that is stored next to it is not, so a file whose source was removed or replaced on purpose (VBA stomping) is not seen through
 - A file that is protected with a password is reported as such and not decrypted
-- The formulas of Excel 4.0 macro sheets are not read: that such sheets are there is reported
+- Excel 4.0 macros are not run. A macro that builds its formulas while it runs is reported as doing so, and what it builds stays unseen. Macro sheets in `.xlsb` files are not read
 - In the older Word, Excel and PowerPoint files the text is searched as bytes. Their structure is read only as far as the tables above say
 - Of a OneNote section only the attached files and the text are read, not the structure of its pages. Notebooks that are packed into one file (`.onepkg`) are not read
 - A ZIP file that is not an Office document is refused, as is a file that is named as a document and is none
@@ -224,4 +235,4 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs` and `src/ooxml.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/vba.rs` for macros, `src/onenote.rs` for OneNote sections, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs` and `src/ooxml.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.

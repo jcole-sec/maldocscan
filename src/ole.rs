@@ -6,7 +6,7 @@
 
 use crate::cfb;
 use crate::document::{kind_of, wide_text, DocumentFeatures};
-use crate::{filters, keywords, onenote, ooxml, rtf, vba, zip};
+use crate::{filters, keywords, onenote, ooxml, rtf, vba, xlm, zip};
 
 /// The largest stream that is read.
 const LARGEST_STREAM: usize = 32 << 20;
@@ -213,12 +213,36 @@ fn characters(data: &[u8], count: usize, has_flags: bool) -> String {
 fn workbook(features: &mut DocumentFeatures, path: &str, bytes: &[u8]) {
     let mut at = 0;
     let mut newer = true;
+    let mut sheets: Vec<String> = Vec::new();
+    let mut sheet = 0;
+    let mut macro_sheet: Option<String> = None;
     while let (Some(id), Some(length)) = (u16_at(bytes, at), u16_at(bytes, at + 2)) {
         let Some(data) = bytes.get(at + 4..at + 4 + length) else {
             break;
         };
         match id {
             0x0809 if at == 0 => newer = u16_at(data, 0) == Some(0x0600),
+            // The start of a sheet. The sheets follow in the order in which they are listed
+            0x0809 => {
+                let listed = sheets.get(sheet).cloned();
+                sheet += 1;
+                macro_sheet = match u16_at(data, 2) == Some(0x0040) {
+                    true => Some(listed.unwrap_or(format!("macro sheet {sheet}"))),
+                    false => None,
+                };
+            }
+            // A formula of an Excel 4.0 macro: where it is, its result, the tokens
+            0x0006 if newer && macro_sheet.is_some() && data.len() >= 22 => {
+                let length = u16_at(data, 20).unwrap_or(0);
+                let tokens = data.get(22..22 + length).unwrap_or(&data[22..]);
+                let place = format!(
+                    "{} R{}C{}",
+                    macro_sheet.as_deref().unwrap_or(""),
+                    u16_at(data, 0).unwrap_or(0) + 1,
+                    u16_at(data, 2).unwrap_or(0) + 1
+                );
+                xlm::token_formula(features, &place, tokens);
+            }
             0x002f => {
                 features.found("encrypted", ENCRYPTED, 2, path);
                 break;
@@ -226,6 +250,7 @@ fn workbook(features: &mut DocumentFeatures, path: &str, bytes: &[u8]) {
             // A sheet: how it is shown, what it is, its name
             0x0085 if data.len() >= 7 => {
                 let name = characters(&data[7..], data[6] as usize, newer);
+                sheets.push(name.clone());
                 if data[5] == 1 {
                     features.found(
                         "excel4_macros",
@@ -657,6 +682,22 @@ mod tests {
             &[1, 0, 5, 0, 0, b'b', b'.', b'x', b'l', b's'],
         ));
         book.extend(record(0x000a, &[]));
+        // The sheets: a plain one whose formula is not read, and the macro sheet
+        let formula = |row: u16, tokens: &[u8]| {
+            let mut data = row.to_le_bytes().to_vec();
+            data.extend([0u8; 18]);
+            data.extend((tokens.len() as u16).to_le_bytes());
+            data.extend(tokens);
+            record(0x0006, &data)
+        };
+        let mut exec = vec![0x17, 3, 0, b'c', b'm', b'd'];
+        exec.extend([0x42, 1, 110, 0]);
+        book.extend(record(0x0809, &[0, 6, 0x10, 0]));
+        book.extend(formula(0, &exec));
+        book.extend(record(0x000a, &[]));
+        book.extend(record(0x0809, &[0, 6, 0x40, 0]));
+        book.extend(formula(4, &exec));
+        book.extend(record(0x000a, &[]));
 
         let features = examine(&ole(&[("Workbook", &book)]));
         assert_eq!(features.description, "Excel workbook (97-2003)");
@@ -666,8 +707,13 @@ mod tests {
                 "excel4_macros",
                 "hidden_sheet",
                 "auto_start_name",
-                "dde_link"
+                "dde_link",
+                "xlm_runs_program"
             ]
+        );
+        assert_eq!(
+            evidence(&features, "xlm_runs_program"),
+            ["Macro1 R5C1: EXEC with \"cmd\""]
         );
         assert_eq!(evidence(&features, "excel4_macros"), ["Macro1"]);
         assert_eq!(
