@@ -151,6 +151,9 @@ struct Features {
     /// What of the file could not be read, and why.
     #[serde(default)]
     analysis_notes: Vec<String>,
+    /// The files that are embedded in the file. They are reported under `document`.
+    #[serde(skip)]
+    attachments: Vec<objects::Attachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -170,7 +173,8 @@ struct Report {
     /// What was found in a PDF.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     features: Option<Features>,
-    /// What was found in a document that is not a PDF.
+    /// What was found in a document that is not a PDF, or in the files that are embedded in
+    /// a PDF.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     document: Option<document::DocumentFeatures>,
     triage: Triage,
@@ -223,20 +227,34 @@ impl Report {
         for (name, hash) in &self.metadata.hashes {
             rows.push(("file_hash", hash.clone(), name.clone()));
         }
-        let (urls, domains, risks) = match (&self.features, &self.document) {
-            (Some(features), _) => (&features.urls, &features.domains, &features.url_risks),
-            (None, Some(document)) => (&document.urls, &document.domains, &document.url_risks),
-            (None, None) => return Vec::new(),
-        };
-        for url in urls {
-            let risk = risks
-                .get(url)
-                .map(|risks| risks.join(" "))
-                .unwrap_or_default();
-            rows.push(("url", url.clone(), risk));
+        // A PDF with embedded files has URLs of its own and those of the files
+        let mut places = Vec::new();
+        if let Some(features) = &self.features {
+            places.push((&features.urls, &features.domains, &features.url_risks));
         }
-        for domain in domains {
-            rows.push(("domain", domain.clone(), String::new()));
+        if let Some(document) = &self.document {
+            places.push((&document.urls, &document.domains, &document.url_risks));
+        }
+        if places.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = BTreeSet::new();
+        for (urls, _, risks) in &places {
+            for url in urls.iter().filter(|url| seen.insert(("url", url.as_str()))) {
+                let risk = risks
+                    .get(url)
+                    .map(|risks| risks.join(" "))
+                    .unwrap_or_default();
+                rows.push(("url", url.clone(), risk));
+            }
+        }
+        for (_, domains, _) in &places {
+            for domain in domains
+                .iter()
+                .filter(|domain| seen.insert(("domain", domain.as_str())))
+            {
+                rows.push(("domain", domain.clone(), String::new()));
+            }
         }
         if let Some(document) = &self.document {
             for embedded in &document.embedded {
@@ -287,11 +305,14 @@ impl Report {
     }
 
     fn url_count(&self) -> usize {
-        match (&self.features, &self.document) {
-            (Some(features), _) => features.urls.len(),
-            (None, Some(document)) => document.urls.len(),
-            (None, None) => 0,
+        let mut urls: BTreeSet<&str> = BTreeSet::new();
+        if let Some(features) = &self.features {
+            urls.extend(features.urls.iter().map(String::as_str));
         }
+        if let Some(document) = &self.document {
+            urls.extend(document.urls.iter().map(String::as_str));
+        }
+        urls.len()
     }
 }
 
@@ -1148,6 +1169,39 @@ fn write_text_report(path: &Path, report: &Report) {
     }
     lines.push(String::new());
 
+    if let Some(document) = &report.document {
+        lines.push(format!("Embedded Files ({})", document.embedded.len()));
+        lines.push("--------------".into());
+        if let Some(folder) = &report.extracted_to {
+            lines.push(format!("Extracted to: {folder}"));
+        }
+        for embedded in &document.embedded {
+            lines.push(format!(
+                "- {} ({}, {} bytes, sha256 {})",
+                embedded.name, embedded.kind, embedded.size, embedded.sha256
+            ));
+        }
+        for indicator in &document.indicators {
+            lines.push(format!(
+                "{} (found {}, weight {}): {}",
+                indicator.id, indicator.count, indicator.weight, indicator.description
+            ));
+            for evidence in indicator.evidence.iter().filter(|text| !text.is_empty()) {
+                lines.push(format!("  {evidence}"));
+            }
+        }
+        for module in &document.macros {
+            lines.push(format!("macro {} ({} bytes)", module.name, module.size));
+        }
+        for url in &document.urls {
+            lines.push(format!("url {url}"));
+        }
+        for note in &document.analysis_notes {
+            lines.push(format!("note: {note}"));
+        }
+        lines.push(String::new());
+    }
+
     if !features.analysis_notes.is_empty() {
         lines.push("Notes".into());
         lines.push("-----".into());
@@ -1408,8 +1462,25 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
     let (file_type, features, document, triage) = match file_kind(pdf_path, &data) {
         FileKind::Pdf => {
             let features = pdf_features(&data);
-            let triage = score_risk(&features);
-            ("pdf", Some(features), None, triage)
+            let mut triage = score_risk(&features);
+            // The files that are embedded in the PDF, and what they add to its score
+            let document = (!features.attachments.is_empty()).then(|| {
+                let mut document = ole::pdf_attachments(&features.attachments, 0);
+                find_urls(&mut document);
+                document
+            });
+            if let Some(document) = &document {
+                let inner = score_document(document);
+                triage.score += inner.score;
+                triage.reasons.extend(
+                    inner
+                        .reasons
+                        .iter()
+                        .map(|reason| format!("Embedded file: {reason}")),
+                );
+                triage.severity = severity_of(triage.score).to_string();
+            }
+            ("pdf", Some(features), document, triage)
         }
         FileKind::Rtf => {
             let mut document = rtf::examine(&data);
@@ -1637,6 +1708,7 @@ fn pdf_features(data: &[u8]) -> Features {
         uri_objects_dump,
         encryption,
         analysis_notes,
+        attachments: found.attachments,
     };
 
     features.exploit_signals = exploit_signal_summary(&features);

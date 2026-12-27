@@ -49,16 +49,17 @@ pub fn kind(data: &[u8]) -> Option<&'static str> {
 }
 
 /// Notes one file of an archive or image, and looks into it.
-fn file(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: usize) {
+pub fn file(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: usize) {
     features.embed(name, bytes);
-    features.search(bytes);
-    if let Some(inner) = ole::inside(bytes, depth) {
-        features.absorb(inner, name);
+    // A document is read as what it is. The bytes of any other file are searched as they are
+    match ole::inside(bytes, depth) {
+        Some(inner) => features.absorb(inner, name),
+        None => features.search(bytes),
     }
 }
 
 /// Notes a file by its name alone: one of a kind that runs when it is opened.
-fn named(features: &mut DocumentFeatures, name: &str) {
+pub fn named(features: &mut DocumentFeatures, name: &str) {
     let last = name.rsplit('/').next().unwrap_or(name);
     let ending = last.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     if last.contains('.') && ole::RUNNING_ENDINGS.contains(&ending.as_str()) {

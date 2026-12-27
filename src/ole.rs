@@ -91,7 +91,7 @@ pub fn inside(bytes: &[u8], depth: usize) -> Option<DocumentFeatures> {
             Some(ooxml::examine_inside(bytes, depth + 1))
         }
         _ if archive::kind(bytes).is_some() => Some(archive::examine_inside(bytes, depth + 1)),
-        "PDF" => Some(pdf(bytes)),
+        "PDF" => Some(pdf(bytes, depth)),
         "Windows shortcut" => Some(lnk::examine(bytes)),
         "HTML application" | "script" | "markup text" if html::is_page(bytes) => {
             Some(html::examine_inside(bytes, depth + 1))
@@ -101,11 +101,29 @@ pub fn inside(bytes: &[u8], depth: usize) -> Option<DocumentFeatures> {
     }
 }
 
+/// Looks at the files that are embedded in a PDF, which is `depth` documents deep inside
+/// another.
+pub fn pdf_attachments(
+    attachments: &[crate::objects::Attachment],
+    depth: usize,
+) -> DocumentFeatures {
+    let mut features = DocumentFeatures {
+        description: "Files embedded in the PDF".to_string(),
+        ..DocumentFeatures::default()
+    };
+    for attachment in attachments {
+        features.parts.push(attachment.name.clone());
+        archive::named(&mut features, &attachment.name);
+        archive::file(&mut features, &attachment.name, &attachment.bytes, depth);
+    }
+    features
+}
+
 /// Looks at a PDF that is inside another file. What the PDF is scored as is one indicator.
-fn pdf(bytes: &[u8]) -> DocumentFeatures {
+fn pdf(bytes: &[u8], depth: usize) -> DocumentFeatures {
     let found = crate::pdf_features(bytes);
     let triage = crate::score_risk(&found);
-    let mut features = DocumentFeatures::default();
+    let mut features = pdf_attachments(&found.attachments, depth + 1);
     let weight = match triage.severity.as_str() {
         "high" => 8,
         "medium" => 4,
