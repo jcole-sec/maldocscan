@@ -6,7 +6,7 @@
 
 use crate::cfb;
 use crate::document::{kind_of, wide_text, DocumentFeatures};
-use crate::{filters, keywords, ooxml, rtf, vba, zip};
+use crate::{filters, keywords, onenote, ooxml, rtf, vba, zip};
 
 /// The largest stream that is read.
 const LARGEST_STREAM: usize = 32 << 20;
@@ -86,6 +86,7 @@ pub fn inside(bytes: &[u8], depth: usize) -> Option<DocumentFeatures> {
     match kind_of(bytes) {
         "RTF" => Some(rtf::examine_inside(bytes, depth + 1)),
         "OLE file" => Some(examine_inside(bytes, depth + 1)),
+        "OneNote section" => Some(onenote::examine_inside(bytes, depth + 1)),
         "ZIP file" if ooxml::is_document(&zip::entries(bytes)) => {
             Some(ooxml::examine_inside(bytes, depth + 1))
         }
