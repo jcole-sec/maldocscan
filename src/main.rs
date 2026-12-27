@@ -180,7 +180,109 @@ fn pdf() -> String {
     "pdf".to_string()
 }
 
+/// How severe a severity is, as a number.
+fn severity_rank(severity: &str) -> u8 {
+    match severity {
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0,
+    }
+}
+
+/// One field of a CSV line. Text that could be read as a formula by a spreadsheet gets a
+/// quote mark in front, so that opening the file runs nothing.
+fn csv_field(text: &str) -> String {
+    let text: String = text
+        .chars()
+        .map(|character| match character {
+            '\r' | '\n' => ' ',
+            character => character,
+        })
+        .collect();
+    let text = match text.starts_with(['=', '+', '-', '@']) {
+        true => format!("'{text}"),
+        false => text,
+    };
+    match text.contains([',', '"']) {
+        true => format!("\"{}\"", text.replace('"', "\"\"")),
+        false => text,
+    }
+}
+
+/// The first line of the CSV file of indicators of compromise.
+const IOC_HEADER: &str = "file,file_sha256,severity,score,kind,value,detail";
+
 impl Report {
+    /// The lines of the CSV file of indicators of compromise for this file.
+    fn ioc_lines(&self) -> Vec<String> {
+        let mut rows: Vec<(&str, String, String)> = Vec::new();
+        for (name, hash) in &self.metadata.hashes {
+            rows.push(("file_hash", hash.clone(), name.clone()));
+        }
+        let (urls, domains, risks) = match (&self.features, &self.document) {
+            (Some(features), _) => (&features.urls, &features.domains, &features.url_risks),
+            (None, Some(document)) => (&document.urls, &document.domains, &document.url_risks),
+            (None, None) => return Vec::new(),
+        };
+        for url in urls {
+            let risk = risks
+                .get(url)
+                .map(|risks| risks.join(" "))
+                .unwrap_or_default();
+            rows.push(("url", url.clone(), risk));
+        }
+        for domain in domains {
+            rows.push(("domain", domain.clone(), String::new()));
+        }
+        if let Some(document) = &self.document {
+            for embedded in &document.embedded {
+                rows.push((
+                    "embedded_sha256",
+                    embedded.sha256.clone(),
+                    format!(
+                        "{} ({}, {} bytes)",
+                        embedded.name, embedded.kind, embedded.size
+                    ),
+                ));
+            }
+            for module in &document.macros {
+                rows.push(("macro_sha256", module.sha256.clone(), module.name.clone()));
+            }
+            for indicator in &document.indicators {
+                rows.push((
+                    "indicator",
+                    indicator.id.clone(),
+                    indicator.evidence.join(" | "),
+                ));
+            }
+        }
+        for reason in &self.triage.reasons {
+            rows.push(("reason", reason.clone(), String::new()));
+        }
+        let sha256 = self
+            .metadata
+            .hashes
+            .get("sha256")
+            .cloned()
+            .unwrap_or_default();
+        rows.into_iter()
+            .map(|(kind, value, detail)| {
+                [
+                    self.metadata.path.as_str(),
+                    sha256.as_str(),
+                    self.triage.severity.as_str(),
+                    &self.triage.score.to_string(),
+                    kind,
+                    &value,
+                    &detail,
+                ]
+                .map(csv_field)
+                .join(",")
+            })
+            .collect()
+    }
+
     fn url_count(&self) -> usize {
         match (&self.features, &self.document) {
             (Some(features), _) => features.urls.len(),
@@ -318,6 +420,19 @@ struct Cli {
     /// named so that they cannot be started by mistake
     #[arg(long, default_value_t = false)]
     extract: bool,
+
+    /// Save a CSV file of what can be searched for elsewhere: hashes, URLs, domains, embedded
+    /// files, macros and indicators, one on each line
+    #[arg(long, default_value_t = false)]
+    iocs: bool,
+
+    /// Print the JSON report of a single file instead of the summary
+    #[arg(long, default_value_t = false)]
+    json: bool,
+
+    /// End with exit code 3 if a file is of this severity or above: low, medium or high
+    #[arg(long, value_name = "SEVERITY", value_parser = ["low", "medium", "high"])]
+    fail_on: Option<String>,
 
     /// No longer used: the program runs no other programs that could hang
     #[arg(long, hide = true)]
@@ -1685,6 +1800,17 @@ fn main() {
         let json_str = serde_json::to_string_pretty(&batch_report).unwrap_or_default();
         let _ = fs::write(&batch_json_path, json_str);
         write_batch_text_report(&batch_txt_path, &batch_report);
+        if cli.iocs {
+            let mut lines = vec![IOC_HEADER.to_string()];
+            for (_, result) in &results {
+                if let Ok((report, _, _)) = result {
+                    lines.extend(report.ioc_lines());
+                }
+            }
+            let path = out_dir.join(format!("batch_iocs_{}.csv", ts));
+            let _ = fs::write(&path, lines.join("\n") + "\n");
+            println!("Batch IOC file: {}", path.display());
+        }
 
         println!("Batch scan complete");
         println!("Batch JSON report: {}", batch_json_path.display());
@@ -1692,6 +1818,19 @@ fn main() {
         println!("Severity counts: {:?}", severity_counts);
         if errors > 0 {
             println!("Files with errors: {}", errors);
+        }
+        let worst = results
+            .iter()
+            .filter_map(|(_, result)| result.as_ref().ok())
+            .map(|(report, _, _)| severity_rank(&report.triage.severity))
+            .max()
+            .unwrap_or(0);
+        if cli
+            .fail_on
+            .as_deref()
+            .is_some_and(|limit| worst >= severity_rank(limit))
+        {
+            std::process::exit(3);
         }
         std::process::exit(0);
     }
@@ -1711,6 +1850,28 @@ fn main() {
 
     match analyze_file(&pdf_path, &out_dir) {
         Ok((report, json_path, txt_path)) => {
+            let iocs_path = json_path.with_file_name(
+                json_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().replace("_analysis_", "_iocs_"))
+                    .unwrap_or_default()
+                    .replace(".json", ".csv"),
+            );
+            if cli.iocs {
+                let mut lines = vec![IOC_HEADER.to_string()];
+                lines.extend(report.ioc_lines());
+                let _ = fs::write(&iocs_path, lines.join("\n") + "\n");
+            }
+            let failed = cli.fail_on.as_deref().is_some_and(|limit| {
+                severity_rank(&report.triage.severity) >= severity_rank(limit)
+            });
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_default()
+                );
+                std::process::exit(if failed { 3 } else { 0 });
+            }
             println!("Analysis complete: {}", pdf_path.display());
             println!(
                 "Severity: {} (score={})",
@@ -1721,6 +1882,12 @@ fn main() {
             }
             println!("JSON report: {}", json_path.display());
             println!("Text report: {}", txt_path.display());
+            if cli.iocs {
+                println!("IOC file: {}", iocs_path.display());
+            }
+            if failed {
+                std::process::exit(3);
+            }
         }
         Err(e) => {
             eprintln!("Analysis failed: {}", e);
