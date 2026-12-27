@@ -110,6 +110,10 @@ A `.docx`, `.xlsx` or `.pptx` file, and their macro, template and add-in variant
 | Documents inside | An RTF file, an OLE object or another Office file inside the file is examined in the same way, three levels deep, and what is found is reported with the name of the part it is in |
 | URLs | In all parts, without the addresses of the XML schemas, with the same checks as for a PDF |
 
+#### Binary workbooks
+
+In an `.xlsb` file the workbook and its sheets are rows of binary records in place of XML. Read are the sheets and whether they are hidden, the defined names that start a macro, DDE links, the formulas of Excel 4.0 macro sheets, and the text of all cells, in which URLs are searched. The relationships, the VBA project and the embedded files of such a file are read as in the other Office files.
+
 ### Older Office files and other OLE files
 
 A `.doc`, `.xls` or `.ppt` file is an OLE file: a small file system of storages and streams. So are an Outlook message (`.msg`), a Windows Installer package, an Office file that is protected with a password, and the objects that are embedded in other documents. The container is read by the program itself, without trusting its tables.
@@ -246,7 +250,7 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
 - The compiled form of a macro is not taken apart. It is searched for a list of telling words that the source does not have, so a stomped file is flagged, but what its macro does is not shown. A name that was deleted from the source can stay in the compiled form and be flagged as well
 - A file that is protected with a password is reported as such and not decrypted
-- Excel 4.0 macros are not run. A macro that builds its formulas while it runs is reported as doing so, and what it builds stays unseen. Macro sheets in `.xlsb` files are not read
+- Excel 4.0 macros are not run. A macro that builds its formulas while it runs is reported as doing so, and what it builds stays unseen. In `.xlsb` files the formulas of macro sheets are read, and those of other sheets are not
 - In the older Word, Excel and PowerPoint files the text is searched as bytes. Their structure is read only as far as the tables above say
 - Of a OneNote section only the attached files and the text are read, not the structure of its pages. Notebooks that are packed into one file (`.onepkg`) are not read
 - The header lines of an email are not checked for forgery (SPF, DKIM, the path of the message), and the HTML of the message itself is searched only for URLs
@@ -340,4 +344,4 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs` and `src/ooxml.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/archive.rs` for archives and disk images, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/archive.rs` for archives and disk images, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.

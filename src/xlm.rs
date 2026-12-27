@@ -152,6 +152,16 @@ pub fn token_formula(features: &mut DocumentFeatures, place: &str, tokens: &[u8]
         };
         at += size;
     }
+    noted_tokens(features, place, &functions, texts);
+}
+
+/// Notes what the functions and the texts of a formula of tokens say.
+pub fn noted_tokens(
+    features: &mut DocumentFeatures,
+    place: &str,
+    functions: &[u16],
+    texts: Vec<String>,
+) {
     let names: Vec<String> = functions
         .iter()
         .filter_map(|number| FUNCTIONS.iter().find(|known| known.0 == *number))
