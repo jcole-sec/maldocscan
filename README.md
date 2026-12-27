@@ -1,10 +1,10 @@
 # maldocscan
 
-Fast static triage tool for malicious documents, written in Rust. It reads PDF and RTF files, Office files old and new (`.doc`, `.xls`, `.ppt`, `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx` and their variantse), Outlook messages (`.msg`), email files (`.eml`), MHTML documents (`.mht`), OneNote sections (`.one`), Windows shortcuts (`.lnk`) and HTML pages (`.html`, `.hta`, `.svg`), it looks into ZIP archives, gzip files and ISO disk images, and it extracts the VBA macros of Office files.
+Fast static triage tool for malicious documents, written in Rust. It reads PDF and RTF files, Office files old and new (`.doc`, `.xls`, `.ppt`, `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx` and their variants), Outlook messages (`.msg`), email files (`.eml`), MHTML documents (`.mht`), OneNote sections (`.one`), Windows shortcuts (`.lnk`) and HTML pages (`.html`, `.hta`, `.svg`), it looks into ZIP archives, gzip files and ISO disk images, and it extracts the VBA macros of Office files.
 
 Up to version 0.1.1 the program was named `pdf_malware_analyzer`.
 
-It is one program file that reads the files itself, and builds on Linux, Windows and macOS. Nothing else has to be installed. Up to version 0.1.1 it ran `pdfid.py`, `pdf-parser.py`, `peepdf`, `qpdf` and `strings`, and so needed a system such as REMnux where those are installed.
+The application builds on Linux, Windows and macOS with no additional component install needed. Up to version 0.1.1 it ran `pdfid.py`, `pdf-parser.py`, `peepdf`, `qpdf` and `strings`, and so needed a system such as REMnux where those are installed.
 
 ## What It Does
 
