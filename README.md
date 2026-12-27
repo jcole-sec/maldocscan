@@ -191,7 +191,7 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 
 ## Install
 
-The [releases](https://github.com/jcole-sec/maldocscan/releases/latest) have the program for Linux and Windows. For another system, or the newest state, build it:
+The [releases](https://github.com/jcole-sec/maldocscan/releases/latest) have the program for Linux, Windows and macOS (Apple silicon), and a file `SHA256SUMS` with their checksums. For another system, or the newest state, build it:
 
 ```bash
 cargo build --release
