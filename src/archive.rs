@@ -585,8 +585,19 @@ mod tests {
         data.extend([0u8; 8]);
         let features = examine(&data);
         assert_eq!(features.description, "gzip file");
-        assert_eq!(ids(&features), ["risky_file_inside", "embedded_script"]);
+        assert_eq!(
+            ids(&features),
+            [
+                "risky_file_inside",
+                "embedded_script",
+                "script_runs_program"
+            ]
+        );
         assert_eq!(features.embedded[0].name, "update.js");
+        assert_eq!(
+            features.indicators[2].evidence,
+            ["update.js: the script: WScript.Shell"]
+        );
     }
 
     #[test]

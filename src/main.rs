@@ -14,17 +14,22 @@ use walkdir::WalkDir;
 mod archive;
 mod cfb;
 mod crypt;
+mod decode;
 mod document;
 mod filters;
 mod html;
 mod keywords;
+mod links;
 mod lnk;
 mod mime;
 mod objects;
 mod ole;
 mod onenote;
 mod ooxml;
+mod pdfcrypt;
 mod rtf;
+mod script;
+mod shellcode;
 mod vba;
 mod xlm;
 mod xlsb;
@@ -153,9 +158,16 @@ struct Features {
     /// What of the file could not be read, and why.
     #[serde(default)]
     analysis_notes: Vec<String>,
+    /// The links that lie over a picture or over much of their page: where the reader is
+    /// meant to click.
+    #[serde(default)]
+    click_targets: Vec<links::ClickTarget>,
     /// The files that are embedded in the file. They are reported under `document`.
     #[serde(skip)]
     attachments: Vec<objects::Attachment>,
+    /// The JavaScript of the file. It is reported under `document`.
+    #[serde(skip)]
+    scripts: Vec<(i64, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,7 +181,8 @@ struct Triage {
 struct Report {
     generated_utc: String,
     metadata: FileMetadata,
-    /// What kind of file it is: `pdf`, `rtf`, `ooxml`, `ole`, `onenote`, `mime`, `lnk` or `html`.
+    /// What kind of file it is: `pdf`, `rtf`, `ooxml`, `ole`, `onenote`, `mime`, `lnk`, `html`,
+    /// `archive` or `script`.
     #[serde(default = "pdf")]
     file_type: String,
     /// What was found in a PDF.
@@ -324,6 +337,7 @@ const DOCUMENT_ENDINGS: &[&str] = &[
     "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "ppam", "sldx", "sldm", "doc", "dot", "xls",
     "xlt", "xla", "xlm", "ppt", "pot", "pps", "ppa", "msg", "one", "eml", "mht", "mhtml", "lnk",
     "htm", "html", "hta", "svg", "zip", "iso", "img", "gz", "rar", "7z", "cab", "vhd", "vhdx",
+    "js", "jse", "vbs", "vbe", "wsf", "wsh", "ps1", "psm1", "bat", "cmd", "sct",
 ];
 
 /// The kinds of files that are read.
@@ -345,6 +359,8 @@ enum FileKind {
     Html,
     /// An archive or disk image.
     Archive,
+    /// A script: JScript, VBScript, PowerShell or batch commands.
+    Script,
     /// A kind of file that is known but not read.
     Other(&'static str),
 }
@@ -383,6 +399,9 @@ fn file_kind(path: &Path, data: &[u8]) -> FileKind {
             .extension()
             .map(|ending| ending.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
+        if script::is_script(&ending, data) {
+            return FileKind::Script;
+        }
         let named_otherwise = ending != "pdf" && DOCUMENT_ENDINGS.contains(&ending.as_str());
         let start = &data[..data.len().min(1024)];
         match named_otherwise && !start.windows(4).any(|window| window == b"%PDF") {
@@ -467,7 +486,7 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     json: bool,
 
-    /// A password to try on encrypted Office files, next to the one that Excel tries by
+    /// A password to try on encrypted Office files and PDFs, next to the one that Excel tries by
     /// itself. Can be given more than once
     #[arg(long, value_name = "TEXT")]
     password: Vec<String>,
@@ -873,6 +892,15 @@ fn score_risk(features: &Features) -> Triage {
         reasons.push(format!("Contains {} URI action(s)", uri_count));
     }
 
+    // A link over a picture or over much of a page
+    if !features.click_targets.is_empty() {
+        score += 2;
+        reasons.push(format!(
+            "A link lies over a picture or covers much of a page: {}",
+            features.click_targets[0].url
+        ));
+    }
+
     // Unreferenced objects
     if features.unreferenced_object_count >= 10 {
         score += 2;
@@ -1049,6 +1077,18 @@ fn write_text_report(path: &Path, report: &Report) {
     }
     lines.push(String::new());
 
+    if !features.click_targets.is_empty() {
+        lines.push("Links The Reader Is Meant To Click".into());
+        lines.push("----------------------------------".into());
+        for target in &features.click_targets {
+            lines.push(format!(
+                "- {} (page object {}, {})",
+                target.url, target.page, target.why
+            ));
+        }
+        lines.push(String::new());
+    }
+
     lines.push("Action Types".into());
     lines.push("------------".into());
     if features.action_types.is_empty() {
@@ -1200,6 +1240,14 @@ fn write_text_report(path: &Path, report: &Report) {
         for module in &document.macros {
             lines.push(format!("macro {} ({} bytes)", module.name, module.size));
         }
+        for decoded in &document.decoded {
+            let shown: String = decoded.text.chars().take(300).collect();
+            lines.push(format!(
+                "unpacked text ({}): {}",
+                decoded.chain,
+                shown.replace(['\r', '\n'], " ")
+            ));
+        }
         for url in &document.urls {
             lines.push(format!("url {url}"));
         }
@@ -1300,6 +1348,20 @@ fn write_document_text_report(path: &Path, report: &Report) {
         lines.push(String::new());
     }
 
+    if !document.decoded.is_empty() {
+        lines.push(format!("Unpacked Text ({})", document.decoded.len()));
+        lines.push("-------------".into());
+        for decoded in &document.decoded {
+            lines.push(format!(
+                "{}: {} bytes, sha256 {}",
+                decoded.chain, decoded.size, decoded.sha256
+            ));
+            let shown: String = decoded.text.chars().take(300).collect();
+            lines.push(format!("  {}", shown.replace(['\r', '\n'], " ")));
+        }
+        lines.push(String::new());
+    }
+
     lines.push(format!("URLs ({}):", document.urls.len()));
     for u in &document.urls {
         lines.push(format!("- {}", u));
@@ -1337,6 +1399,8 @@ fn write_document_text_report(path: &Path, report: &Report) {
 
 /// Finds the URLs in the text of a document and what is unusual about them.
 fn find_urls(document: &mut document::DocumentFeatures) {
+    // What is packed in the text is unpacked first, so that the URLs inside it are found
+    decode::layers(document);
     // A URL ends where the markup of the document goes on, and a full stop or comma after it
     // belongs to the sentence
     let urls: BTreeSet<String> = extract_urls(&document.text)
@@ -1470,20 +1534,24 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
         FileKind::Pdf => {
             let features = pdf_features(&data);
             let mut triage = score_risk(&features);
-            // The files that are embedded in the PDF, and what they add to its score
-            let document = (!features.attachments.is_empty()).then(|| {
-                let mut document = ole::pdf_attachments(&features.attachments, 0);
+            // The files that are embedded in the PDF and its JavaScript, and what they add
+            // to its score
+            let document = pdf_contents(&features, 0).map(|mut document| {
                 find_urls(&mut document);
                 document
             });
             if let Some(document) = &document {
                 let inner = score_document(document);
+                let within = match features.scripts.is_empty() {
+                    true => "Embedded file",
+                    false => "Inside the PDF",
+                };
                 triage.score += inner.score;
                 triage.reasons.extend(
                     inner
                         .reasons
                         .iter()
-                        .map(|reason| format!("Embedded file: {reason}")),
+                        .map(|reason| format!("{within}: {reason}")),
                 );
                 triage.severity = severity_of(triage.score).to_string();
             }
@@ -1537,6 +1605,12 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
             let triage = score_document(&document);
             ("archive", None, Some(document), triage)
         }
+        FileKind::Script => {
+            let mut document = script::examine(&data);
+            find_urls(&mut document);
+            let triage = score_document(&document);
+            ("script", None, Some(document), triage)
+        }
         FileKind::Other(why) => return Err(why.to_string()),
     };
 
@@ -1570,6 +1644,37 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
     write_text_report(&txt_path, &report);
 
     Ok((report, json_path, txt_path))
+}
+
+/// What is inside a PDF that is examined like a document of its own: the files that are
+/// embedded in it, and its JavaScript. `None` if it has neither.
+fn pdf_contents(features: &Features, depth: usize) -> Option<document::DocumentFeatures> {
+    if features.attachments.is_empty() && features.scripts.is_empty() {
+        return None;
+    }
+    let mut document = ole::pdf_attachments(&features.attachments, depth);
+    if !features.scripts.is_empty() {
+        document.description = "JavaScript and files inside the PDF".to_string();
+    }
+    for (number, source) in &features.scripts {
+        let name = format!("JavaScript in object {number}");
+        script::checks(&mut document, &name, source);
+        document.text.push_str(source);
+        document.text.push('\n');
+        // Every character of the script is one byte or one character of the file
+        let bytes = source.clone().into_bytes();
+        document.macros.push(document::Macro {
+            name,
+            size: bytes.len() as u64,
+            sha256: sha256_digest(&bytes),
+            source: source.chars().take(vba::MOST_SOURCE_REPORTED).collect(),
+            bytes: match document::KEEP_BYTES.load(std::sync::atomic::Ordering::Relaxed) {
+                true => bytes,
+                false => Vec::new(),
+            },
+        });
+    }
+    Some(document)
 }
 
 /// Saves the source of the macros and the embedded files of a document into a folder, with an
@@ -1609,6 +1714,17 @@ fn extract(document: &document::DocumentFeatures, folder: &Path) -> Result<Optio
         ));
         files.push((name, &embedded.bytes));
     }
+    for (number, decoded) in document.decoded.iter().enumerate() {
+        if decoded.bytes.is_empty() {
+            continue;
+        }
+        let name = format!("unpacked_{:02}_{}.txt", number + 1, &decoded.sha256[..16]);
+        index.push(format!(
+            "{name}\tunpacked text\t{} bytes\t{}",
+            decoded.size, decoded.chain
+        ));
+        files.push((name, &decoded.bytes));
+    }
     if files.is_empty() {
         return Ok(None);
     }
@@ -1640,17 +1756,27 @@ fn pdf_features(data: &[u8]) -> Features {
     let uri_objects_dump = found.uri_object_text;
     let encryption = found.encryption;
     let mut analysis_notes = found.notes;
-    if encryption.is_some() {
-        analysis_notes
-            .push("the file is encrypted: its strings and streams were searched as they are, without decrypting them".to_string());
+    match &encryption {
+        Some(stated) if stated.opened => analysis_notes.push(
+            match stated.password.as_deref() {
+                Some("") | None => "the file is encrypted and opens without a password: it was decrypted and read",
+                Some(_) => "the file is encrypted and opens with a password that was given: it was decrypted and read",
+            }
+            .to_string(),
+        ),
+        Some(_) => analysis_notes
+            .push("the file is encrypted: its strings and streams were searched as they are, without decrypting them".to_string()),
+        None => {}
     }
+    // The text of an encrypted file that was opened is that of its decrypted copy
+    let plain: &[u8] = found.plain.as_deref().unwrap_or(data);
 
     // The text in which URLs, actions and keywords are searched: the decoded object streams and
     // the readable text of the file. The objects with a URI are in one of the two already
     let mut combined_text = String::new();
     combined_text.push_str(&found.decoded_text);
     combined_text.push('\n');
-    combined_text.push_str(&keywords::readable_text(data, 6));
+    combined_text.push_str(&keywords::readable_text(plain, 6));
 
     let urls = extract_urls(&combined_text);
     let domains: Vec<String> = {
@@ -1679,8 +1805,14 @@ fn pdf_features(data: &[u8]) -> Features {
     let action_dictionary_anomalies = parse_action_dictionary_anomalies(&combined_text);
     let raw_structure = analyze_raw_pdf_structure(data);
 
+    // A link has the name /URI twice, as the kind of its action and as the key of its
+    // address: where the objects could be read the keys are counted, otherwise half the names
+    let named_uris = pdfid_counts.get("/URI").copied().unwrap_or(0);
     let combined_uri_count = *[
-        pdfid_counts.get("/URI").copied().unwrap_or(0),
+        match object_uri_count {
+            0 => (named_uris + 1) / 2,
+            _ => 0,
+        },
         object_uri_count,
         action_types.get("URI").copied().unwrap_or(0),
         uri_object_ids.len() as i64,
@@ -1715,7 +1847,9 @@ fn pdf_features(data: &[u8]) -> Features {
         uri_objects_dump,
         encryption,
         analysis_notes,
+        click_targets: found.click_targets,
         attachments: found.attachments,
+        scripts: found.scripts,
     };
 
     features.exploit_signals = exploit_signal_summary(&features);
@@ -2098,7 +2232,13 @@ mod tests {
             .collect();
         assert_eq!(
             ids,
-            ["attached_file", "embedded_script", "risky_attachment"]
+            [
+                "attached_file",
+                "embedded_script",
+                "script_runs_program",
+                "script_hides",
+                "risky_attachment"
+            ]
         );
 
         // An email with a PDF attached that starts a program

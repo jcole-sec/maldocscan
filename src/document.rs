@@ -74,6 +74,9 @@ pub struct DocumentFeatures {
     /// The VBA macros of the document.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub macros: Vec<Macro>,
+    /// The texts that were packed in the document, unpacked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decoded: Vec<crate::decode::Decoded>,
     pub urls: Vec<String>,
     pub domains: Vec<String>,
     pub url_risks: BTreeMap<String, Vec<String>>,
@@ -167,6 +170,10 @@ impl DocumentFeatures {
             "script" | "HTML application" => {
                 self.found("embedded_script", "A script is embedded", 5, name)
             }
+            // Data that is no known kind of file: machine code, or a program under a key
+            "unknown" => {
+                crate::shellcode::note(self, name, bytes);
+            }
             _ => {}
         }
         self.embedded.push(Embedded {
@@ -211,6 +218,15 @@ impl DocumentFeatures {
         for mut module in inner.macros {
             module.name = format!("{within}: {}", module.name);
             self.macros.push(module);
+        }
+        for decoded in inner.decoded {
+            if !self
+                .decoded
+                .iter()
+                .any(|known| known.sha256 == decoded.sha256)
+            {
+                self.decoded.push(decoded);
+            }
         }
         self.analysis_notes.extend(
             inner

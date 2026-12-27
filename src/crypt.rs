@@ -36,6 +36,11 @@ impl Opened {
     }
 }
 
+/// The passwords that were given, for other kinds of files as well.
+pub(crate) fn given() -> Vec<String> {
+    GIVEN.get().cloned().unwrap_or_default()
+}
+
 /// The passwords to try: the one of Excel first.
 fn passwords() -> Vec<String> {
     let mut all = vec![DEFAULT_PASSWORD.to_string()];
@@ -65,7 +70,7 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
 
 /// The ways of hashing that the files use.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Hash {
+pub(crate) enum Hash {
     Md5,
     Sha1,
     Sha256,
@@ -85,7 +90,7 @@ impl Hash {
     }
 
     /// The hash of the parts, one after the other.
-    fn of(self, parts: &[&[u8]]) -> Vec<u8> {
+    pub(crate) fn of(self, parts: &[&[u8]]) -> Vec<u8> {
         fn digest<D: sha2::Digest>(parts: &[&[u8]]) -> Vec<u8> {
             let mut hasher = D::new();
             for part in parts {
@@ -104,14 +109,14 @@ impl Hash {
 }
 
 /// AES with a key of 16, 24 or 32 bytes.
-enum Aes {
+pub(crate) enum Aes {
     Small(aes::Aes128),
     Middle(aes::Aes192),
     Large(aes::Aes256),
 }
 
 impl Aes {
-    fn new(key: &[u8]) -> Option<Aes> {
+    pub(crate) fn new(key: &[u8]) -> Option<Aes> {
         match key.len() {
             16 => aes::Aes128::new_from_slice(key).ok().map(Aes::Small),
             24 => aes::Aes192::new_from_slice(key).ok().map(Aes::Middle),
@@ -137,7 +142,7 @@ impl Aes {
     }
 
     /// Decrypts whole blocks that are chained, starting from `start`.
-    fn decrypt_chained(&self, data: &mut [u8], start: &[u8]) {
+    pub(crate) fn decrypt_chained(&self, data: &mut [u8], start: &[u8]) {
         let mut before = [0u8; 16];
         for (to, from) in before.iter_mut().zip(start) {
             *to = *from;
@@ -155,14 +160,14 @@ impl Aes {
 }
 
 /// The RC4 cipher.
-struct Rc4 {
+pub(crate) struct Rc4 {
     state: [u8; 256],
     first: u8,
     second: u8,
 }
 
 impl Rc4 {
-    fn new(key: &[u8]) -> Rc4 {
+    pub(crate) fn new(key: &[u8]) -> Rc4 {
         let mut state = [0u8; 256];
         for (index, value) in state.iter_mut().enumerate() {
             *value = index as u8;
@@ -189,7 +194,7 @@ impl Rc4 {
         self.state[sum as usize]
     }
 
-    fn apply(&mut self, data: &[u8]) -> Vec<u8> {
+    pub(crate) fn apply(&mut self, data: &[u8]) -> Vec<u8> {
         data.iter().map(|byte| byte ^ self.next()).collect()
     }
 }
