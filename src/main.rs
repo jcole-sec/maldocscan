@@ -783,7 +783,10 @@ fn analyze_raw_pdf_structure(data: &[u8]) -> RawStructure {
     if eof_count > 1 {
         anomalies.push("multiple_eof_markers".to_string());
     }
-    if xref_count == 0 && trailer_count == 0 {
+    // A file of version 1.5 or later may keep its table of objects in a stream, and then
+    // has neither word
+    let table_in_stream = Regex::new(r"/Type\s*/XRef\b").unwrap().is_match(&text);
+    if xref_count == 0 && trailer_count == 0 && !table_in_stream {
         anomalies.push("no_plain_xref_or_trailer_found".to_string());
     }
     if !startxref_values.is_empty() {
@@ -2145,6 +2148,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_of_objects_in_a_stream_is_no_anomaly() {
+        let with_stream = b"%PDF-1.5\n1 0 obj\n<< /Type /XRef /Root 2 0 R >>\nstream\n\nendstream\nendobj\nstartxref\n9\n%%EOF\n";
+        assert_eq!(
+            analyze_raw_pdf_structure(with_stream).anomalies,
+            Vec::<String>::new()
+        );
+        let without = b"%PDF-1.5\n1 0 obj\n<< /Type /Catalog >>\nendobj\nstartxref\n9\n%%EOF\n";
+        assert_eq!(
+            analyze_raw_pdf_structure(without).anomalies,
+            ["no_plain_xref_or_trailer_found"]
+        );
+    }
 
     /// A folder for the files of one test.
     fn folder(name: &str) -> PathBuf {

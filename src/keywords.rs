@@ -171,18 +171,37 @@ struct Reader {
     /// The word was written with at least one `#xx` code.
     hidden: bool,
     inside_stream: bool,
+    /// How many bytes of text came one after the other up to the last byte.
+    text_run: usize,
+    /// How many bytes of text came right before the slash of the name.
+    text_before: usize,
     counts: Counts,
     entropy: Entropy,
 }
 
+/// How many bytes of text have to stand before or after a name inside a stream for it to
+/// count. The packed or encrypted data of a stream holds every short run of bytes sooner or
+/// later, `/JS` and `/AA` among them, and those are no names.
+const TEXT_AROUND: usize = 8;
+
+fn is_text(byte: u8) -> bool {
+    matches!(byte, 0x20..=0x7e | b'\t' | b'\r' | b'\n')
+}
+
 impl Reader {
-    fn end_word(&mut self) {
+    /// Ends the word that is being read. `rest` is the file from the byte after the word.
+    fn end_word(&mut self, rest: &[u8]) {
         if self.word.is_empty() {
             return;
         }
         let word = String::from_utf8_lossy(&self.word).into_owned();
         if self.name {
-            if let Some(count) = self.counts.names.get_mut(&format!("/{word}")) {
+            let by_chance = self.inside_stream
+                && self.text_before < TEXT_AROUND
+                && !(rest.len() >= TEXT_AROUND && rest[..TEXT_AROUND].iter().all(|&b| is_text(b)));
+            if by_chance {
+                // Bytes of a stream that happen to spell a name
+            } else if let Some(count) = self.counts.names.get_mut(&format!("/{word}")) {
                 *count += 1;
                 if self.hidden {
                     *self
@@ -237,6 +256,8 @@ pub fn count(data: &[u8]) -> Counts {
         name: false,
         hidden: false,
         inside_stream: false,
+        text_run: 0,
+        text_before: 0,
         counts: Counts::default(),
         entropy: Entropy {
             all: [0; 256],
@@ -277,17 +298,22 @@ pub fn count(data: &[u8]) -> Counts {
                     }
                     at += 2;
                 }
-                _ => reader.end_word(),
+                _ => reader.end_word(&data[at..]),
             }
         } else {
-            reader.end_word();
+            reader.end_word(&data[at..]);
             reader.name = byte == b'/';
+            reader.text_before = reader.text_run;
         }
+        reader.text_run = match is_text(byte) {
+            true => reader.text_run + 1,
+            false => 0,
+        };
         reader.entropy.add(byte, reader.inside_stream);
         end_of_file.add(byte);
         at += 1;
     }
-    reader.end_word();
+    reader.end_word(&[]);
     end_of_file.end();
 
     let mut counts = reader.counts;
@@ -457,6 +483,25 @@ mod tests {
             (counts.words[END_OF_FILE], counts.after_last_end_of_file),
             (1, Some(0))
         );
+    }
+
+    #[test]
+    fn bytes_of_a_stream_that_happen_to_spell_a_name_are_not_counted() {
+        // Packed data holds every short run of bytes sooner or later
+        let mut data = b"%PDF-1.4\n1 0 obj\n<< >>\nstream\n".to_vec();
+        data.extend(b"\x00\x91\xfe/JS\x07\x80\xc3\x01\xff/AA\x8a\x02");
+        data.extend(b"\nendstream\nendobj\n2 0 obj\n<< /AA 3 0 R >>\nendobj\n");
+        let counts = count(&data);
+        assert_eq!(counts.names["/JS"], 0);
+        assert_eq!(counts.names["/AA"], 1);
+
+        // Text in a stream is still read: with text before the name, or after it
+        let mut data = b"%PDF-1.4\n1 0 obj\n<< >>\nstream\n".to_vec();
+        data.extend(b"<< /S /JavaScript /JS (app.alert\\(1\\)) >>\x00\x91/JS 12 0 R >>");
+        data.extend(b"\nendstream\nendobj\n");
+        let counts = count(&data);
+        assert_eq!(counts.names["/JS"], 2);
+        assert_eq!(counts.names["/JavaScript"], 1);
     }
 
     #[test]

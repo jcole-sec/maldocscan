@@ -950,10 +950,14 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
         document.trailer_references.iter().copied().collect();
     let mut defined = BTreeSet::new();
     for object in &document.objects {
-        defined.insert((object.number, object.generation));
+        // Nothing refers to an object stream or to a table of objects that is a stream
+        if !matches!(object.kind.as_deref(), Some("/ObjStm" | "/XRef")) {
+            defined.insert((object.number, object.generation));
+        }
         referenced.extend(object.references.iter().copied());
     }
-    findings.unreferenced = defined.difference(&referenced).copied().collect();
+    // An object stream that was not read may refer to any object
+    let mut all_read = true;
 
     let mut uri_objects = BTreeSet::new();
     let mut texts: Vec<(i64, String)> = Vec::new();
@@ -994,6 +998,7 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
                 "object stream {} was not decoded: the size limit is reached",
                 object.number
             ));
+            all_read = false;
             continue;
         }
         let decoded = match filters::decode(
@@ -1007,6 +1012,7 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
                     "object stream {} was not decoded: {error}",
                     object.number
                 ));
+                all_read = false;
                 continue;
             }
         };
@@ -1019,12 +1025,14 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
                 "object stream {} does not say what it holds",
                 object.number
             ));
+            all_read = false;
             continue;
         };
         for (number, bytes) in held_objects(&decoded, count, first) {
             held_all.push((number as u64, bytes.to_vec()));
             names.extend(named_files(bytes));
             let content = tokens_of(bytes);
+            referenced.extend(references(bytes, &content));
             let uris = uri_keys(bytes, &content);
             if uris > 0 {
                 for address in addresses(bytes) {
@@ -1088,6 +1096,12 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
                 object.number
             )),
         }
+    }
+
+    // The objects that nothing refers to. The objects inside object streams refer to others
+    // as well: where one of those streams was not read, nothing can be said
+    if all_read {
+        findings.unreferenced = defined.difference(&referenced).copied().collect();
     }
 
     // The dictionary of every object by its number. Of several with a number the last counts
@@ -1369,6 +1383,31 @@ mod tests {
         assert_eq!(texts, ["4", "5"]);
         assert!(findings.uri_object_text["4"].starts_with("4 0 obj\n<< /Type /Action"));
         assert!(findings.uri_object_text["4"].ends_with("endobj"));
+    }
+
+    #[test]
+    fn what_the_objects_in_object_streams_refer_to_is_referred_to() {
+        let (content, first) = object_stream(&[(10, "<< /Type /Pages /Kids [6 0 R] >>")]);
+        let dictionary = format!("/Type /ObjStm /N 1 /First {first} /Filter /ASCIIHexDecode");
+        let table = stream("/Type /XRef /Root 1 0 R", b"");
+        let objects: [(u64, &[u8]); 5] = [
+            (1, CATALOG),
+            (5, &stream(&dictionary, &hex(&content))),
+            (6, b"<< /Type /Page >>"),
+            (7, b"<< /Left /Alone >>"),
+            (8, &table),
+        ];
+        // Nothing refers to the object stream or to the table either, and they are not counted
+        assert_eq!(examine(&pdf(&objects, "")).unreferenced, [(7, 0)]);
+
+        // Where an object stream is not read, nothing is said
+        let damaged = format!("/Type /ObjStm /N 1 /First {first} /Filter /FlateDecode");
+        let mut objects = objects;
+        let unread = stream(&damaged, b"not packed");
+        objects[1] = (5, &unread);
+        let found = examine(&pdf(&objects, ""));
+        assert_eq!(found.unreferenced, []);
+        assert_eq!(found.notes.len(), 1);
     }
 
     #[test]
