@@ -1,0 +1,240 @@
+//! Looks at HTML pages, HTML applications and SVG pictures.
+//!
+//! Such a file is sent as an attachment to carry a file past scanners (the page puts it
+//! together in the browser), to ask for a password, or to run script. What such pages do is
+//! searched in their text, and data that is packed into the page is unpacked and examined.
+
+use crate::document::{kind_of, DocumentFeatures};
+use crate::{mime, ole};
+use regex::Regex;
+
+/// The most packed pieces of one page that are unpacked.
+const MOST_PACKED: usize = 5;
+
+/// Notes what a page does that harmful pages do. `name` says which page it is.
+pub fn checks(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: usize) {
+    let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+
+    let builds_file = has(&[
+        "mssaveoropenblob",
+        "createobjecturl",
+        "new blob(",
+        "download=",
+    ]);
+    let unpacks = has(&["atob(", "fromcharcode", "unescape(", "decodeuricomponent("]);
+    if builds_file && unpacks {
+        features.found(
+            "html_smuggling",
+            "A page puts a file together in the browser and offers it for download, which carries the file past scanners",
+            6,
+            name,
+        );
+    }
+    if has(&["type=\"password\"", "type='password'", "type=password"]) {
+        features.found("credential_form", "A page asks for a password", 5, name);
+    } else if unpacks && text.contains("<script") && text.contains("document.write") {
+        features.found(
+            "html_obfuscation",
+            "A page writes itself from packed text when it is opened",
+            3,
+            name,
+        );
+    }
+    if text.contains("<hta:application") {
+        features.found(
+            "html_application",
+            "An HTML application, which runs with the rights of a program when it is opened",
+            6,
+            name,
+        );
+    }
+    if has(&[
+        "activexobject",
+        "wscript.shell",
+        "shell.application",
+        "getobject(",
+    ]) {
+        features.found(
+            "html_runs_program",
+            "A page reaches for the scripting objects that start programs",
+            6,
+            name,
+        );
+    }
+    if text.contains("<svg") && text.contains("<script") {
+        features.found(
+            "svg_script",
+            "An SVG picture has script in it, which runs when the picture is opened in a browser",
+            4,
+            name,
+        );
+    }
+    if has(&[
+        "http-equiv=\"refresh\"",
+        "http-equiv='refresh'",
+        "http-equiv=refresh",
+        "location.href",
+        "location.replace(",
+        "window.location",
+        "location.assign(",
+    ]) {
+        features.found(
+            "html_redirect",
+            "A page sends the browser on to another address",
+            2,
+            name,
+        );
+    }
+
+    // Data that is packed into the page: what it is shows when it is unpacked
+    let packed = Regex::new(r"[A-Za-z0-9+/]{2000,}={0,2}").expect("a fixed pattern");
+    let source = String::from_utf8_lossy(bytes);
+    for (number, found) in packed.find_iter(&source).take(MOST_PACKED).enumerate() {
+        let unpacked = mime::base64(found.as_str().as_bytes());
+        let kind = kind_of(&unpacked);
+        if matches!(kind, "unknown" | "picture" | "markup text") {
+            continue;
+        }
+        let place = format!("{name}: packed data {}", number + 1);
+        features.found(
+            "html_packed_file",
+            "A file is packed into the text of a page",
+            3,
+            &format!("{place} ({kind}, {} bytes)", unpacked.len()),
+        );
+        features.embed(&place, &unpacked);
+        features.search(&unpacked);
+        if let Some(inner) = ole::inside(&unpacked, depth) {
+            features.absorb(inner, &place);
+        }
+    }
+}
+
+/// Whether the bytes start as an HTML page or an SVG picture does.
+pub fn is_page(data: &[u8]) -> bool {
+    let start = String::from_utf8_lossy(&data[..data.len().min(2048)]).to_ascii_lowercase();
+    let start = start.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    [
+        "<!doctype html",
+        "<html",
+        "<svg",
+        "<hta:",
+        "<head",
+        "<script",
+        "<body",
+    ]
+    .iter()
+    .any(|tag| start.starts_with(tag))
+        || ((start.starts_with("<?xml") || start.starts_with("<!--"))
+            && (start.contains("<svg") || start.contains("<html")))
+}
+
+/// Looks at an HTML page, HTML application or SVG picture.
+pub fn examine(data: &[u8]) -> DocumentFeatures {
+    examine_inside(data, 0)
+}
+
+/// Looks at a page that is `depth` documents deep inside another.
+pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
+    let mut features = DocumentFeatures::default();
+    let lower = String::from_utf8_lossy(&data[..data.len().min(65_536)]).to_ascii_lowercase();
+    features.description = if lower.contains("<hta:application") {
+        "HTML application"
+    } else if lower.contains("<svg") && !lower.contains("<html") {
+        "SVG picture"
+    } else {
+        "HTML page"
+    }
+    .to_string();
+    features.search(data);
+    features.text.push_str(&String::from_utf8_lossy(data));
+    features.text.push('\n');
+    checks(&mut features, "the page", data, depth);
+    features
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(features: &DocumentFeatures) -> Vec<&str> {
+        features
+            .indicators
+            .iter()
+            .map(|indicator| indicator.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn pages_are_told_from_other_text() {
+        assert!(is_page(b"\xef\xbb\xbf  <!DOCTYPE html><html></html>"));
+        assert!(is_page(b"<HTML><body>x</body></HTML>"));
+        assert!(is_page(
+            b"<?xml version=\"1.0\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+        ));
+        assert!(is_page(b"<script>var a;</script>"));
+        assert!(!is_page(b"<?xml version=\"1.0\"?><note/>"));
+        assert!(!is_page(b"plain text with <html> in it"));
+        assert!(!is_page(b""));
+    }
+
+    #[test]
+    fn a_plain_page_has_no_indicators() {
+        let features = examine(b"<!DOCTYPE html><html><body><p>See <a href=\"https://example.test/a\">this</a></p><script>console.log(1)</script></body></html>");
+        assert_eq!(features.description, "HTML page");
+        assert_eq!(ids(&features), Vec::<&str>::new());
+        assert!(features.text.contains("https://example.test/a"));
+    }
+
+    #[test]
+    fn what_harmful_pages_do_is_found() {
+        let application = examine(b"<html><head><HTA:APPLICATION id=\"a\"/><script language=\"VBScript\">CreateObject(\"WScript.Shell\").Run \"calc\"</script></head></html>");
+        assert_eq!(application.description, "HTML application");
+        assert_eq!(ids(&application), ["html_application", "html_runs_program"]);
+
+        let picture = examine(b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"><script>window.location = 'https://example.test/x'</script></svg>");
+        assert_eq!(picture.description, "SVG picture");
+        assert_eq!(ids(&picture), ["svg_script", "html_redirect"]);
+
+        let form = examine(
+            b"<html><form action=\"https://example.test/c\"><input type=\"password\"></form></html>",
+        );
+        assert_eq!(ids(&form), ["credential_form"]);
+    }
+
+    #[test]
+    fn a_file_that_is_packed_into_a_page_is_unpacked() {
+        let mut program = b"MZ\x90\x00".to_vec();
+        program.extend((0..3000u32).map(|number| (number % 251) as u8));
+        const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut packed = String::new();
+        for three in program.chunks(3) {
+            let bits = (three[0] as u32) << 16
+                | (*three.get(1).unwrap_or(&0) as u32) << 8
+                | *three.get(2).unwrap_or(&0) as u32;
+            for place in 0..4 {
+                packed.push(match place <= three.len() {
+                    true => LETTERS[(bits >> (18 - 6 * place) & 63) as usize] as char,
+                    false => '=',
+                });
+            }
+        }
+        let page = format!("<html><script>var d = atob('{packed}'); var b = new Blob([d]); a.href = URL.createObjectURL(b);</script></html>");
+        let features = examine(page.as_bytes());
+        assert_eq!(
+            ids(&features),
+            ["html_smuggling", "html_packed_file", "embedded_program"]
+        );
+        assert_eq!(features.embedded[0].size, program.len() as u64);
+        assert_eq!(features.embedded[0].kind, "Windows program");
+        assert_eq!(features.embedded[0].name, "the page: packed data 1");
+
+        // Packed data that is nothing known is left alone
+        let noise = format!(
+            "<html><img src=\"data:image/png;base64,{}\"></html>",
+            "QUJD".repeat(600)
+        );
+        assert_eq!(ids(&examine(noise.as_bytes())), Vec::<&str>::new());
+    }
+}

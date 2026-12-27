@@ -160,7 +160,13 @@ mod tests {
         ));
         assert_eq!(
             ids(&features),
-            ["attached_file", "embedded_script", "risky_attachment"]
+            [
+                "attached_file",
+                "embedded_script",
+                "html_application",
+                "html_runs_program",
+                "risky_attachment"
+            ]
         );
         assert_eq!(
             features.indicators[0].evidence,
@@ -173,8 +179,8 @@ mod tests {
         assert_eq!(features.embedded[0].name, "attached file 2");
         assert_eq!(features.embedded[0].size, script.len() as u64);
         // The name is there twice: alone and with the folder it came from
-        assert_eq!(features.indicators[2].evidence, ["invoice 2026 (copy).hta"]);
-        assert_eq!(features.indicators[2].count, 2);
+        assert_eq!(features.indicators[4].evidence, ["invoice 2026 (copy).hta"]);
+        assert_eq!(features.indicators[4].count, 2);
     }
 
     #[test]
