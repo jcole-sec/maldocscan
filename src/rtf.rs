@@ -256,7 +256,7 @@ fn object(bytes: &[u8]) -> Option<Object<'_>> {
 }
 
 /// The file inside a Packager object: the name it had, and its bytes.
-fn packaged(data: &[u8]) -> Option<(String, &[u8])> {
+pub fn packaged(data: &[u8]) -> Option<(String, &[u8])> {
     let mut reader = Reader { bytes: data, at: 0 };
     reader.take(2)?;
     let label = reader.ended_text()?;
@@ -276,6 +276,11 @@ fn has(bytes: &[u8], what: &[u8]) -> bool {
 
 /// Looks at an RTF file.
 pub fn examine(data: &[u8]) -> DocumentFeatures {
+    examine_inside(data, 0)
+}
+
+/// Looks at an RTF file that is `depth` documents deep inside another.
+pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
     let mut features = DocumentFeatures::default();
     features.search(data);
 
@@ -461,10 +466,14 @@ pub fn examine(data: &[u8]) -> DocumentFeatures {
                         features.found("packaged_file", "A file is embedded with the Packager, which unpacks it to the temporary folder", 4, &name);
                         features.embed(&name, file);
                     }
-                    None if !object.data.is_empty() => features.embed(
-                        &format!("object {} ({})", number, object.class),
-                        object.data,
-                    ),
+                    None if !object.data.is_empty() => {
+                        let place = format!("object {} ({})", number, object.class);
+                        features.embed(&place, object.data);
+                        // An object is an OLE file most of the time: it is looked into
+                        if let Some(inner) = crate::ole::inside(object.data, depth) {
+                            features.absorb(inner, &place);
+                        }
+                    }
                     None => {}
                 }
             }

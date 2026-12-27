@@ -7,7 +7,7 @@
 //! programs, macro sheets, and embedded objects.
 
 use crate::document::DocumentFeatures;
-use crate::{rtf, zip};
+use crate::{ole, zip};
 use regex::Regex;
 
 /// The most bytes that one part may have.
@@ -183,31 +183,8 @@ fn content(features: &mut DocumentFeatures, name: &str, xml: &str) {
             .iter()
             .filter_map(|tag| attribute(tag, "instr")),
     );
-    let dde = Regex::new(r"\bDDE(AUTO)?\b").expect("a fixed pattern");
     for instruction in instructions {
-        let upper = instruction.to_ascii_uppercase();
-        let evidence = format!("{name}: {}", instruction.trim());
-        // Word reads DDE and DDEAUTO also when quote marks or other fields are put between the letters
-        if dde.is_match(&upper) {
-            features.found(
-                "dde_field",
-                "A DDE field, which can start a program when the file is opened",
-                5,
-                &evidence,
-            );
-        }
-        if (upper.contains("INCLUDEPICTURE") || upper.contains("INCLUDETEXT"))
-            && (upper.contains("HTTP") || upper.contains("\\\\\\\\"))
-        {
-            features.found(
-                "remote_include",
-                "A field loads content from an address",
-                2,
-                &evidence,
-            );
-        }
-        features.text.push_str(&instruction);
-        features.text.push('\n');
+        features.field(name, &instruction);
     }
 
     // DDE links in Excel
@@ -273,7 +250,7 @@ fn content(features: &mut DocumentFeatures, name: &str, xml: &str) {
                 features.found(
                     "ribbon_auto_start",
                     "The ribbon of the file runs a macro when it is loaded",
-                    3,
+                    1,
                     &format!("{name}: {macro_name}"),
                 );
             }
@@ -327,7 +304,7 @@ pub fn examine(data: &[u8]) -> DocumentFeatures {
 }
 
 /// Looks at an Office Open XML file that is `depth` documents deep inside another.
-fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
+pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
     let mut features = DocumentFeatures::default();
     let entries = zip::entries(data);
     let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
@@ -384,7 +361,18 @@ fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
         read_total += bytes.len();
 
         if is_macros {
-            features.found("vba_macros", "The file holds VBA macros", 5, name);
+            // The project is an OLE file: its macros are read
+            let project = ole::inside(&bytes, depth)
+                .filter(|inner| inner.has("vba_macros") || inner.has("empty_vba_project"));
+            match project {
+                Some(inner) => features.absorb(inner, name),
+                None => {
+                    features.found("vba_macros", "The file holds VBA macros", 5, name);
+                    features.analysis_notes.push(format!(
+                        "{name}: the source of the macros could not be read"
+                    ));
+                }
+            }
             features.embed(name, &bytes);
         } else if is_markup {
             let xml = String::from_utf8_lossy(&bytes);
@@ -413,10 +401,8 @@ fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
             features.embed(name, &bytes);
             features.search(&bytes);
             // A document inside the document is looked into
-            if crate::document::kind_of(&bytes) == "RTF" {
-                features.absorb(rtf::examine(&bytes), name);
-            } else if depth < 2 && is_document(&zip::entries(&bytes)) {
-                features.absorb(examine_inside(&bytes, depth + 1), name);
+            if let Some(inner) = ole::inside(&bytes, depth) {
+                features.absorb(inner, name);
             }
         }
     }
