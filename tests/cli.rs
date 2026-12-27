@@ -475,6 +475,113 @@ fn embedded_files_are_saved_when_asked_for() {
 }
 
 #[test]
+fn reports_can_be_printed_listed_and_turned_into_an_exit_code() {
+    let folder = folder("automation");
+    let file = folder.join("order.docm");
+    fs::write(&file, word_with_macros()).unwrap();
+    fs::write(folder.join("plain.pdf"), harmless()).unwrap();
+    let reports = folder.join("reports");
+
+    // The report on standard output, and nothing else
+    let output = analyzer()
+        .arg(&file)
+        .arg("--json")
+        .arg("-o")
+        .arg(&reports)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(printed["file_type"], "ooxml");
+    assert_eq!(printed["triage"]["severity"], "high");
+
+    // The exit code says that a file is at or above a severity
+    let code = |target: &Path, limit: &str, batch: bool| {
+        let mut command = analyzer();
+        if batch {
+            command.arg("--batch-dir");
+        }
+        command
+            .arg(target)
+            .arg("--fail-on")
+            .arg(limit)
+            .arg("-o")
+            .arg(&reports)
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    assert_eq!(code(&file, "high", false), Some(3));
+    assert_eq!(code(&folder.join("plain.pdf"), "low", false), Some(0));
+    assert_eq!(code(&folder, "medium", true), Some(3));
+    let refused = analyzer()
+        .arg(&file)
+        .arg("--fail-on")
+        .arg("severe")
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+
+    // The file of what can be searched for elsewhere
+    let listed = folder.join("listed");
+    let output = analyzer()
+        .arg(&file)
+        .arg("--iocs")
+        .arg("-o")
+        .arg(&listed)
+        .output()
+        .unwrap();
+    assert!(text(&output).contains("IOC file: "), "{}", text(&output));
+    let csv = fs::read_to_string(&saved(&listed, ".csv")[0]).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(
+        lines[0],
+        "file,file_sha256,severity,score,kind,value,detail"
+    );
+    let has = |kind: &str, value: &str| {
+        lines
+            .iter()
+            .any(|line| line.contains(",high,") && line.contains(&format!(",{kind},{value}")))
+    };
+    assert!(has("url", "http://198.51.100.7/login/t.dotm"), "{csv}");
+    assert!(has("domain", "198.51.100.7"), "{csv}");
+    assert!(has("indicator", "vba_macros"), "{csv}");
+    assert!(has("indicator", "remote_template"), "{csv}");
+    assert!(has("embedded_sha256", ""), "{csv}");
+    assert!(has("file_hash", ""), "{csv}");
+
+    let output = analyzer()
+        .arg("--batch-dir")
+        .arg(&folder)
+        .arg("--iocs")
+        .arg("-o")
+        .arg(&listed)
+        .output()
+        .unwrap();
+    assert!(
+        text(&output).contains("Batch IOC file: "),
+        "{}",
+        text(&output)
+    );
+    let batch = saved(&listed, ".csv")
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("batch_iocs_")
+        })
+        .unwrap();
+    let csv = fs::read_to_string(batch).unwrap();
+    assert!(
+        csv.contains("plain.pdf") && csv.contains("order.docm"),
+        "{csv}"
+    );
+    assert_eq!(csv.matches("file,file_sha256").count(), 1);
+}
+
+#[test]
 fn a_folder_with_several_kinds_of_files_is_analyzed() {
     let folder = folder("kinds");
     fs::write(folder.join("a.pdf"), harmless()).unwrap();

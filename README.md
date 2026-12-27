@@ -221,11 +221,25 @@ Options:
 | `--workers <N>` | With `--batch-dir`, how many files are analyzed at the same time (default: the number of processors, at most 8) |
 | `-o, --output-dir <DIR>` | Where the reports are saved (default: `pdf_analysis_reports`) |
 | `--extract` | Save the source of macros and the embedded files next to the reports |
+| `--iocs` | Save a CSV file of hashes, URLs, domains, embedded files, macros and indicators |
+| `--json` | For a single file, print the JSON report instead of the summary |
+| `--fail-on <SEVERITY>` | End with exit code 3 if a file is `low`, `medium` or `high`, or above |
 | `-V, --version` | Print the version |
 
 For each file a JSON report and a text report are saved, and for a batch also a summary of all files.
 
 With `--extract`, the source of every macro and every embedded or attached file is saved into a folder `<name>_extracted_<time>` next to the reports. The files are named `macro_01_<module>.txt` and `file_01_<start of the SHA-256>.bin`, whatever they are, so that nothing can be started from the folder by mistake. `index.txt` in the folder says which file is what, and the report names the folder in `extracted_to`. The saved files may be harmful: handle them as you handle the document itself. Nothing is extracted from a PDF.
+
+## Use by other programs
+
+- `--json` prints the report of a single file to standard output and nothing else, so it can be piped into `jq` or another program. The reports are saved as well
+- `--iocs` saves `<name>_iocs_<time>.csv`, or `batch_iocs_<time>.csv` for a folder, with one line for each thing that can be searched for elsewhere. The columns are `file`, `file_sha256`, `severity`, `score`, `kind`, `value`, `detail`, and the kinds are `file_hash`, `url`, `domain`, `embedded_sha256`, `macro_sha256`, `indicator` and `reason`. A value that a spreadsheet could read as a formula has a quote mark in front
+- `--fail-on medium` ends with exit code 3 if the file, or any file of the folder, is of that severity or above. Without it the exit code is 0 when the analysis worked, 1 when a single file could not be analyzed and 2 for wrong use
+
+```bash
+maldocscan suspect.docm --json | jq '.triage'
+maldocscan --batch-dir ./incoming --iocs --fail-on high -o ./reports || echo "hold the mail"
+```
 
 ## Report
 
