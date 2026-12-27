@@ -388,21 +388,29 @@ fn an_office_file_is_known_by_its_content_and_analyzed() {
         "{written}"
     );
 
-    // A ZIP file that is not an Office document is not taken for one
+    // A ZIP file that is not an Office document is read as an archive
     let other = folder.join("archive.docx");
-    fs::write(&other, zip(&[("readme.txt", b"hello")])).unwrap();
+    fs::write(
+        &other,
+        zip(&[("readme.txt", b"hello"), ("run.vbs", b"WScript.Echo 1")]),
+    )
+    .unwrap();
     let output = analyzer()
         .arg(&other)
+        .arg("--json")
         .arg("-o")
         .arg(&reports)
         .output()
         .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        text(&output).contains("a ZIP file that is not an Office document"),
-        "{}",
-        text(&output)
+    assert!(output.status.success(), "{}", text(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["file_type"], "archive");
+    assert_eq!(report["document"]["description"], "ZIP archive");
+    assert_eq!(
+        report["document"]["indicators"][0]["id"],
+        "risky_file_inside"
     );
+    assert_eq!(report["document"]["embedded"][1]["name"], "run.vbs");
 }
 
 #[test]
