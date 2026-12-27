@@ -1,6 +1,6 @@
 # maldocscan
 
-Fast static triage tool for malicious documents, written in Rust. It reads PDF, RTF, and Office files (`.doc`, `.xls`, `.ppt`, `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx` and their variants), Outlook messages (`.msg`), email files (`.eml`), MHTML documents (`.mht`), OneNote sections (`.one`), Windows shortcuts (`.lnk`) and HTML pages (`.html`, `.hta`, `.svg`), it looks into ZIP archives, gzip files and ISO disk images, and it extracts the VBA macros of Office files.
+Fast static triage tool for malicious documents, written in Rust. It reads PDF, RTF, and Office files (`.doc`, `.xls`, `.ppt`, `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx` and their variants), Outlook messages (`.msg`), email files (`.eml`), MHTML documents (`.mht`), OneNote sections (`.one`), Windows shortcuts (`.lnk`), HTML pages (`.html`, `.hta`, `.svg`) and script files (`.js`, `.vbs`, `.ps1`, `.bat`, `.wsf` and others), it looks into ZIP archives, gzip files and ISO disk images, it extracts the VBA macros of Office files and the JavaScript of PDFs, and it unpacks text that is packed in layers.
 
 Up to version 0.1.1 the program was named `pdf_malware_analyzer`.
 
@@ -8,8 +8,10 @@ The application builds on Linux, Windows and macOS with no additional component 
 
 ## What It Does
 
-- Scans PDF, RTF, Office, email, MHTML, OneNote, shortcut and HTML files, and the files inside archives and disk images, for suspicious indicators and exploit-related patterns
-- Extracts the source of VBA macros and reports what they do, and saves macros and embedded files on request
+- Scans PDF, RTF, Office, email, MHTML, OneNote, shortcut, HTML and script files, and the files inside archives and disk images, for suspicious indicators and exploit-related patterns
+- Extracts the source of VBA macros and the JavaScript of PDFs and reports what they do, and saves macros and embedded files on request
+- Unpacks text that is packed in layers (Base64, hex digits, character codes, gzip, XOR with one byte), reports each layer, and searches what comes out for URLs, files and shellcode
+- Names the link of a PDF that the reader is meant to click, and reads PDFs that are encrypted but open without a password
 - Looks into documents that are inside documents
 - Tells the kind of a file from its content, whatever its name says
 - Produces risk scoring and severity (`informational`, `low`, `medium`, `high`)
@@ -74,14 +76,28 @@ flowchart LR
 | Entropy | Of the whole file, inside streams and outside streams |
 | Objects | Every `N G obj ... endobj` from the first byte to the last, without trusting the cross-reference table. Objects that nothing refers to are counted |
 | Object streams | Decoded (Flate, LZW, ASCII85, ASCIIHex, run-length, also in a chain) and searched |
-| URIs | Objects with a `/URI` key, also inside object streams. URLs are checked for an IP address as host, user details in the URL, punycode, many subdomains, suspicious endings, long tokens and lure words |
+| URIs | Objects with a `/URI` key, also inside object streams, and addresses that are written in hex digits. URLs are checked for an IP address as host, user details in the URL, punycode, many subdomains, suspicious endings, long tokens and lure words |
+| JavaScript | What stands under `/JS`, as a string or in a stream that is decoded. It is reported with its source and searched |
+| Links to click | The place of every link on its page is compared with the places of the pictures on that page |
 | Actions | `/S /JavaScript`, `/Launch`, `/SubmitForm`, `/GoToR` and others, and action dictionaries that are unusual |
 | Structure | Several `%%EOF` markers, data after the last one, `startxref` values outside the file |
-| Encryption | The security handler, version, revision, key length and permissions that the file states |
+| Encryption | The security handler, version, revision, key length and permissions that the file states. A file that opens without a password, or with one that was given, is decrypted and read |
+
+#### JavaScript in a PDF
+
+The text of every script is taken from the string or the stream that `/JS` names and listed in the report under `document`, in `macros`, with the name `JavaScript in object N`. It is searched like a script file (see below), text that is packed in it is unpacked, and what is found adds to the score of the PDF with reasons that start with `Inside the PDF:`. With `--extract` the scripts are saved.
+
+#### The link the reader is meant to click
+
+A PDF that is sent as a lure shows a picture, such as a button, a blurred document or a CAPTCHA, and puts a link over it. The same file may hold many more links in small print. A link that lies over a picture, or that covers 30% or more of its page, is reported in `click_targets` with its address, the page and the reason, and adds 2 to the score. The pictures are placed by reading the drawing commands of the page, also inside the forms that it draws.
+
+#### Encrypted PDFs
+
+Most encrypted PDFs that are sent open without a password: the encryption only keeps scanners from reading the strings and streams. Such a file is decrypted with the empty user password and read like any other, and so is a file whose password was given with `--password`. RC4 with 40 to 128 bits and AES with 128 and 256 bits (revisions 2 to 6 of the standard security handler) are decrypted. The report says in `encryption` whether the file was `opened`, and with which `password`.
 
 #### Files embedded in a PDF
 
-A PDF can carry other files, and a reader can be made to save or open them. Every embedded file is taken out of its stream and decoded, named by its file specification (`/UF` or `/F`), and listed in the report under `document` with its size, SHA-256 and kind. A document among them is examined as it would be on its own, a file of a kind that runs is an indicator, and what is found adds to the score of the PDF with reasons that start with `Embedded file:`. With `--extract` the files are saved. In an encrypted PDF the embedded files are not read.
+A PDF can carry other files, and a reader can be made to save or open them. Every embedded file is taken out of its stream and decoded, named by its file specification (`/UF` or `/F`), and listed in the report under `document` with its size, SHA-256 and kind. A document among them is examined as it would be on its own, a file of a kind that runs is an indicator, and what is found adds to the score of the PDF with reasons that start with `Embedded file:` (or `Inside the PDF:` if the file has JavaScript as well). With `--extract` the files are saved. In an encrypted PDF that could not be opened the embedded files are not read.
 
 ### RTF files
 
@@ -93,6 +109,7 @@ A PDF can carry other files, and a reader can be made to save or open them. Ever
 | Packaged files | A file embedded with the Packager: its name, size, SHA-256 and what its first bytes show it to be (program, script, shortcut and others) |
 | Fields and templates | DDE fields, fields that include content from an address, and a template that is loaded from an address |
 | Structure | A header that is not `{\rtf1`, and data after the end of the document |
+| Hex digits and data after the end | A run of 64 or more hex digits outside the objects and pictures, and data after the end of the document, are examined as data: for text that is packed, for a file, and for shellcode (see "Packed text" and "Shellcode" below) |
 | URLs | In the text and inside the objects, also as two-byte characters, with the same checks as for a PDF |
 
 ### Office Open XML files
@@ -196,8 +213,60 @@ The target is read from the path on a disk or from the path with variables (`%wi
 | `html_runs_program` | Script reaches for `WScript.Shell`, `Shell.Application` or `ActiveXObject` |
 | `svg_script` | An SVG picture with script in it |
 | `html_obfuscation`, `html_redirect` | A page that writes itself from packed text, or sends the browser on to another address |
+| `clipboard_lure` | The page fills the clipboard and tells the reader to press Windows+R and paste ("ClickFix", fake CAPTCHA pages), or fills it with a command |
+| `paste_and_run_lure` | The page tells the reader to press Windows+R and paste, and nothing in it is seen to fill the clipboard |
+| `clipboard_write` | The page writes to the clipboard. Many harmless pages do, so this has a low weight |
 
 The same checks are made for pages that are attached to a message or inside another file.
+
+### Script files
+
+A file with the ending `.js`, `.jse`, `.vbs`, `.vbe`, `.wsf`, `.wsh`, `.ps1`, `.psm1`, `.bat`, `.cmd` or `.sct` whose content is text is read as a script (`file_type`: `script`), and so is a script that is inside an archive, attached to a message or embedded in a document. The script is searched as text and not run.
+
+| Indicator | What it says |
+|---|---|
+| `script_runs_program` | The script starts a program or runs a command (`WScript.Shell`, `Shell.Application`, `Start-Process`, `Invoke-Expression`, `eval` and others) |
+| `script_downloads` | It fetches from the network (`MSXML2.XMLHTTP`, `Net.WebClient`, `Invoke-WebRequest`, `bitsadmin`, `certutil -urlcache` and others) |
+| `script_injects_code` | It names what is needed to run code in memory (`VirtualAlloc`, `CreateThread`, `WriteProcessMemory`, loading an assembly from bytes) |
+| `script_hides` | A command hides its window, passes by the execution policy, or takes its script as packed text (`-EncodedCommand`) |
+| `script_obfuscation` | The script unpacks or puts together what it then runs (`FromBase64String`, `fromCharCode`, `eval`, `Execute`, `StrReverse`, `-bxor`), or has a very long line |
+| `script_persistence` | A `Run` key, a scheduled task, the startup folder |
+| `script_machine_code` | Bytes written as `%u` text, as the scripts that prepare memory for an exploit do |
+| `encoded_script` | The script is in the encoded form of the Windows Script Host (`#@~^`), which hides its text. It is not decoded |
+
+### Packed text
+
+Macros, scripts and pages rarely hold their address or command as it is. It is packed, often several times: as Base64, as two-byte characters, compressed, as numbers, in pieces that are joined when the code runs. The text of every file is searched for such packing, and what is found is unpacked layer by layer, at most 6 deep:
+
+| Layer | What is unpacked |
+|---|---|
+| Joined text | Pieces joined with `&` or `+`, also over several lines, and `Chr(104) & Chr(116)`, `ChrW`, `[char]104` |
+| Base64 | Also over several lines, and right after other letters, as in the text of a form control |
+| Hex digits and numbers | `68747470`, `0x68,0x74`, `\x68\x74`, `%u7468`, `String.fromCharCode(104,116)`, lists of numbers |
+| Two-byte characters | UTF-16 text, as PowerShell takes it with `-EncodedCommand` |
+| Compressed data | gzip, zlib and deflate |
+| XOR with one byte | Where the result is a program, shellcode or a known pattern |
+| Reversed text | An address written backwards |
+
+Every result is listed in the report under `decoded` with the layers it was under (`chain`, for example `Base64 > UTF-16` or `Base64 > gzip > XOR 0x23`), its size, SHA-256 and text, and is searched for URLs and with the checks for scripts. A file that comes out is listed with the embedded files and examined. With `--extract` the results are saved as `unpacked_01_<start of the SHA-256>.txt`.
+
+| Indicator | What it says |
+|---|---|
+| `packed_text` | Text was unpacked. This has no weight by itself |
+| `layered_packing` | Text was packed in two or more layers |
+| `hidden_url` | An address is in the file only as packed text |
+| `packed_file` | A file was unpacked from text |
+
+### Shellcode
+
+Data that is no file of a known kind is searched for what shellcode starts with or needs: code that finds its own address (`call`/`pop`, `fnstenv`), the lookup of the loaded modules through the process environment block (`fs:[0x30]`, `gs:[0x60]`), the start of common loaders, and long runs of `nop`. The search is made in one pass for the data as it is and under every XOR key of one byte.
+
+| Indicator | What it says |
+|---|---|
+| `shellcode` | Patterns of shellcode were found, with the place and, if there is one, the XOR key |
+| `hidden_program` | A Windows program is in the data under an XOR key of one byte |
+
+The shellcode is not run, so what it would do is not shown.
 
 ### Archives and disk images
 
@@ -257,18 +326,20 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 
 ## Limits
 
-- An encrypted file is not decrypted. Its names and structure are examined as they are, the report says that it is encrypted, and what is inside its strings and streams stays unseen
-- Of the streams, only object streams are decoded. JavaScript in another packed stream is seen as a `/JS` or `/JavaScript` name, but its text is not searched
+- An encrypted PDF that needs a password that was not given is not decrypted. Its names and structure are examined as they are, the report says that it is encrypted, and what is inside its strings and streams stays unseen. PDFs that are encrypted with a certificate are not decrypted
+- Of the streams of a PDF, the object streams, the streams with JavaScript, the embedded files and the drawing commands of pages are decoded. Other streams are not searched
+- Only links with an address (`/URI`) are compared with pictures. A picture that is drawn in pieces, or a page that is one picture with text drawn as lines, may not be told from an ordinary page
+- Packed text is unpacked only in the forms listed above. Text that is encrypted with a longer key, or built by code that has to run, stays unseen. Scripts and shellcode are not run
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
 - The compiled form of a macro is not taken apart. It is searched for a list of telling words that the source does not have, so a stomped file is flagged, but what its macro does is not shown. A name that was deleted from the source can stay in the compiled form and be flagged as well
-- A file that is protected with a password that is not known is reported as such and not read. Decrypted are the new Office files and the workbook stream of the older Excel files; the older Word and PowerPoint files, PDFs and archives are not
+- A file that is protected with a password that is not known is reported as such and not read. Decrypted are the new Office files, the workbook stream of the older Excel files and PDFs; the older Word and PowerPoint files and archives are not
 - Excel 4.0 macros are not run. A macro that builds its formulas while it runs is reported as doing so, and what it builds stays unseen. In `.xlsb` files the formulas of macro sheets are read, and those of other sheets are not
 - In the older Word, Excel and PowerPoint files the text is searched as bytes. Their structure is read only as far as the tables above say
 - Of a OneNote section only the attached files and the text are read, not the structure of its pages. Notebooks that are packed into one file (`.onepkg`) are not read
-- The header lines of an email are not checked for forgery (SPF, DKIM, the path of the message), and the HTML of the message itself is searched only for URLs
+- SPF, DKIM and DMARC are not checked by the program: it reports the results that the receiving server noted in the header lines, and a message without those lines is not judged. The HTML of the message itself is searched only for URLs
 - Script in a page is searched as text and not run, so what it builds while it runs stays unseen
 - Files in archives that are protected with a password are not read, and RAR, 7-Zip and Cabinet archives and VHD and VHDX images are not unpacked. Of an ISO image the ISO 9660 and Joliet lists of files are read, not a UDF list alone. At most 1,000 files and 128 MB are read from one archive
-- The embedded files of an encrypted PDF are not read, as the program does not decrypt PDFs
+- The embedded files, the JavaScript and the links of an encrypted PDF that could not be opened are not read
 - A file that is named as a document and is none of the kinds that are read is refused
 - The score is a help for sorting files, not a verdict. A low score does not show that a file is harmless
 
@@ -299,20 +370,20 @@ Options:
 | Option | Meaning |
 |---|---|
 | `<FILE>` | Path to the suspect file |
-| `--batch-dir <DIR>` | Analyze every document in a folder, chosen by the ending of its name (`.pdf`, `.rtf`, `.doc`, `.dot`, `.xls`, `.xlt`, `.xla`, `.xlm`, `.ppt`, `.pot`, `.pps`, `.ppa`, `.msg`, `.eml`, `.mht`, `.mhtml`, `.one`, `.lnk`, `.htm`, `.html`, `.hta`, `.svg`, `.docx`, `.docm`, `.dotx`, `.dotm`, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam`, `.xlsb`, `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm`, `.ppam`, `.sldx`, `.sldm`) |
+| `--batch-dir <DIR>` | Analyze every document in a folder, chosen by the ending of its name (`.pdf`, `.rtf`, `.doc`, `.dot`, `.xls`, `.xlt`, `.xla`, `.xlm`, `.ppt`, `.pot`, `.pps`, `.ppa`, `.msg`, `.eml`, `.mht`, `.mhtml`, `.one`, `.lnk`, `.htm`, `.html`, `.hta`, `.svg`, `.zip`, `.iso`, `.img`, `.gz`, `.rar`, `.7z`, `.cab`, `.vhd`, `.vhdx`, `.js`, `.jse`, `.vbs`, `.vbe`, `.wsf`, `.wsh`, `.ps1`, `.psm1`, `.bat`, `.cmd`, `.sct`, `.docx`, `.docm`, `.dotx`, `.dotm`, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam`, `.xlsb`, `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm`, `.ppam`, `.sldx`, `.sldm`) |
 | `--recursive` | With `--batch-dir`, also the folders below it |
 | `--workers <N>` | With `--batch-dir`, how many files are analyzed at the same time (default: the number of processors, at most 8) |
 | `-o, --output-dir <DIR>` | Where the reports are saved (default: `pdf_analysis_reports`) |
 | `--extract` | Save the source of macros and the embedded files next to the reports |
 | `--iocs` | Save a CSV file of hashes, URLs, domains, embedded files, macros and indicators |
 | `--json` | For a single file, print the JSON report instead of the summary |
-| `--password <TEXT>` | A password to try on encrypted Office files. Can be given more than once |
+| `--password <TEXT>` | A password to try on encrypted Office files and PDFs. Can be given more than once |
 | `--fail-on <SEVERITY>` | End with exit code 3 if a file is `low`, `medium` or `high`, or above |
 | `-V, --version` | Print the version |
 
 For each file a JSON report and a text report are saved, and for a batch also a summary of all files.
 
-With `--extract`, the source of every macro and every embedded or attached file is saved into a folder `<name>_extracted_<time>` next to the reports. The files are named `macro_01_<module>.txt` and `file_01_<start of the SHA-256>.bin`, whatever they are, so that nothing can be started from the folder by mistake. `index.txt` in the folder says which file is what, and the report names the folder in `extracted_to`. The saved files may be harmful: handle them as you handle the document itself. Nothing is extracted from a PDF.
+With `--extract`, the source of every macro and every embedded or attached file is saved into a folder `<name>_extracted_<time>` next to the reports. The files are named `macro_01_<module>.txt`, `file_01_<start of the SHA-256>.bin` and `unpacked_01_<start of the SHA-256>.txt`, whatever they are, so that nothing can be started from the folder by mistake. `index.txt` in the folder says which file is what, and the report names the folder in `extracted_to`. The saved files may be harmful: handle them as you handle the document itself. Of a PDF the embedded files, the JavaScript and what was unpacked from them are saved.
 
 ## Use by other programs
 
@@ -327,11 +398,11 @@ maldocscan --batch-dir ./incoming --iocs --fail-on high -o ./reports || echo "ho
 
 ## Report
 
-The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml`, `ole`, `onenote`, `mime`, `lnk`, `html` or `archive`), what was found and the score with its reasons (`triage`).
+The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml`, `ole`, `onenote`, `mime`, `lnk`, `html`, `script` or `archive`), what was found and the score with its reasons (`triage`).
 
-For every kind of file but a PDF, what was found is in `document`: a `description` of the file, its `parts`, the `macros` (each with `name`, `size`, `sha256` and `source`), the `indicators` (each with `id`, `description`, `weight`, `count` and `evidence`), the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`.
+For every kind of file but a PDF, what was found is in `document`: a `description` of the file, its `parts`, the `macros` (each with `name`, `size`, `sha256` and `source`), the `indicators` (each with `id`, `description`, `weight`, `count` and `evidence`), the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`, and the text that was unpacked in `decoded` (each with `chain`, `size`, `sha256` and `text`).
 
-For a PDF, what was found is in `features`. Some names in `features` come from the tools that earlier versions ran and are kept so that existing readers of the report still work:
+For a PDF, what was found is in `features`, and what was found in its JavaScript and its embedded files is in `document`. Some names in `features` come from the tools that earlier versions ran and are kept so that existing readers of the report still work:
 
 | Field | Content |
 |---|---|
@@ -344,7 +415,8 @@ For a PDF, what was found is in `features`. Some names in `features` come from t
 | `urls`, `domains`, `url_risks` | URLs found, and what is unusual about them |
 | `action_types`, `action_dictionary_anomalies` | Actions and what is unusual about them |
 | `suspicious_filter_chains`, `raw_structure`, `exploit_signals` | Exploit-related checks |
-| `encryption` | What the file states about its encryption, or `null` |
+| `click_targets` | The links that lie over a picture or over much of a page: `page`, `url` and `why` |
+| `encryption` | What the file states about its encryption, whether it was `opened` and with which `password`, or `null` |
 | `analysis_notes` | What could not be read, and why |
 
 The fields `tools` and `commands` of earlier versions, which held the paths and the printed output of the outside tools, are no longer there.
@@ -357,4 +429,4 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/archive.rs` for archives and disk images, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/decode.rs` for packed text, `src/shellcode.rs` for shellcode, `src/archive.rs` for archives and disk images, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. No malware samples are in this repository.

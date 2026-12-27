@@ -705,3 +705,274 @@ fn a_folder_with_several_kinds_of_files_is_analyzed() {
     assert_eq!(batch["files"][1]["relative_path"], "b.rtf");
     assert_eq!(batch["files"][1]["url_count"], 1);
 }
+
+/// The indicators of the document part of a report.
+fn indicators(report: &Value) -> Vec<String> {
+    report["document"]["indicators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|indicator| indicator["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn scripts_and_pages_are_analyzed_and_what_they_pack_is_unpacked() {
+    let folder = folder("scripts");
+    // The packed text is "fetch http://198.51.100.7/hidden-note now", two bytes a character
+    let script = "var shell = new ActiveXObject(\"WScript.Shell\");\nvar packed = \"ZgBlAHQAYwBoACAAaAB0AHQAcAA6AC8ALwAxADkAOAAuADUAMQAuADEAMAAwAC4ANwAvAGgAaQBkAGQAZQBuAC0AbgBvAHQAZQAgAG4AbwB3AA==\";\n";
+    fs::write(folder.join("update.js"), script).unwrap();
+    fs::write(
+        folder.join("verify.html"),
+        "<html><body><ol><li>Press Windows + R</li><li>Press Ctrl + V</li><li>Press Enter</li></ol><script>navigator.clipboard.writeText(\"cmd /c echo verified\");</script></body></html>",
+    )
+    .unwrap();
+    fs::write(folder.join("c.txt"), "left alone").unwrap();
+
+    // A script is a kind of file of its own
+    let reports = folder.join("one");
+    let output = analyzer()
+        .arg(folder.join("update.js"))
+        .arg("--extract")
+        .arg("-o")
+        .arg(&reports)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let report = json(&saved(&reports, ".json")[0]);
+    assert_eq!(report["file_type"], "script");
+    assert_eq!(
+        indicators(&report),
+        ["script_runs_program", "packed_text", "hidden_url"]
+    );
+    let document = &report["document"];
+    assert_eq!(document["decoded"][0]["chain"], "Base64 > UTF-16");
+    assert_eq!(
+        document["decoded"][0]["text"],
+        "fetch http://198.51.100.7/hidden-note now"
+    );
+    assert_eq!(
+        document["urls"],
+        serde_json::json!(["http://198.51.100.7/hidden-note"])
+    );
+    let written = fs::read_to_string(&saved(&reports, ".txt")[0]).unwrap();
+    assert!(
+        written.contains("Unpacked Text (1)") && written.contains("Base64 > UTF-16: 41 bytes"),
+        "{written}"
+    );
+    // What was unpacked is saved with the rest
+    let extracted = PathBuf::from(report["extracted_to"].as_str().unwrap());
+    let unpacked = saved(&extracted, ".txt")
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("unpacked_01_")
+        })
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(unpacked).unwrap(),
+        "fetch http://198.51.100.7/hidden-note now"
+    );
+
+    // A page that fills the clipboard and tells the reader to paste it
+    let reports = folder.join("page");
+    let output = analyzer()
+        .arg(folder.join("verify.html"))
+        .arg("-o")
+        .arg(&reports)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let report = json(&saved(&reports, ".json")[0]);
+    assert_eq!(report["file_type"], "html");
+    assert_eq!(indicators(&report), ["clipboard_lure"]);
+    assert_eq!(report["triage"]["severity"], "medium");
+
+    // Both are found in a folder
+    let reports = folder.join("all");
+    let output = analyzer()
+        .arg("--batch-dir")
+        .arg(&folder)
+        .arg("-o")
+        .arg(&reports)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let batch = json(
+        &saved(&reports, ".json")
+            .into_iter()
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("batch_")
+            })
+            .unwrap(),
+    );
+    assert_eq!(batch["summary"]["total_files"], 2);
+    assert_eq!(batch["files"][0]["relative_path"], "update.js");
+    assert_eq!(batch["files"][1]["relative_path"], "verify.html");
+}
+
+/// A PDF with one page that shows a picture, a link over the picture and a script in a
+/// stream.
+fn lure() -> Vec<u8> {
+    let script = "var address = 'http://198.51.100.7/hidden-note'; app.launchURL(address);";
+    let script = format!(
+        "<< /Length {} >>\nstream\n{script}\nendstream",
+        script.len()
+    );
+    pdf(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R /OpenAction 7 0 R >>"),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /I 5 0 R >> >> /Contents 6 0 R /Annots [4 0 R] >>"),
+        (4, "<< /Type /Annot /Subtype /Link /Rect [50 500 550 624] /A << /S /URI /URI (https://landing.example.test/square) >> >>"),
+        (5, "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 4 >>\nstream\nabcd\nendstream"),
+        (6, "<< /Length 31 >>\nstream\nq 500 0 0 124 50 500 cm /I Do Q\nendstream"),
+        (7, "<< /S /JavaScript /JS 8 0 R >>"),
+        (8, script.as_str()),
+    ])
+}
+
+#[test]
+fn the_script_and_the_link_to_click_of_a_pdf_are_reported() {
+    let folder = folder("pdf_lure");
+    let file = folder.join("lure.pdf");
+    fs::write(&file, lure()).unwrap();
+    let reports = folder.join("reports");
+    let output = analyzer()
+        .arg(&file)
+        .arg("--extract")
+        .arg("-o")
+        .arg(&reports)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+
+    let report = json(&saved(&reports, ".json")[0]);
+    assert_eq!(
+        report["features"]["click_targets"],
+        serde_json::json!([{
+            "page": 3,
+            "url": "https://landing.example.test/square",
+            "why": "over a picture of 500 by 124 points"
+        }])
+    );
+    let document = &report["document"];
+    assert_eq!(document["macros"][0]["name"], "JavaScript in object 7");
+    assert_eq!(indicators(&report), ["script_runs_program"]);
+    assert_eq!(
+        document["urls"],
+        serde_json::json!(["http://198.51.100.7/hidden-note"])
+    );
+    let reasons: Vec<&str> = report["triage"]["reasons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|reason| reason.as_str().unwrap())
+        .collect();
+    assert!(
+        reasons.contains(
+            &"A link lies over a picture or covers much of a page: https://landing.example.test/square"
+        ) && reasons.contains(&"Inside the PDF: A script starts a program or runs a command"),
+        "{reasons:?}"
+    );
+    let written = fs::read_to_string(&saved(&reports, ".txt")[0]).unwrap();
+    assert!(
+        written.contains("Links The Reader Is Meant To Click")
+            && written.contains(
+                "- https://landing.example.test/square (page object 3, over a picture of 500 by 124 points)"
+            ),
+        "{written}"
+    );
+    // The script is saved like a macro
+    let extracted = PathBuf::from(report["extracted_to"].as_str().unwrap());
+    let index = fs::read_to_string(extracted.join("index.txt")).unwrap();
+    assert!(index.contains("JavaScript in object 7"), "{index}");
+}
+
+#[test]
+fn one_link_is_counted_once() {
+    let folder = folder("pdf_one_link");
+    let file = folder.join("link.pdf");
+    let mut objects = vec![(1, "<< /Type /Catalog /Pages 2 0 R >>")];
+    objects.extend(PAGES);
+    objects.push((
+        4,
+        "<< /Type /Annot /Subtype /Link /Rect [50 40 200 52] /A << /S /URI /URI (https://example.test/one) >> >>",
+    ));
+    fs::write(&file, pdf(&objects)).unwrap();
+    let reports = folder.join("reports");
+    let output = analyzer()
+        .arg(&file)
+        .arg("-o")
+        .arg(&reports)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let report = json(&saved(&reports, ".json")[0]);
+    assert_eq!(
+        report["triage"]["reasons"],
+        serde_json::json!(["Contains 1 URI action(s)"])
+    );
+    assert_eq!(report["features"]["click_targets"], serde_json::json!([]));
+}
+
+#[test]
+fn an_encrypted_pdf_is_opened_without_a_password_or_with_a_given_one() {
+    let folder = folder("pdf_encrypted");
+    let report_of = |name: &str, bytes: &[u8], password: Option<&str>| {
+        let file = folder.join(format!("{name}.pdf"));
+        fs::write(&file, bytes).unwrap();
+        let reports = folder.join(name);
+        let mut command = analyzer();
+        command.arg(&file).arg("-o").arg(&reports);
+        if let Some(password) = password {
+            command.arg("--password").arg(password);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        json(&saved(&reports, ".json")[0])
+    };
+
+    // These files were encrypted with another program. The first opens as it is.
+    let open = report_of("open", include_bytes!("data/encrypted_aes_256.pdf"), None);
+    assert_eq!(open["features"]["encryption"]["opened"], true);
+    assert_eq!(open["features"]["encryption"]["password"], "");
+    assert_eq!(
+        open["features"]["click_targets"][0]["url"],
+        "https://landing.example.test/square"
+    );
+    assert_eq!(
+        open["document"]["urls"],
+        serde_json::json!(["http://198.51.100.7/hidden-note"])
+    );
+    assert!(open["features"]["analysis_notes"]
+        .as_array()
+        .unwrap()
+        .contains(&Value::from(
+            "the file is encrypted and opens without a password: it was decrypted and read"
+        )));
+
+    // The second needs its password
+    let locked = include_bytes!("data/encrypted_aes_256_password.pdf");
+    let closed = report_of("closed", locked, None);
+    assert_eq!(closed["features"]["encryption"]["opened"], false);
+    assert_eq!(closed["features"]["click_targets"], serde_json::json!([]));
+    assert!(closed["document"].is_null());
+    let wrong = report_of("wrong", locked, Some("guess"));
+    assert_eq!(wrong["features"]["encryption"]["opened"], false);
+    let given = report_of("given", locked, Some("secret"));
+    assert_eq!(given["features"]["encryption"]["opened"], true);
+    assert_eq!(given["features"]["encryption"]["password"], "secret");
+    assert_eq!(
+        given["features"]["click_targets"][0]["url"],
+        "https://landing.example.test/square"
+    );
+    assert_eq!(
+        given["document"]["macros"][0]["name"],
+        "JavaScript in object 8"
+    );
+}

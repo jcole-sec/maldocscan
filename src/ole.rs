@@ -99,6 +99,7 @@ pub fn inside(bytes: &[u8], depth: usize) -> Option<DocumentFeatures> {
             Some(html::examine_inside(bytes, depth + 1))
         }
         _ if mime::is_message(bytes) => Some(mime::examine_inside(bytes, depth + 1)),
+        "script" | "HTML application" => Some(crate::script::examine(bytes)),
         _ => None,
     }
 }
@@ -125,7 +126,8 @@ pub fn pdf_attachments(
 fn pdf(bytes: &[u8], depth: usize) -> DocumentFeatures {
     let found = crate::pdf_features(bytes);
     let triage = crate::score_risk(&found);
-    let mut features = pdf_attachments(&found.attachments, depth + 1);
+    let mut features =
+        crate::pdf_contents(&found, depth + 1).unwrap_or_else(|| pdf_attachments(&[], depth + 1));
     let weight = match triage.severity.as_str() {
         "high" => 8,
         "medium" => 4,

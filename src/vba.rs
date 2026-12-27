@@ -12,7 +12,7 @@ use regex::Regex;
 /// The largest source of one module that is unpacked.
 const LARGEST_SOURCE: usize = 8 << 20;
 /// How many characters of the source of one module are put into the report.
-const MOST_SOURCE_REPORTED: usize = 100_000;
+pub const MOST_SOURCE_REPORTED: usize = 100_000;
 /// The most modules of one project that are read.
 const MOST_MODULES: usize = 2_000;
 

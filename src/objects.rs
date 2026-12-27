@@ -491,8 +491,81 @@ pub struct Findings {
     pub encryption: Option<Encryption>,
     /// The files that are embedded in the file, decoded.
     pub attachments: Vec<Attachment>,
+    /// The JavaScript of the file: the number of the object that names each script, and its
+    /// text.
+    pub scripts: Vec<(i64, String)>,
+    /// The links that lie over a picture or over much of their page.
+    pub click_targets: Vec<crate::links::ClickTarget>,
+    /// The file with everything decrypted, if it was encrypted and could be opened.
+    pub plain: Option<Vec<u8>>,
     /// What could not be read, and why.
     pub notes: Vec<String>,
+}
+
+/// The most scripts that are taken out of one file.
+const MOST_SCRIPTS: usize = 100;
+/// The most bytes of one script.
+const LARGEST_SCRIPT: usize = 4 << 20;
+
+/// Bytes as the text of a script: two bytes a character if they start with that mark.
+fn script_text(bytes: &[u8]) -> String {
+    match bytes.strip_prefix(&[0xfe, 0xff]) {
+        Some(wide) => {
+            let units: Vec<u16> = wide
+                .chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        None => bytes
+            .strip_prefix(&[0xef, 0xbb, 0xbf])
+            .unwrap_or(bytes)
+            .iter()
+            .map(|&byte| byte as char)
+            .collect(),
+    }
+}
+
+/// The scripts that the bytes of an object name under `/JS`: a text string in place, or a
+/// stream that is referred to.
+fn scripts_of(bytes: &[u8], stream: &dyn Fn(u64) -> Option<Vec<u8>>) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = find(bytes, from, bytes.len(), b"/JS") {
+        from = at + 3;
+        if bytes
+            .get(from)
+            .is_some_and(|&byte| class_of(byte) == Class::Regular)
+        {
+            continue; // a longer name
+        }
+        let value = from
+            + bytes[from..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_whitespace())
+                .count();
+        match bytes.get(value) {
+            Some(b'(' | b'<') => found.extend(text_string_of(bytes, value, LARGEST_SCRIPT)),
+            Some(byte) if byte.is_ascii_digit() => {
+                let end = (value + 40).min(bytes.len());
+                let tokens = tokens_of(&bytes[value..end]);
+                if tokens.len() >= 3 && tokens[2].is(Class::Regular, &bytes[value..end], b"R") {
+                    let script =
+                        tokens[0]
+                            .number(&bytes[value..end])
+                            .and_then(stream)
+                            .map(|mut script| {
+                                script.truncate(LARGEST_SCRIPT);
+                                script_text(&script)
+                            });
+                    found.extend(script);
+                }
+            }
+            _ => {}
+        }
+    }
+    found.retain(|script| !script.trim().is_empty());
+    found
 }
 
 /// A file that is embedded in a PDF.
@@ -504,6 +577,11 @@ pub struct Attachment {
 
 /// Reads the text string that starts at `at`, written `(...)` or `<...>`.
 fn text_string(bytes: &[u8], at: usize) -> Option<String> {
+    text_string_of(bytes, at, 1024)
+}
+
+/// Reads the text string that starts at `at`, up to `most` bytes of it.
+fn text_string_of(bytes: &[u8], at: usize, most: usize) -> Option<String> {
     let mut raw = Vec::new();
     match bytes.get(at)? {
         b'(' => {
@@ -557,7 +635,7 @@ fn text_string(bytes: &[u8], at: usize) -> Option<String> {
                     }
                     _ => raw.push(byte),
                 }
-                if raw.len() > 1024 {
+                if raw.len() > most {
                     break;
                 }
             }
@@ -568,7 +646,7 @@ fn text_string(bytes: &[u8], at: usize) -> Option<String> {
                 .copied()
                 .take_while(|&byte| byte != b'>')
                 .filter(u8::is_ascii_hexdigit)
-                .take(2048)
+                .take(most.saturating_mul(2))
                 .collect();
             for pair in digits.chunks(2) {
                 let text = std::str::from_utf8(pair).ok()?;
@@ -595,7 +673,7 @@ fn text_string(bytes: &[u8], at: usize) -> Option<String> {
 }
 
 /// The text string that is the value of the key in the bytes, if the key has one.
-fn string_of(bytes: &[u8], key: &[u8]) -> Option<String> {
+pub fn string_of(bytes: &[u8], key: &[u8]) -> Option<String> {
     let mut from = 0;
     while let Some(at) = find(bytes, from, bytes.len(), key) {
         from = at + key.len();
@@ -611,6 +689,25 @@ fn string_of(bytes: &[u8], key: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+/// The addresses under `/URI` in the bytes, as text. An address that is written in hex digits
+/// is not found by a search of the file as it is.
+fn addresses(bytes: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = find(bytes, from, bytes.len(), b"/URI") {
+        from = at + 4;
+        let value = from
+            + bytes[from..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_whitespace())
+                .count();
+        if bytes.get(value) == Some(&b'<') && bytes.get(value + 1) != Some(&b'<') {
+            found.extend(text_string_of(bytes, value, 4096));
+        }
+    }
+    found
 }
 
 /// The embedded file streams that the file specifications in the bytes name: the number of
@@ -704,6 +801,23 @@ pub struct Encryption {
     pub key_length: Option<i64>,
     /// `/P`: the permission flags.
     pub permissions: Option<i64>,
+    /// Whether the file was decrypted and read.
+    #[serde(default)]
+    pub opened: bool,
+    /// The password that opened it. Empty: the file asks for none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+/// Where the encryption of a file is described.
+struct Located {
+    stated: Encryption,
+    /// The bytes of the encryption dictionary.
+    dictionary: Vec<u8>,
+    /// The number of the object that is the dictionary, if it is one.
+    own: Option<u64>,
+    /// The first string of `/ID`.
+    id: Vec<u8>,
 }
 
 /// All tokens of the bytes that are not white space, with names joined to their slash.
@@ -733,12 +847,14 @@ fn encryption_from(bytes: &[u8]) -> Encryption {
         revision: number("/R"),
         key_length: number("/Length"),
         permissions: number("/P"),
+        opened: false,
+        password: None,
     }
 }
 
 /// Finds the encryption dictionary. A trailer names it with `/Encrypt`, or the dictionary of a
 /// cross-reference stream does, as a reference to an object or as a dictionary in place.
-fn encryption(data: &[u8], document: &Document) -> Option<Encryption> {
+fn encryption(data: &[u8], document: &Document) -> Option<Located> {
     let mut places = document.trailers.clone();
     for object in &document.objects {
         if object.kind.as_deref() == Some("/XRef") {
@@ -757,8 +873,15 @@ fn encryption(data: &[u8], document: &Document) -> Option<Encryption> {
         let Some(at) = value_of(bytes, &tokens, "/Encrypt") else {
             continue;
         };
+        let id = crate::pdfcrypt::first_id(bytes).unwrap_or_default();
         if tokens[at].is(Class::Delimiter, bytes, b"<<") {
-            return Some(encryption_from(&bytes[tokens[at].start..]));
+            let dictionary = &bytes[tokens[at].start..];
+            return Some(Located {
+                stated: encryption_from(dictionary),
+                dictionary: dictionary.to_vec(),
+                own: None,
+                id,
+            });
         }
         // Of several objects with the number, the last is the one in use
         let named = tokens[at].number(bytes).and_then(|number| {
@@ -768,11 +891,18 @@ fn encryption(data: &[u8], document: &Document) -> Option<Encryption> {
                 .rev()
                 .find(|object| object.number == number)
         });
-        return Some(
-            named
-                .map(|object| encryption_from(&data[object.start..object.end]))
-                .unwrap_or_default(),
-        );
+        let dictionary = named.map_or(&[][..], |object| &data[object.start..object.end]);
+        // The numbers of the object itself come before its dictionary
+        let dictionary = &dictionary[find(dictionary, 0, dictionary.len(), b"<<").unwrap_or(0)..];
+        return Some(Located {
+            stated: match named {
+                Some(_) => encryption_from(dictionary),
+                None => Encryption::default(),
+            },
+            dictionary: dictionary.to_vec(),
+            own: named.map(|object| object.number),
+            id,
+        });
     }
     None
 }
@@ -780,10 +910,41 @@ fn encryption(data: &[u8], document: &Document) -> Option<Encryption> {
 /// Looks at the objects of a file.
 pub fn examine(data: &[u8]) -> Findings {
     let document = read(data);
+    let located = encryption(data, &document);
+    // A file that is encrypted and opens with no password, or with one that was given, is
+    // decrypted, and the decrypted copy is examined
+    if let Some(located) = &located {
+        let opened = crate::pdfcrypt::open(
+            data,
+            &document,
+            &located.dictionary,
+            &located.stated,
+            located.own,
+            &located.id,
+        );
+        if let Some(opened) = opened {
+            let mut findings = examine_read(&opened.data, &read(&opened.data), None);
+            findings.encryption = Some(Encryption {
+                opened: true,
+                password: Some(opened.password),
+                ..located.stated.clone()
+            });
+            findings.plain = Some(opened.data);
+            return findings;
+        }
+    }
+    examine_read(data, &document, located.map(|located| located.stated))
+}
+
+/// Looks at the objects of a file that was read. `encryption` is what the file says about
+/// its encryption, if it is encrypted and was not opened.
+fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>) -> Findings {
     let mut findings = Findings {
-        encryption: encryption(data, &document),
+        encryption,
         ..Findings::default()
     };
+    // The objects that are inside object streams, by their numbers
+    let mut held_all: Vec<(u64, Vec<u8>)> = Vec::new();
 
     let mut referenced: BTreeSet<(u64, u64)> =
         document.trailer_references.iter().copied().collect();
@@ -806,6 +967,10 @@ pub fn examine(data: &[u8]) -> Findings {
             .map_or(object.end, |stream| stream.start);
         names.extend(named_files(&data[object.start..dictionary_end]));
         if object.uris > 0 {
+            for address in addresses(&data[object.start..dictionary_end]) {
+                findings.decoded_text.push_str(&address);
+                findings.decoded_text.push('\n');
+            }
             findings.uris += object.uris as i64;
             if uri_objects.insert(object.number as i64) {
                 texts.push((
@@ -857,10 +1022,15 @@ pub fn examine(data: &[u8]) -> Findings {
             continue;
         };
         for (number, bytes) in held_objects(&decoded, count, first) {
+            held_all.push((number as u64, bytes.to_vec()));
             names.extend(named_files(bytes));
             let content = tokens_of(bytes);
             let uris = uri_keys(bytes, &content);
             if uris > 0 {
+                for address in addresses(bytes) {
+                    findings.decoded_text.push_str(&address);
+                    findings.decoded_text.push('\n');
+                }
                 findings.uris += uris as i64;
                 if uri_objects.insert(number) {
                     texts.push((number, as_text(bytes)));
@@ -918,6 +1088,68 @@ pub fn examine(data: &[u8]) -> Findings {
                 object.number
             )),
         }
+    }
+
+    // The dictionary of every object by its number. Of several with a number the last counts
+    let mut dictionaries: BTreeMap<u64, &[u8]> = BTreeMap::new();
+    for (number, bytes) in &held_all {
+        dictionaries.insert(*number, bytes);
+    }
+    for object in &document.objects {
+        let end = object
+            .stream
+            .as_ref()
+            .map_or(object.end, |stream| stream.start);
+        dictionaries.insert(object.number, &data[object.start..end]);
+    }
+    let stream_of = |number: u64| {
+        let object = document
+            .objects
+            .iter()
+            .rev()
+            .find(|object| object.number == number)?;
+        let stream = object.stream.as_ref()?;
+        filters::decode(
+            &data[stream.start..stream.end],
+            &stream.filters,
+            LARGEST_STREAM,
+        )
+        .ok()
+    };
+
+    // The JavaScript: what stands under /JS, in place or in a stream
+    if findings.encryption.is_none() {
+        'scripts: for (number, bytes) in &dictionaries {
+            for script in scripts_of(bytes, &stream_of) {
+                if findings.scripts.len() >= MOST_SCRIPTS {
+                    findings.notes.push(format!(
+                        "the file has more than {MOST_SCRIPTS} scripts: the rest was not read"
+                    ));
+                    break 'scripts;
+                }
+                if !findings.scripts.iter().any(|(_, known)| *known == script) {
+                    // The text of a script in a stream is already there
+                    if !findings.decoded_text.contains(script.as_str()) {
+                        findings.decoded_text.push_str(&script);
+                        findings.decoded_text.push('\n');
+                    }
+                    findings.scripts.push((*number as i64, script));
+                }
+            }
+        }
+        findings.click_targets = crate::links::click_targets(&crate::links::Parts {
+            dictionaries: &dictionaries,
+            stream: &stream_of,
+        });
+    } else if document
+        .objects
+        .iter()
+        .any(|object| object.stream.is_some())
+    {
+        findings.notes.push(
+            "the JavaScript and the links of the file were not read: the file is encrypted"
+                .to_string(),
+        );
     }
 
     texts.sort_by_key(|(number, _)| *number);
@@ -1277,7 +1509,10 @@ mod tests {
         assert!(found.attachments.is_empty());
         assert_eq!(
             found.notes,
-            ["the embedded file in object 5 was not read: the file is encrypted"]
+            [
+                "the embedded file in object 5 was not read: the file is encrypted",
+                "the JavaScript and the links of the file were not read: the file is encrypted"
+            ]
         );
     }
 
@@ -1302,6 +1537,52 @@ mod tests {
     }
 
     #[test]
+    fn the_javascript_of_a_file_is_taken_out_of_strings_and_streams() {
+        let stream = stream("", b"var address = 'http://example.test/in-a-stream';");
+        let file = pdf(
+            &[
+                (1, CATALOG),
+                (4, b"<< /S /JavaScript /JS 5 0 R >>"),
+                (5, &stream),
+                (6, b"<< /S /JavaScript /JS (app.alert\\(1\\);) >>"),
+                (7, b"<< /S /JavaScript /JS <FEFF00610070007000200031> >>"),
+                (8, b"<< /S /JavaScript /JS (app.alert\\(1\\);) /JSON 3 >>"),
+            ],
+            "",
+        );
+        let found = examine(&file);
+        assert_eq!(
+            found.scripts,
+            [
+                (
+                    4,
+                    "var address = 'http://example.test/in-a-stream';".to_string()
+                ),
+                (6, "app.alert(1);".to_string()),
+                (7, "app 1".to_string()),
+            ]
+        );
+        assert!(found.decoded_text.contains("app 1"));
+    }
+
+    #[test]
+    fn an_address_in_hex_digits_is_read() {
+        let file = pdf(
+            &[
+                (1, CATALOG),
+                (
+                    4,
+                    b"<< /S /URI /URI <687474703a2f2f6578616d706c652e746573742f686578> >>",
+                ),
+            ],
+            "",
+        );
+        let found = examine(&file);
+        assert!(found.decoded_text.contains("http://example.test/hex"));
+        assert_eq!(found.uris, 1);
+    }
+
+    #[test]
     fn the_encryption_dictionary_is_read() {
         assert_eq!(examine(&pdf(&[(1, CATALOG)], "")).encryption, None);
 
@@ -1312,6 +1593,7 @@ mod tests {
             revision: Some(3),
             key_length: Some(128),
             permissions: Some(-3904),
+            ..Encryption::default()
         };
         let referred = pdf(&[(1, CATALOG), (5, handler)], "/Encrypt 5 0 R ");
         assert_eq!(examine(&referred).encryption.as_ref(), Some(&expected));

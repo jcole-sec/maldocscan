@@ -10,6 +10,8 @@ use crate::document::DocumentFeatures;
 
 /// The most bytes of all objects of one file together.
 const LARGEST_TOTAL: usize = 64 << 20;
+/// How many hex digits in a row are looked at when they are not the data of an object.
+const SHORTEST_HEX_RUN: usize = 64;
 /// The class identifier of the Equation Editor, as its bytes are in a file.
 const EQUATION_EDITOR: [u8; 16] = [
     0x02, 0xce, 0x02, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46,
@@ -37,6 +39,9 @@ struct Piece {
     bytes: Vec<u8>,
     /// Control words, braces or raw bytes among the hex digits of an object.
     noise: usize,
+    /// Where in the file the piece starts, and where the last of its bytes is.
+    first: usize,
+    last: usize,
 }
 
 /// What the walk through the file gives.
@@ -113,6 +118,8 @@ fn walk(data: &[u8]) -> Walk {
                         kind,
                         bytes: Vec::new(),
                         noise: 0,
+                        first: at,
+                        last: at,
                     });
                     *group = Purpose::Collect(result.pieces.len() - 1);
                     continue;
@@ -139,6 +146,7 @@ fn walk(data: &[u8]) -> Walk {
                             piece.bytes.extend(format!("{raw:02x}").bytes());
                         }
                         collected += 2 * (end - at);
+                        piece.last = end;
                     }
                     at = end;
                 }
@@ -154,6 +162,7 @@ fn walk(data: &[u8]) -> Walk {
                 };
                 if wanted {
                     piece.bytes.push(byte);
+                    piece.last = at;
                     collected += 1;
                 }
             }
@@ -270,6 +279,36 @@ pub fn packaged(data: &[u8]) -> Option<(String, &[u8])> {
     Some((name, &rest[..length.min(rest.len())]))
 }
 
+/// The runs of hex digits in the file that are not the data of an object: where each starts,
+/// and its bytes. Line ends and blanks inside a run are passed over. Pictures are written
+/// this way, and so is data that a file hides outside its objects.
+fn hex_runs(data: &[u8], objects: &[(usize, usize)]) -> Vec<(usize, Vec<u8>)> {
+    let mut runs = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        if !data[at].is_ascii_hexdigit() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        let mut digits = Vec::new();
+        while at < data.len() && (data[at].is_ascii_hexdigit() || matches!(data[at], b'\r' | b'\n'))
+        {
+            if data[at].is_ascii_hexdigit() {
+                digits.push(data[at]);
+            }
+            at += 1;
+        }
+        let in_object = objects
+            .iter()
+            .any(|(first, last)| start <= *last && *first <= at);
+        if digits.len() >= SHORTEST_HEX_RUN && !in_object {
+            runs.push((start, from_hex(&digits)));
+        }
+    }
+    runs
+}
+
 fn has(bytes: &[u8], what: &[u8]) -> bool {
     bytes.windows(what.len()).any(|window| window == what)
 }
@@ -344,11 +383,40 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
                     2,
                     &format!("{after} bytes"),
                 );
+                // What the data is: a file, shellcode, or one of them under a key
+                let overlay = &data[end..];
+                let start = overlay
+                    .iter()
+                    .position(|byte| !matches!(byte, b'\r' | b'\n' | b' ' | 0))
+                    .unwrap_or(0);
+                // Text there is in the text of the file already
+                if !crate::decode::is_text(&overlay[start..]) {
+                    crate::decode::bytes(&mut features, &overlay[start..], "data after the end");
+                }
             }
         }
         None => features
             .analysis_notes
             .push("the outermost group of the file is not closed".to_string()),
+    }
+
+    // Data in hex digits that is not in an object: in a picture, a property of a shape or
+    // any other group. Shellcode and files are kept there as well
+    let objects: Vec<(usize, usize)> = walked
+        .pieces
+        .iter()
+        .filter(|piece| piece.kind == Kind::ObjectData)
+        .map(|piece| (piece.first, piece.last))
+        .collect();
+    let limit = match walked.end {
+        Some(end) => end,
+        None => data.len(),
+    };
+    for (at, bytes) in hex_runs(&data[..limit], &objects) {
+        if crate::document::kind_of(&bytes) == "picture" {
+            continue;
+        }
+        crate::decode::bytes(&mut features, &bytes, &format!("hex digits at 0x{at:x}"));
     }
 
     let mut number = 0; // of the object, counted from one
@@ -689,6 +757,64 @@ mod tests {
         assert_eq!(
             ids(&examine(b"\r\n {\\rtf1 text}\r\n\x00")),
             Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn shellcode_and_text_in_hex_digits_outside_objects_are_found() {
+        // The property of a shape holds machine code, and more data follows the document
+        let mut code = vec![0x90u8; 40];
+        code.extend([0xe8, 0, 0, 0, 0, 0x58, 0x64, 0xa1, 0x30, 0, 0, 0]);
+        code.extend([0u8; 30]);
+        let mut file = rtf(&format!(
+            "{{\\shp{{\\sp{{\\sn pFragments}}{{\\sv 1;4;{}}}}}}} text",
+            hex(&code)
+        ));
+        let mut program = b"MZ\x90\x00".to_vec();
+        program.extend([7u8; 70]);
+        program.extend(b"This program cannot be run in DOS mode.\r\n$");
+        file.extend(program.iter().map(|byte| byte ^ 0x41));
+        let features = examine(&file);
+        assert_eq!(
+            ids(&features),
+            [
+                "data_after_end",
+                "packed_file",
+                "embedded_program",
+                "shellcode"
+            ]
+        );
+        assert_eq!(
+            features.indicators[1].evidence,
+            ["data after the end > XOR 0x41 (Windows program, 116 bytes)"]
+        );
+        assert!(features.indicators[3].evidence[0].contains("GetEIP (call, pop) at 0x28"));
+        assert_eq!(features.embedded.len(), 2);
+
+        // Text in hex digits, with line ends in between
+        let note = hex(b"the next step is at http://example.test/hidden, see there");
+        let features = examine(&rtf(&format!(
+            "{{\\info{{\\comment {}\r\n{}}}}} text",
+            &note[..50],
+            &note[50..]
+        )));
+        assert_eq!(ids(&features), ["packed_text", "hidden_url"]);
+        assert!(features.text.contains("http://example.test/hidden"));
+
+        // The hex digits of a picture and of an object are not looked at a second time
+        let mut picture = b"\x89PNG\r\n\x1a\n".to_vec();
+        picture.extend(code.iter());
+        let features = examine(&rtf(&format!(
+            "{{\\pict\\pngblip {}}}{}",
+            hex(&picture),
+            object_group(
+                "Word.Document.8",
+                b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 document"
+            )
+        )));
+        assert_eq!(
+            ids(&features),
+            ["object_class", "ole_object", "embedded_office_document"]
         );
     }
 
