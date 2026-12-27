@@ -1,6 +1,6 @@
 # maldocscan
 
-Fast static triage tool for malicious documents, written in Rust. It reads PDF and RTF files.
+Fast static triage tool for malicious documents, written in Rust. It reads PDF, RTF and Office Open XML files (Word, Excel and PowerPoint files such as `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx`).
 
 Up to version 0.1.1 the program was named `pdf_malware_analyzer`.
 
@@ -8,7 +8,7 @@ It is one program file that reads the files itself, and builds on Linux, Windows
 
 ## What It Does
 
-- Scans PDF and RTF files for suspicious indicators and exploit-related patterns
+- Scans PDF, RTF and Office Open XML files for suspicious indicators and exploit-related patterns
 - Tells the kind of a file from its content, whatever its name says
 - Produces risk scoring and severity (`informational`, `low`, `medium`, `high`)
 - Generates JSON and text reports
@@ -58,6 +58,21 @@ flowchart LR
 | Structure | A header that is not `{\rtf1`, and data after the end of the document |
 | URLs | In the text and inside the objects, also as two-byte characters, with the same checks as for a PDF |
 
+### Office Open XML files
+
+A `.docx`, `.xlsx` or `.pptx` file, and their macro, template and add-in variants, is a ZIP file of XML parts. The ZIP file is read by the program itself, and the sizes that it states are not trusted.
+
+| What is examined | How |
+|---|---|
+| Macros | A VBA project (`vbaProject.bin`), Excel 4.0 macro sheets, and a ribbon that runs a macro when the file is loaded |
+| Content from outside | Relationships that point outside the file: a template that is loaded from an address (template injection), a linked OLE object, an `mhtml:` link as in the exploit of CVE-2021-40444, links to handlers such as `ms-msdt:` as in the exploit of CVE-2022-30190, frames and imported documents. A template or object on the reader's own disk is not counted as a risk |
+| File shares | A picture, media file or link that points to a file share, which sends the reader's Windows login to that server |
+| Fields and formulas | DDE fields in Word, also when the field is split over several runs, DDE links and DDE formulas in Excel, and fields that include content from an address |
+| Workbooks | Names that run when the workbook is opened (`Auto_Open` and others), hidden and very hidden sheets, links to other workbooks |
+| Embedded content | ActiveX controls, embedded objects with their size and SHA-256, the Equation Editor, and what the first bytes of an embedded file show it to be |
+| Documents inside | An RTF file or another Office file inside the file is examined in the same way, two levels deep, and what is found is reported with the name of the part it is in |
+| URLs | In all parts, without the addresses of the XML schemas, with the same checks as for a PDF |
+
 Each of these is an indicator with a weight. The weights of the indicators that were found, and the URL checks, add up to the score.
 
 ## Limits
@@ -66,6 +81,8 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - Of the streams, only object streams are decoded. JavaScript in another packed stream is seen as a `/JS` or `/JavaScript` name, but its text is not searched
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
 - In an RTF file, an embedded Office document is reported but not looked into
+- In an Office file, a VBA project is reported but its macros are not read yet. A file that is protected with a password is an OLE file and not a ZIP file, and is not read
+- A ZIP file that is not an Office document is refused, as are the older `.doc`, `.xls` and `.ppt` files
 - The score is a help for sorting files, not a verdict. A low score does not show that a file is harmless
 
 ## Install
@@ -95,7 +112,7 @@ Options:
 | Option | Meaning |
 |---|---|
 | `<FILE>` | Path to the suspect file |
-| `--batch-dir <DIR>` | Analyze every `.pdf` and `.rtf` file in a folder |
+| `--batch-dir <DIR>` | Analyze every PDF, RTF and Office Open XML file in a folder, chosen by the ending of its name (`.pdf`, `.rtf`, `.docx`, `.docm`, `.dotx`, `.dotm`, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam`, `.xlsb`, `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm`, `.ppam`, `.sldx`, `.sldm`) |
 | `--recursive` | With `--batch-dir`, also the folders below it |
 | `--workers <N>` | With `--batch-dir`, how many files are analyzed at the same time (default: the number of processors, at most 8) |
 | `-o, --output-dir <DIR>` | Where the reports are saved (default: `pdf_analysis_reports`) |
@@ -104,9 +121,9 @@ For each file a JSON report and a text report are saved, and for a batch also a 
 
 ## Report
 
-The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf` or `rtf`), what was found and the score with its reasons (`triage`).
+The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf` or `ooxml`), what was found and the score with its reasons (`triage`).
 
-For an RTF file, what was found is in `document`: the `indicators` (each with `id`, `description`, `weight`, `count` and `evidence`), the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`.
+For an RTF or Office file, what was found is in `document`: a `description` of the file, its `parts`, the `indicators` (each with `id`, `description`, `weight`, `count` and `evidence`), the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`.
 
 For a PDF, what was found is in `features`. Some names in `features` come from the tools that earlier versions ran and are kept so that existing readers of the report still work:
 
@@ -134,4 +151,4 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs` and `src/ooxml.rs` for Office Open XML files, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.

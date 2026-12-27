@@ -1,0 +1,795 @@
+//! Reads Office Open XML files: Word, Excel and PowerPoint documents since Office 2007 (docx,
+//! xlsx, pptx and their macro-enabled and template kin).
+//!
+//! Such a file is a ZIP file of parts. Most parts are XML, and `.rels` parts say how the parts
+//! relate to each other and to things outside the file. What makes a file a risk is in few
+//! places: a VBA project, relationships that point outside, fields and links that start
+//! programs, macro sheets, and embedded objects.
+
+use crate::document::DocumentFeatures;
+use crate::{rtf, zip};
+use regex::Regex;
+
+/// The most bytes that one part may have.
+const LARGEST_PART: usize = 32 << 20;
+/// The most bytes of all parts that are read together.
+const LARGEST_TOTAL: usize = 128 << 20;
+/// How many part names are listed in the report.
+const MOST_PARTS_LISTED: usize = 500;
+/// The class identifier of the Equation Editor, as its bytes are in a file.
+const EQUATION_EDITOR: [u8; 16] = [
+    0x02, 0xce, 0x02, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46,
+];
+
+/// Whether the entries of a ZIP file are those of an Office Open XML document.
+pub fn is_document(entries: &[zip::Entry]) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.name == "[Content_Types].xml")
+        && entries.iter().any(|entry| {
+            ["word/", "xl/", "ppt/", "visio/"]
+                .iter()
+                .any(|folder| entry.name.starts_with(folder))
+        })
+}
+
+/// The value of an attribute in the text of an XML tag, with `&amp;` and its kin put back.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let pattern = Regex::new(&format!(
+        r#"(?:^|[\s:]){}\s*=\s*(?:"([^"]*)"|'([^']*)')"#,
+        regex::escape(name)
+    ))
+    .ok()?;
+    let found = pattern.captures(tag)?;
+    let value = found.get(1).or(found.get(2))?.as_str();
+    Some(plain(value))
+}
+
+/// XML text as it is meant: with the five named characters put back.
+fn plain(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+/// The tags with the given name in XML text. The name is given without its prefix.
+fn tags<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
+    let pattern = Regex::new(&format!(r"<(?:\w+:)?{}\b[^>]*>", regex::escape(name)))
+        .expect("a fixed pattern");
+    pattern.find_iter(xml).map(|found| found.as_str()).collect()
+}
+
+/// The text between the opening and closing tags with the given name, of all such tags, joined.
+fn text_of(xml: &str, name: &str) -> String {
+    let pattern = Regex::new(&format!(
+        r"(?s)<(?:\w+:)?{0}\b[^>]*>(.*?)</(?:\w+:)?{0}>",
+        regex::escape(name)
+    ))
+    .expect("a fixed pattern");
+    pattern
+        .captures_iter(xml)
+        .map(|found| plain(&found[1]))
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+/// Looks at one relationship that points outside the file.
+fn outside(features: &mut DocumentFeatures, part: &str, kind: &str, target: &str) {
+    let lower = target.to_ascii_lowercase();
+    let evidence = format!("{part}: {target}");
+    features.text.push_str(target);
+    features.text.push('\n');
+
+    if lower.contains("!x-usc:") || lower.starts_with("mhtml:") {
+        features.found(
+            "mhtml_link",
+            "An object is loaded through the MHTML handler from an address, as the exploit of CVE-2021-40444 does",
+            6,
+            &evidence,
+        );
+    }
+    if [
+        "ms-msdt:",
+        "ms-search:",
+        "search-ms:",
+        "ms-excel:",
+        "ms-word:",
+        "javascript:",
+        "vbscript:",
+    ]
+    .iter()
+    .any(|scheme| lower.contains(scheme))
+    {
+        features.found("handler_link", "A link starts a Windows handler, as the exploit of CVE-2022-30190 (Follina) does with ms-msdt", 6, &evidence);
+    }
+    let to_share = lower.starts_with("\\\\")
+        || lower.starts_with("smb:")
+        || (lower.starts_with("file://") && !lower.starts_with("file:///"));
+    // A template or object on the reader's own disk is what Office writes itself: only one that
+    // is fetched from elsewhere is a risk
+    let fetched = to_share
+        || ["http://", "https://", "ftp://", "mhtml:"]
+            .iter()
+            .any(|scheme| lower.starts_with(scheme));
+    let kind = match kind {
+        "attachedTemplate" | "frame" | "subDocument" | "aFChunk" if !fetched => "",
+        "oleObject" if !fetched => "linked file",
+        kind => kind,
+    };
+    match kind {
+        "attachedTemplate" => features.found(
+            "remote_template",
+            "The template is loaded from outside the file when it is opened, which can bring macros with it",
+            6,
+            &evidence,
+        ),
+        "oleObject" => {
+            features.found("external_object", "An OLE object is loaded from outside the file when it is opened", 6, &evidence)
+        }
+        "linked file" => features.found("linked_object", "An object is linked to a file outside the document", 2, &evidence),
+        "frame" | "subDocument" | "aFChunk" => features.found("external_content", "Content is loaded from outside the file", 4, &evidence),
+        "externalLink" | "externalLinkPath" | "xlExternalLinkPath/xlPathMissing" => {
+            features.found("external_workbook", "A link to another workbook", 1, &evidence)
+        }
+        "image" | "video" | "audio" | "media" if to_share => features.found(
+            "share_link",
+            "A picture or media file is loaded from a file share, which sends the reader's Windows login to that server",
+            5,
+            &evidence,
+        ),
+        "image" | "video" | "audio" | "media" => {
+            features.found("external_media", "A picture or media file is loaded from an address, which tells the sender that the file was opened", 2, &evidence)
+        }
+        "hyperlink" if to_share => features.found("share_link_in_text", "A link in the text points to a file share", 2, &evidence),
+        _ => {}
+    }
+}
+
+/// Looks at a `.rels` part: the relationships of one part.
+fn relationships(features: &mut DocumentFeatures, part: &str, xml: &str) {
+    for tag in tags(xml, "Relationship") {
+        let kind = attribute(tag, "Type").unwrap_or_default();
+        let kind = kind
+            .rsplit("/relationships/")
+            .next()
+            .unwrap_or(&kind)
+            .to_string();
+        let target = attribute(tag, "Target").unwrap_or_default();
+        let is_outside =
+            attribute(tag, "TargetMode").is_some_and(|mode| mode.eq_ignore_ascii_case("external"));
+        if is_outside {
+            outside(features, part, &kind, &target);
+        } else if kind == "aFChunk" {
+            features.found(
+                "imported_chunk",
+                "Another document is brought into the text when the file is opened",
+                2,
+                &format!("{part}: {target}"),
+            );
+        }
+    }
+}
+
+/// Looks at the XML of a part that is not a `.rels` part.
+fn content(features: &mut DocumentFeatures, name: &str, xml: &str) {
+    let lower_name = name.to_ascii_lowercase();
+
+    // Field instructions in Word: the text of w:instrText pieces, and the instr of w:fldSimple
+    let mut instructions = vec![text_of(xml, "instrText")];
+    instructions.extend(
+        tags(xml, "fldSimple")
+            .iter()
+            .filter_map(|tag| attribute(tag, "instr")),
+    );
+    let dde = Regex::new(r"\bDDE(AUTO)?\b").expect("a fixed pattern");
+    for instruction in instructions {
+        let upper = instruction.to_ascii_uppercase();
+        let evidence = format!("{name}: {}", instruction.trim());
+        // Word reads DDE and DDEAUTO also when quote marks or other fields are put between the letters
+        if dde.is_match(&upper) {
+            features.found(
+                "dde_field",
+                "A DDE field, which can start a program when the file is opened",
+                5,
+                &evidence,
+            );
+        }
+        if (upper.contains("INCLUDEPICTURE") || upper.contains("INCLUDETEXT"))
+            && (upper.contains("HTTP") || upper.contains("\\\\\\\\"))
+        {
+            features.found(
+                "remote_include",
+                "A field loads content from an address",
+                2,
+                &evidence,
+            );
+        }
+        features.text.push_str(&instruction);
+        features.text.push('\n');
+    }
+
+    // DDE links in Excel
+    for tag in tags(xml, "ddeLink") {
+        let service = attribute(tag, "ddeService").unwrap_or_default();
+        let topic = attribute(tag, "ddeTopic").unwrap_or_default();
+        features.found(
+            "dde_link",
+            "A DDE link, which can start a program when the file is opened",
+            6,
+            &format!("{name}: {service}|{topic}"),
+        );
+    }
+    // A formula that calls a program through DDE: =cmd|'/c calc'!A1
+    let formula = Regex::new(r"(?i)[=+\-@]\s*(cmd|msexcel|powershell|mshta|rundll32|regsvr32|wscript|cscript|certutil)\s*\|[^<]{0,150}").expect("a fixed pattern");
+    for found in formula.find_iter(xml) {
+        features.found(
+            "dde_formula",
+            "A formula starts a program through DDE",
+            6,
+            &format!("{name}: {}", plain(found.as_str())),
+        );
+    }
+
+    if lower_name == "xl/workbook.xml" {
+        for tag in tags(xml, "definedName") {
+            let defined = attribute(tag, "name")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if [
+                "auto_open",
+                "auto_close",
+                "auto_activate",
+                "auto_deactivate",
+            ]
+            .iter()
+            .any(|auto| defined.contains(auto))
+            {
+                features.found(
+                    "auto_start_name",
+                    "A defined name runs a macro when the workbook is opened or closed",
+                    4,
+                    &defined,
+                );
+            }
+        }
+        for tag in tags(xml, "sheet") {
+            let state = attribute(tag, "state").unwrap_or_default();
+            if state == "veryHidden" || state == "hidden" {
+                let sheet = attribute(tag, "name").unwrap_or_default();
+                features.found(
+                    "hidden_sheet",
+                    "A sheet is hidden",
+                    1,
+                    &format!("{sheet} ({state})"),
+                );
+            }
+        }
+    }
+    if lower_name.starts_with("customui/") {
+        for tag in tags(xml, "customUI") {
+            if let Some(macro_name) = attribute(tag, "onLoad") {
+                features.found(
+                    "ribbon_auto_start",
+                    "The ribbon of the file runs a macro when it is loaded",
+                    3,
+                    &format!("{name}: {macro_name}"),
+                );
+            }
+        }
+    }
+
+    // The text in which URLs are searched: without the names of the XML vocabularies, which are
+    // written as addresses in every part
+    let without_names = Regex::new(r#"\sxmlns(:\w+)?\s*=\s*("[^"]*"|'[^']*')"#)
+        .expect("a fixed pattern")
+        .replace_all(xml, " ");
+    let without_names =
+        Regex::new(r#"\s(\w+:)?(schemaLocation|Ignorable|uri)\s*=\s*("[^"]*"|'[^']*')"#)
+            .expect("a fixed pattern")
+            .replace_all(&without_names, " ");
+    features.text.push_str(&plain(&without_names));
+    features.text.push('\n');
+}
+
+/// What the names of the parts say the document is.
+fn description(names: &[String], types: &str) -> String {
+    let application = if names.iter().any(|name| name.starts_with("word/")) {
+        "Word document"
+    } else if names.iter().any(|name| name.starts_with("xl/")) {
+        "Excel workbook"
+    } else if names.iter().any(|name| name.starts_with("ppt/")) {
+        "PowerPoint presentation"
+    } else {
+        "Office document"
+    };
+    let lower = types.to_ascii_lowercase();
+    let mut said = Vec::new();
+    if lower.contains("macroenabled") {
+        said.push("macro-enabled");
+    }
+    if lower.contains("template") {
+        said.push("template");
+    }
+    if lower.contains("addin") {
+        said.push("add-in");
+    }
+    match said.is_empty() {
+        true => format!("{application} (Office Open XML)"),
+        false => format!("{application} (Office Open XML, {})", said.join(", ")),
+    }
+}
+
+/// Looks at an Office Open XML file.
+pub fn examine(data: &[u8]) -> DocumentFeatures {
+    examine_inside(data, 0)
+}
+
+/// Looks at an Office Open XML file that is `depth` documents deep inside another.
+fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
+    let mut features = DocumentFeatures::default();
+    let entries = zip::entries(data);
+    let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
+    features.parts = names.iter().take(MOST_PARTS_LISTED).cloned().collect();
+    if names.len() > MOST_PARTS_LISTED {
+        features.analysis_notes.push(format!(
+            "the file has {} parts: the first {MOST_PARTS_LISTED} are listed",
+            names.len()
+        ));
+    }
+
+    let mut types = String::new();
+    let mut read_total = 0;
+    for entry in &entries {
+        let name = entry.name.as_str();
+        let lower = name.to_ascii_lowercase();
+        let ending = lower.rsplit('.').next().unwrap_or("");
+
+        // What a part is, is told from its name before it is read
+        if lower.contains("/macrosheets/") {
+            features.found("excel4_macros", "The workbook has Excel 4.0 macro sheets, an old kind of macro that scanners often miss", 5, name);
+        }
+        if lower.contains("/activex/") && ending == "bin" {
+            features.found("activex_control", "An ActiveX control is embedded", 3, name);
+        }
+        let is_macros = lower.ends_with("vbaproject.bin");
+        let is_embedded = lower.contains("/embeddings/")
+            || lower.ends_with("oleobject.bin")
+            || lower.contains("/activex/") && ending == "bin";
+        let is_markup = matches!(ending, "xml" | "rels" | "vml");
+        if !is_markup
+            && !is_embedded
+            && !is_macros
+            && !matches!(
+                ending,
+                "rtf" | "htm" | "html" | "mht" | "exe" | "dll" | "js" | "vbs" | "hta"
+            )
+        {
+            continue; // pictures, fonts and the like
+        }
+        if read_total >= LARGEST_TOTAL {
+            features
+                .analysis_notes
+                .push(format!("{name} was not read: the size limit is reached"));
+            continue;
+        }
+        let bytes = match zip::read(data, entry, LARGEST_PART) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                features.analysis_notes.push(error);
+                continue;
+            }
+        };
+        read_total += bytes.len();
+
+        if is_macros {
+            features.found("vba_macros", "The file holds VBA macros", 5, name);
+            features.embed(name, &bytes);
+        } else if is_markup {
+            let xml = String::from_utf8_lossy(&bytes);
+            if name == "[Content_Types].xml" {
+                types = xml.to_string();
+            } else if ending == "rels" {
+                relationships(&mut features, name, &xml);
+            } else {
+                content(&mut features, name, &xml);
+            }
+        } else {
+            if is_embedded && !lower.contains("/activex/") {
+                features.found("embedded_object", "An object or file is embedded", 1, name);
+            }
+            if bytes
+                .windows(EQUATION_EDITOR.len())
+                .any(|window| window == EQUATION_EDITOR)
+            {
+                features.found(
+                    "equation_editor",
+                    "An Equation Editor object, which the exploits of CVE-2017-11882 and CVE-2018-0802 use",
+                    9,
+                    name,
+                );
+            }
+            features.embed(name, &bytes);
+            features.search(&bytes);
+            // A document inside the document is looked into
+            if crate::document::kind_of(&bytes) == "RTF" {
+                features.absorb(rtf::examine(&bytes), name);
+            } else if depth < 2 && is_document(&zip::entries(&bytes)) {
+                features.absorb(examine_inside(&bytes, depth + 1), name);
+            }
+        }
+    }
+    features.description = description(&names, &types);
+    features
+}
+
+#[cfg(test)]
+pub mod samples {
+    //! Office Open XML files for tests.
+    use crate::zip::samples::zip;
+
+    pub const TYPES: &str = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>"#;
+    pub const NAMES: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships""#;
+
+    /// A Word document with the given text of its body, and further parts.
+    pub fn word(body: &str, parts: &[(&str, &[u8])]) -> Vec<u8> {
+        let document = format!(
+            r#"<?xml version="1.0"?><w:document {NAMES}><w:body>{body}</w:body></w:document>"#
+        );
+        let mut files: Vec<(&str, &[u8])> = vec![
+            ("[Content_Types].xml", TYPES.as_bytes()),
+            ("word/document.xml", document.as_bytes()),
+        ];
+        files.extend(parts);
+        zip(&files, true)
+    }
+
+    /// A workbook with the given parts.
+    pub fn excel(parts: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut files: Vec<(&str, &[u8])> = vec![("[Content_Types].xml", TYPES.as_bytes())];
+        files.extend(parts);
+        zip(&files, true)
+    }
+
+    /// A `.rels` part with one relationship.
+    pub fn relationship(kind: &str, target: &str, outside: bool) -> Vec<u8> {
+        let mode = if outside {
+            r#" TargetMode="External""#
+        } else {
+            ""
+        };
+        format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}" Target="{target}"{mode}/></Relationships>"#
+        )
+        .into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::samples::*;
+    use super::*;
+
+    fn ids(features: &DocumentFeatures) -> Vec<&str> {
+        features
+            .indicators
+            .iter()
+            .map(|indicator| indicator.id.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_plain_document_has_no_indicators_and_no_vocabulary_addresses() {
+        let data = word(
+            "<w:p><w:r><w:t>See http://example.test/page for more.</w:t></w:r></w:p>",
+            &[],
+        );
+        assert!(is_document(&zip::entries(&data)));
+        let features = examine(&data);
+        assert_eq!(ids(&features), Vec::<&str>::new());
+        assert_eq!(features.description, "Word document (Office Open XML)");
+        assert_eq!(features.parts, ["[Content_Types].xml", "word/document.xml"]);
+        assert!(features.text.contains("http://example.test/page"));
+        assert!(
+            !features.text.contains("schemas.openxmlformats.org"),
+            "{}",
+            features.text
+        );
+    }
+
+    #[test]
+    fn a_zip_file_that_is_no_document_is_told_apart() {
+        let data = crate::zip::samples::zip(&[("readme.txt", b"hello"), ("word.txt", b"x")], false);
+        assert!(!is_document(&zip::entries(&data)));
+    }
+
+    #[test]
+    fn macros_are_found() {
+        let types = TYPES.replace(
+            "wordprocessingml.document.main",
+            "ms-word.document.macroEnabled.main",
+        );
+        let data = crate::zip::samples::zip(
+            &[
+                ("[Content_Types].xml", types.as_bytes()),
+                ("word/document.xml", b"<w:document/>"),
+                (
+                    "word/vbaProject.bin",
+                    b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 project",
+                ),
+            ],
+            true,
+        );
+        let features = examine(&data);
+        assert_eq!(ids(&features), ["vba_macros"]);
+        assert_eq!(
+            features.description,
+            "Word document (Office Open XML, macro-enabled)"
+        );
+        assert_eq!(
+            (
+                features.embedded[0].name.as_str(),
+                features.embedded[0].kind.as_str()
+            ),
+            ("word/vbaProject.bin", "OLE file")
+        );
+    }
+
+    #[test]
+    fn a_template_from_outside_is_found() {
+        let rels = relationship(
+            "attachedTemplate",
+            "https://example.test/t.dotm?a=1&amp;b=2",
+            true,
+        );
+        let features = examine(&word("", &[("word/_rels/settings.xml.rels", &rels)]));
+        assert_eq!(ids(&features), ["remote_template"]);
+        assert_eq!(
+            features.indicators[0].evidence,
+            ["word/_rels/settings.xml.rels: https://example.test/t.dotm?a=1&b=2"]
+        );
+        assert!(features
+            .text
+            .contains("https://example.test/t.dotm?a=1&b=2"));
+        // A template on the reader's own disk is what Word writes itself
+        let local = relationship(
+            "attachedTemplate",
+            "file:///C:\\Windows\\system32\\Letter.dotx",
+            true,
+        );
+        assert_eq!(
+            ids(&examine(&word(
+                "",
+                &[("word/_rels/settings.xml.rels", &local)]
+            ))),
+            Vec::<&str>::new()
+        );
+        let shared = relationship("attachedTemplate", "file://198.51.100.7/share/t.dotm", true);
+        assert_eq!(
+            ids(&examine(&word(
+                "",
+                &[("word/_rels/settings.xml.rels", &shared)]
+            ))),
+            ["remote_template"]
+        );
+        let linked = relationship("oleObject", "file:///C:\\Data\\sheet.xlsx", true);
+        assert_eq!(
+            ids(&examine(&word(
+                "",
+                &[("word/_rels/document.xml.rels", &linked)]
+            ))),
+            ["linked_object"]
+        );
+        // The same relationship inside the file is the usual case
+        let inside = relationship(
+            "attachedTemplate",
+            "file:///C:/Templates/Normal.dotm",
+            false,
+        );
+        assert_eq!(
+            ids(&examine(&word(
+                "",
+                &[("word/_rels/settings.xml.rels", &inside)]
+            ))),
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn objects_and_handlers_from_outside_are_found() {
+        let mhtml = relationship(
+            "oleObject",
+            "mhtml:http://example.test/x.html!x-usc:http://example.test/x.html",
+            true,
+        );
+        assert_eq!(
+            ids(&examine(&word(
+                "",
+                &[("word/_rels/document.xml.rels", &mhtml)]
+            ))),
+            ["mhtml_link", "external_object"]
+        );
+
+        let follina = relationship("oleObject", "https://example.test/p.html!", true);
+        assert_eq!(
+            ids(&examine(&word(
+                "",
+                &[("word/_rels/document.xml.rels", &follina)]
+            ))),
+            ["external_object"]
+        );
+        let handler = relationship("hyperlink", "ms-msdt:/id PCWDiagnostic /skip force", true);
+        assert_eq!(
+            ids(&examine(&word(
+                "",
+                &[("word/_rels/document.xml.rels", &handler)]
+            ))),
+            ["handler_link"]
+        );
+    }
+
+    #[test]
+    fn media_from_outside_is_told_by_where_it_comes_from() {
+        let web = relationship("image", "http://example.test/pixel.png", true);
+        assert_eq!(
+            ids(&examine(&word(
+                "",
+                &[("word/_rels/document.xml.rels", &web)]
+            ))),
+            ["external_media"]
+        );
+        let share = relationship("image", "\\\\198.51.100.7\\share\\a.png", true);
+        assert_eq!(
+            ids(&examine(&word(
+                "",
+                &[("word/_rels/document.xml.rels", &share)]
+            ))),
+            ["share_link"]
+        );
+        let link = relationship("hyperlink", "https://example.test/", true);
+        let features = examine(&word("", &[("word/_rels/document.xml.rels", &link)]));
+        assert_eq!(ids(&features), Vec::<&str>::new());
+        assert!(features.text.contains("https://example.test/"));
+    }
+
+    #[test]
+    fn dde_fields_are_found_also_when_split_into_pieces() {
+        let body = r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> DDE</w:instrText></w:r><w:r><w:instrText xml:space="preserve">AUTO c:\\windows\\system32\\cmd.exe "/k calc.exe" </w:instrText></w:r></w:p>"#;
+        let features = examine(&word(body, &[]));
+        assert_eq!(ids(&features), ["dde_field"]);
+        assert!(features.indicators[0].evidence[0].contains("DDEAUTO c:"));
+
+        let simple = r#"<w:fldSimple w:instr=" DDE excel &quot;x&quot; "/>"#;
+        assert_eq!(ids(&examine(&word(simple, &[]))), ["dde_field"]);
+        let harmless = r#"<w:fldSimple w:instr=" PAGE "/><w:instrText> ADDRESS </w:instrText>"#;
+        assert_eq!(ids(&examine(&word(harmless, &[]))), Vec::<&str>::new());
+        let include = r#"<w:instrText> INCLUDEPICTURE "http://example.test/a.png" </w:instrText>"#;
+        assert_eq!(ids(&examine(&word(include, &[]))), ["remote_include"]);
+    }
+
+    #[test]
+    fn what_starts_programs_in_a_workbook_is_found() {
+        let workbook = br#"<workbook><sheets><sheet name="Sheet1" sheetId="1"/><sheet name="Macro1" sheetId="2" state="veryHidden"/></sheets><definedNames><definedName name="_xlnm.Auto_Open">Macro1!$A$1</definedName></definedNames></workbook>"#;
+        let link =
+            br#"<externalLink><ddeLink ddeService="cmd" ddeTopic="/c calc.exe"/></externalLink>"#;
+        let strings = br#"<sst><si><t>=cmd|'/c powershell -w hidden'!A1</t></si><si><t>total = a | b</t></si></sst>"#;
+        let features = examine(&excel(&[
+            ("xl/workbook.xml", workbook),
+            ("xl/macrosheets/sheet1.xml", b"<xm:macrosheet/>"),
+            ("xl/externalLinks/externalLink1.xml", link),
+            ("xl/sharedStrings.xml", strings),
+            ("customUI/customUI.xml", br#"<customUI xmlns="http://schemas.microsoft.com/office/2006/01/customui" onLoad="Start"/>"#),
+        ]));
+        assert_eq!(
+            ids(&features),
+            [
+                "auto_start_name",
+                "hidden_sheet",
+                "excel4_macros",
+                "dde_link",
+                "dde_formula",
+                "ribbon_auto_start"
+            ]
+        );
+        assert_eq!(features.description, "Excel workbook (Office Open XML)");
+        assert_eq!(
+            features.indicators[3].evidence,
+            ["xl/externalLinks/externalLink1.xml: cmd|/c calc.exe"]
+        );
+        assert_eq!(features.indicators[4].count, 1);
+    }
+
+    #[test]
+    fn embedded_files_are_listed_and_looked_into() {
+        let mut equation = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 ".to_vec();
+        equation.extend(EQUATION_EDITOR);
+        let chunk = crate::rtf::samples::rtf(&crate::rtf::samples::object_group(
+            "Package",
+            &crate::rtf::samples::package("a.exe", b"MZ program"),
+        ));
+        let features = examine(&word(
+            "",
+            &[
+                ("word/embeddings/oleObject1.bin", &equation),
+                ("word/embeddings/program.bin", b"MZ\x90\x00"),
+                ("word/afchunk.rtf", &chunk),
+                ("word/activeX/activeX1.bin", b"control"),
+                ("word/media/image1.png", b"\x89PNG"),
+            ],
+        ));
+        assert_eq!(
+            ids(&features),
+            [
+                "embedded_object",
+                "equation_editor",
+                "embedded_program",
+                "object_class",
+                "ole_object",
+                "packaged_file",
+                "activex_control"
+            ]
+        );
+        let names: Vec<&str> = features
+            .embedded
+            .iter()
+            .map(|embedded| embedded.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "word/embeddings/oleObject1.bin",
+                "word/embeddings/program.bin",
+                "word/afchunk.rtf",
+                "word/afchunk.rtf: C:\\fakepath\\a.exe",
+                "word/activeX/activeX1.bin"
+            ]
+        );
+        let program = features
+            .indicators
+            .iter()
+            .find(|indicator| indicator.id == "embedded_program")
+            .unwrap();
+        assert_eq!(program.count, 2);
+    }
+
+    #[test]
+    fn a_document_inside_a_document_is_looked_into() {
+        let rels = relationship("attachedTemplate", "https://example.test/t.dotm", true);
+        let inner = word("", &[("word/_rels/settings.xml.rels", &rels)]);
+        let middle = excel(&[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/embeddings/Document1.docx", &inner),
+        ]);
+        let features = examine(&word("", &[("word/embeddings/Workbook1.xlsx", &middle)]));
+        assert_eq!(ids(&features), ["embedded_object", "remote_template"]);
+        let template = &features.indicators[1];
+        assert_eq!(
+            template.evidence,
+            ["word/embeddings/Workbook1.xlsx: xl/embeddings/Document1.docx: word/_rels/settings.xml.rels: https://example.test/t.dotm"]
+        );
+        assert_eq!(features.indicators[0].count, 2);
+        // Not without end
+        let mut nested = inner;
+        for _ in 0..6 {
+            nested = word("", &[("word/embeddings/Document1.docx", &nested)]);
+        }
+        assert!(!examine(&nested).has("remote_template"));
+    }
+
+    #[test]
+    fn broken_files_do_no_harm() {
+        let whole = word(
+            "<w:p/>",
+            &[(
+                "word/_rels/document.xml.rels",
+                &relationship("oleObject", "http://example.test/x", true),
+            )],
+        );
+        for length in [0, 4, 30, 60, whole.len() / 2, whole.len() - 10] {
+            examine(&whole[..length]);
+        }
+        let features = examine(b"PK\x03\x04 not really");
+        assert_eq!(features.description, "Office document (Office Open XML)");
+    }
+}
