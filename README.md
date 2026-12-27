@@ -233,6 +233,9 @@ The source of every module is unpacked from the VBA project and put into the JSO
 | `macro_persistence` | The `Run` keys of the registry, the startup folder, `RegWrite` |
 | `macro_obfuscation` | Text that is put together from many `Chr` calls, turned around with `StrReverse`, or packed in one long run of letters |
 | `macro_calls_windows`, `macro_writes_file` | Declared functions of Windows libraries, and writing or copying files. These say little alone and have almost no weight |
+| `vba_stomping` | Not searched in the source: words such as `Shell`, `CreateObject` or `Document_Open` that are in the compiled form of the macros and not in their source |
+
+Next to the source a VBA project keeps a compiled form of its macros, and Office runs the compiled form when the file is opened with the version that wrote it. A file whose source was replaced with a harmless one, or emptied, still runs what was compiled (VBA stomping). The compiled form is not taken apart here, but the names it uses and the text it holds are compared with the source, and its URLs are added to those of the file.
 
 Each of these is an indicator with a weight. The weights of the indicators that were found, and the URL checks, add up to the score.
 
@@ -241,7 +244,7 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - An encrypted file is not decrypted. Its names and structure are examined as they are, the report says that it is encrypted, and what is inside its strings and streams stays unseen
 - Of the streams, only object streams are decoded. JavaScript in another packed stream is seen as a `/JS` or `/JavaScript` name, but its text is not searched
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
-- Only the source of a macro is read. The compiled form that is stored next to it is not, so a file whose source was removed or replaced on purpose (VBA stomping) is not seen through
+- The compiled form of a macro is not taken apart. It is searched for a list of telling words that the source does not have, so a stomped file is flagged, but what its macro does is not shown. A name that was deleted from the source can stay in the compiled form and be flagged as well
 - A file that is protected with a password is reported as such and not decrypted
 - Excel 4.0 macros are not run. A macro that builds its formulas while it runs is reported as doing so, and what it builds stays unseen. Macro sheets in `.xlsb` files are not read
 - In the older Word, Excel and PowerPoint files the text is searched as bytes. Their structure is read only as far as the tables above say
