@@ -87,6 +87,65 @@ pub fn checks(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: 
         );
     }
 
+    // A page that puts a command on the clipboard and tells the reader to paste it into the
+    // Run window of Windows: the reader then starts the command himself
+    let writes_clipboard = has(&[
+        "clipboard.writetext",
+        "clipboard.write(",
+        "execcommand('copy')",
+        "execcommand(\"copy\")",
+        "clipboarddata.setdata",
+    ]);
+    // The words of the page without its tags and blanks, so that "Windows + R" is found
+    // however it is laid out
+    let mut words = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for character in text.chars() {
+        match character {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if in_tag || character.is_whitespace() => {}
+            _ => words.push(character),
+        }
+    }
+    let said = |told: &[&str]| told.iter().any(|word| words.contains(word));
+    let tells_to_run = said(&[
+        "windows+r",
+        "win+r",
+        "windowskey+r",
+        "\u{229e}+r",
+        "win&#43;r",
+    ]) && said(&["ctrl+v", "control+v", "ctrl&#43;v", "paste"]);
+    let command = Regex::new(
+        r"(?i)\b(powershell(?:\.exe)?|pwsh|mshta(?:\.exe)?|cmd(?:\.exe)?\s+/c|rundll32|regsvr32|msiexec|certutil|bitsadmin|curl(?:\.exe)?\s+-|wscript|cscript|conhost(?:\.exe)?\s+--headless)",
+    )
+    .expect("a fixed pattern");
+    let named = command.find(&text).map(|found| found.as_str().to_string());
+    if writes_clipboard && (tells_to_run || named.is_some()) {
+        let mut why = Vec::new();
+        if tells_to_run {
+            why.push("tells the reader to press Windows+R and paste".to_string());
+        }
+        if let Some(named) = &named {
+            why.push(format!("names {named}"));
+        }
+        features.found(
+            "clipboard_lure",
+            "A page puts a command on the clipboard for the reader to paste and run (the trick known as ClickFix)",
+            7,
+            &format!("{name}: {}", why.join(", ")),
+        );
+    } else if tells_to_run {
+        features.found(
+            "paste_and_run_lure",
+            "A page tells the reader to open the Run window of Windows and paste into it",
+            4,
+            name,
+        );
+    } else if writes_clipboard {
+        features.found("clipboard_write", "A page writes to the clipboard", 1, name);
+    }
+
     // Data that is packed into the page: what it is shows when it is unpacked
     let packed = Regex::new(r"[A-Za-z0-9+/]{2000,}={0,2}").expect("a fixed pattern");
     let source = String::from_utf8_lossy(bytes);
@@ -201,6 +260,26 @@ mod tests {
             b"<html><form action=\"https://example.test/c\"><input type=\"password\"></form></html>",
         );
         assert_eq!(ids(&form), ["credential_form"]);
+    }
+
+    #[test]
+    fn a_page_that_fills_the_clipboard_with_a_command_is_found() {
+        let lure = examine(b"<html><body><h3>Verification Steps</h3><ol><li>Press <b>Windows</b> + <b>R</b></li><li>Press Ctrl + V</li><li>Press Enter</li></ol><script>const t = `powershell -w 1 -c \"Get-Date\"`; navigator.clipboard.writeText(t);</script></body></html>");
+        assert_eq!(ids(&lure), ["clipboard_lure"]);
+        assert_eq!(
+            lure.indicators[0].evidence,
+            ["the page: tells the reader to press Windows+R and paste, names powershell"]
+        );
+        // The command can be packed: the page then names no program
+        let packed = examine(b"<html><p>Press Win+R, then Ctrl+V</p><script>navigator.clipboard.writeText(atob(c));</script></html>");
+        assert_eq!(ids(&packed), ["clipboard_lure"]);
+        let told = examine(
+            b"<html><p>To verify, press Win + R, then press Ctrl + V and Enter.</p></html>",
+        );
+        assert_eq!(ids(&told), ["paste_and_run_lure"]);
+        // A button that copies an address is no lure
+        let button = examine(b"<html><button onclick=\"navigator.clipboard.writeText(location.host)\">Copy</button></html>");
+        assert_eq!(ids(&button), ["clipboard_write"]);
     }
 
     #[test]

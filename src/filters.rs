@@ -69,6 +69,28 @@ pub fn inflate(data: &[u8], limit: usize, zlib: bool) -> Option<Vec<u8>> {
 
 /// LZW as PDF uses it: codes of 9 to 12 bits with the first bit first, 256 to clear the table,
 /// 257 to end, and the code length growing one code early.
+/// Unpacks a gzip file: a header, whose length its flags tell, and then packed data.
+pub fn gunzip(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    if !data.starts_with(&[0x1f, 0x8b, 8]) {
+        return None;
+    }
+    let flags = *data.get(3)?;
+    let mut at = 10;
+    if flags & 0x04 != 0 {
+        let extra = data.get(at..at + 2)?;
+        at += 2 + u16::from_le_bytes([extra[0], extra[1]]) as usize;
+    }
+    for flag in [0x08, 0x10] {
+        if flags & flag != 0 {
+            at += data.get(at..)?.iter().position(|&byte| byte == 0)? + 1;
+        }
+    }
+    if flags & 0x02 != 0 {
+        at += 2;
+    }
+    inflate(data.get(at..)?, limit, false)
+}
+
 fn lzw(data: &[u8], limit: usize) -> Option<Vec<u8>> {
     const CLEAR: usize = 256;
     const END: usize = 257;
