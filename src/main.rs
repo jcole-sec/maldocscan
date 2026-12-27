@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+mod archive;
 mod cfb;
 mod document;
 mod filters;
@@ -299,7 +300,7 @@ const DOCUMENT_ENDINGS: &[&str] = &[
     "pdf", "rtf", "docx", "docm", "dotx", "dotm", "xlsx", "xlsm", "xltx", "xltm", "xlam", "xlsb",
     "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "ppam", "sldx", "sldm", "doc", "dot", "xls",
     "xlt", "xla", "xlm", "ppt", "pot", "pps", "ppa", "msg", "one", "eml", "mht", "mhtml", "lnk",
-    "htm", "html", "hta", "svg",
+    "htm", "html", "hta", "svg", "zip", "iso", "img", "gz", "rar", "7z", "cab", "vhd", "vhdx",
 ];
 
 /// The kinds of files that are read.
@@ -319,6 +320,8 @@ enum FileKind {
     Lnk,
     /// An HTML page, HTML application or SVG picture.
     Html,
+    /// An archive or disk image.
+    Archive,
     /// A kind of file that is known but not read.
     Other(&'static str),
 }
@@ -337,14 +340,14 @@ fn file_kind(path: &Path, data: &[u8]) -> FileKind {
     } else if data.starts_with(b"PK\x03\x04") {
         match ooxml::is_document(&zip::entries(data)) {
             true => FileKind::Ooxml,
-            false => FileKind::Other(
-                "the file is a ZIP file that is not an Office document, which is not read",
-            ),
+            false => FileKind::Archive,
         }
     } else if data.starts_with(&cfb::MAGIC) {
         FileKind::Ole
     } else if data.starts_with(&onenote::MAGIC) {
         FileKind::OneNote
+    } else if archive::kind(data).is_some() {
+        FileKind::Archive
     } else if data.starts_with(&lnk::MAGIC) {
         FileKind::Lnk
     } else if mime::is_message(data) {
@@ -1449,6 +1452,12 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
             find_urls(&mut document);
             let triage = score_document(&document);
             ("html", None, Some(document), triage)
+        }
+        FileKind::Archive => {
+            let mut document = archive::examine(&data);
+            find_urls(&mut document);
+            let triage = score_document(&document);
+            ("archive", None, Some(document), triage)
         }
         FileKind::Other(why) => return Err(why.to_string()),
     };

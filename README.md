@@ -1,6 +1,6 @@
 # maldocscan
 
-Fast static triage tool for malicious documents, written in Rust. It reads PDF and RTF files, Office files old and new (`.doc`, `.xls`, `.ppt`, `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx` and their kin), Outlook messages (`.msg`), email files (`.eml`), MHTML documents (`.mht`), OneNote sections (`.one`), Windows shortcuts (`.lnk`) and HTML pages (`.html`, `.hta`, `.svg`), and it extracts the VBA macros of Office files.
+Fast static triage tool for malicious documents, written in Rust. It reads PDF and RTF files, Office files old and new (`.doc`, `.xls`, `.ppt`, `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx` and their kin), Outlook messages (`.msg`), email files (`.eml`), MHTML documents (`.mht`), OneNote sections (`.one`), Windows shortcuts (`.lnk`) and HTML pages (`.html`, `.hta`, `.svg`), it looks into ZIP archives, gzip files and ISO disk images, and it extracts the VBA macros of Office files.
 
 Up to version 0.1.1 the program was named `pdf_malware_analyzer`.
 
@@ -8,7 +8,7 @@ It is one program file that reads the files itself, and builds on Linux, Windows
 
 ## What It Does
 
-- Scans PDF, RTF, Office, email, MHTML, OneNote, shortcut and HTML files for suspicious indicators and exploit-related patterns
+- Scans PDF, RTF, Office, email, MHTML, OneNote, shortcut and HTML files, and the files inside archives and disk images, for suspicious indicators and exploit-related patterns
 - Extracts the source of VBA macros and reports what they do, and saves macros and embedded files on request
 - Looks into documents that are inside documents
 - Tells the kind of a file from its content, whatever its name says
@@ -165,6 +165,20 @@ The target is read from the path on a disk or from the path with variables (`%wi
 
 The same checks are made for pages that are attached to a message or inside another file.
 
+### Archives and disk images
+
+Documents and programs are sent packed, often with a password that the message gives, and in disk images, whose files Windows opens without the mark that they came from the internet. A ZIP archive, a gzip file and an ISO disk image are looked into: every file inside is listed with its size, SHA-256 and kind, and a document inside is examined as it would be on its own, with its findings reported under the name of the file. With `--extract` the files are saved.
+
+| Indicator | Meaning |
+| --- | --- |
+| `disk_image` | The file is a disk image (ISO, VHD, VHDX) |
+| `risky_file_inside` | A file inside is of a kind that runs when it is opened, by its name |
+| `misleading_name` | A name such as `invoice.pdf.exe`, or one with a long run of blanks before its ending |
+| `encrypted_archive` | Files of a ZIP archive are protected with a password. Their names are still listed |
+| `starter_with_program` | A shortcut or script is packed together with a program |
+
+The names of an ISO image are taken from its long-name (Joliet) list when it has one. RAR, 7-Zip and Cabinet archives and VHD and VHDX images are named as what they are and not unpacked.
+
 ### Excel 4.0 macros
 
 An Excel 4.0 macro is a sheet of formulas. In `.xlsm` files the formulas are text, in `.xls` files they are rows of tokens. Both are read, and the text in them is searched for URLs.
@@ -216,7 +230,8 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - Of a OneNote section only the attached files and the text are read, not the structure of its pages. Notebooks that are packed into one file (`.onepkg`) are not read
 - The header lines of an email are not checked for forgery (SPF, DKIM, the path of the message), and the HTML of the message itself is searched only for URLs
 - Script in a page is searched as text and not run, so what it builds while it runs stays unseen
-- A ZIP file that is not an Office document is refused, as is a file that is named as a document and is none
+- Files in archives that are protected with a password are not read, and RAR, 7-Zip and Cabinet archives and VHD and VHDX images are not unpacked. Of an ISO image the ISO 9660 and Joliet lists of files are read, not a UDF list alone. At most 1,000 files and 128 MB are read from one archive
+- A file that is named as a document and is none of the kinds that are read is refused
 - The score is a help for sorting files, not a verdict. A low score does not show that a file is harmless
 
 ## Install
@@ -273,7 +288,7 @@ maldocscan --batch-dir ./incoming --iocs --fail-on high -o ./reports || echo "ho
 
 ## Report
 
-The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml`, `ole`, `onenote`, `mime`, `lnk` or `html`), what was found and the score with its reasons (`triage`).
+The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml`, `ole`, `onenote`, `mime`, `lnk`, `html` or `archive`), what was found and the score with its reasons (`triage`).
 
 For every kind of file but a PDF, what was found is in `document`: a `description` of the file, its `parts`, the `macros` (each with `name`, `size`, `sha256` and `source`), the `indicators` (each with `id`, `description`, `weight`, `count` and `evidence`), the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`.
 
@@ -303,4 +318,4 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs` and `src/ooxml.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs` and `src/ooxml.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/archive.rs` for archives and disk images, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.
