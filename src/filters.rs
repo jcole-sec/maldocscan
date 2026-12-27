@@ -29,11 +29,22 @@ pub fn decode(data: &[u8], filters: &[String], limit: usize) -> Result<Vec<u8>, 
 /// Inflates zlib data. Data that is cut short or damaged gives what could be read before the
 /// damage, since a broken end is common in files that were made to mislead.
 fn flate(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    inflate(data, limit, true)
+}
+
+/// Inflates deflated data, with a zlib header before it or without one as in a ZIP file. The
+/// data may go on after the end of the deflated part. The result has at most one byte more than
+/// the limit, which shows that the limit was passed.
+pub fn inflate(data: &[u8], limit: usize, zlib: bool) -> Option<Vec<u8>> {
     use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
     use miniz_oxide::inflate::TINFLStatus;
 
-    let flags = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
-        | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    let header = if zlib {
+        inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
+    } else {
+        0
+    };
+    let flags = header | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
     let mut state = Box::<DecompressorOxide>::default();
     // One byte more than the limit can be written, which shows that the limit was passed
     let mut decoded = vec![0u8; data.len().saturating_mul(2).max(1024).min(limit + 1)];

@@ -40,6 +40,12 @@ pub struct Embedded {
 /// What was found in one document.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DocumentFeatures {
+    /// What the document is, for example `Word document (Office Open XML)`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The names of the parts of a document that is made of parts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<String>,
     pub indicators: Vec<Indicator>,
     pub embedded: Vec<Embedded>,
     pub urls: Vec<String>,
@@ -113,6 +119,42 @@ impl DocumentFeatures {
             size: bytes.len() as u64,
             sha256: crate::sha256_digest(bytes),
         });
+    }
+
+    /// Takes over what was found in a document that is inside this one.
+    pub fn absorb(&mut self, inner: DocumentFeatures, within: &str) {
+        for indicator in inner.indicators {
+            for _ in 0..indicator.count.max(1) {
+                self.found(&indicator.id, &indicator.description, indicator.weight, "");
+            }
+            for evidence in &indicator.evidence {
+                self.found(
+                    &indicator.id,
+                    &indicator.description,
+                    indicator.weight,
+                    &format!("{within}: {evidence}"),
+                );
+            }
+            // The evidence was noted with the count already
+            if let Some(own) = self
+                .indicators
+                .iter_mut()
+                .find(|own| own.id == indicator.id)
+            {
+                own.count -= indicator.evidence.len() as i64;
+            }
+        }
+        for mut embedded in inner.embedded {
+            embedded.name = format!("{within}: {}", embedded.name);
+            self.embedded.push(embedded);
+        }
+        self.analysis_notes.extend(
+            inner
+                .analysis_notes
+                .into_iter()
+                .map(|note| format!("{within}: {note}")),
+        );
+        self.text.push_str(&inner.text);
     }
 
     /// Adds bytes to the text in which URLs are searched: their readable text, both as single
@@ -236,6 +278,43 @@ mod tests {
         assert_eq!(features.indicators[0].evidence, ["first", "second"]);
         assert!(features.indicators[1].evidence.is_empty());
         assert!(features.has("thing") && !features.has("missing"));
+    }
+
+    #[test]
+    fn what_is_found_in_an_inner_document_is_taken_over() {
+        let mut inner = DocumentFeatures::default();
+        inner.found("thing", "A thing", 3, "first");
+        inner.found("thing", "A thing", 3, "second");
+        inner.found("silent", "No evidence", 1, "");
+        inner.embed("a.exe", b"MZ");
+        inner.analysis_notes.push("a note".to_string());
+        inner.text.push_str("http://example.test/inner");
+
+        let mut outer = DocumentFeatures::default();
+        outer.found("thing", "A thing", 3, "own");
+        outer.absorb(inner, "part x");
+        let thing = &outer.indicators[0];
+        assert_eq!(
+            (thing.count, &thing.evidence),
+            (
+                3,
+                &vec![
+                    "own".to_string(),
+                    "part x: first".into(),
+                    "part x: second".into()
+                ]
+            )
+        );
+        let silent = outer
+            .indicators
+            .iter()
+            .find(|indicator| indicator.id == "silent")
+            .unwrap();
+        assert_eq!((silent.count, silent.evidence.len()), (1, 0));
+        assert!(outer.has("embedded_program"));
+        assert_eq!(outer.embedded[0].name, "part x: a.exe");
+        assert_eq!(outer.analysis_notes, ["part x: a note"]);
+        assert!(outer.text.contains("example.test/inner"));
     }
 
     #[test]

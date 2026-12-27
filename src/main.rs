@@ -15,7 +15,9 @@ mod document;
 mod filters;
 mod keywords;
 mod objects;
+mod ooxml;
 mod rtf;
+mod zip;
 
 // ---- Constants ----
 
@@ -153,7 +155,7 @@ struct Triage {
 struct Report {
     generated_utc: String,
     metadata: FileMetadata,
-    /// What kind of file it is: `pdf` or `rtf`.
+    /// What kind of file it is: `pdf`, `rtf` or `ooxml`.
     #[serde(default = "pdf")]
     file_type: String,
     /// What was found in a PDF.
@@ -180,13 +182,20 @@ impl Report {
 }
 
 /// The endings of the file names that are analyzed in a folder.
-const DOCUMENT_ENDINGS: &[&str] = &["pdf", "rtf"];
+const DOCUMENT_ENDINGS: &[&str] = &[
+    "pdf", "rtf", "docx", "docm", "dotx", "dotm", "xlsx", "xlsm", "xltx", "xltm", "xlam", "xlsb",
+    "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "ppam", "sldx", "sldm",
+];
 
 /// The kinds of files that are read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum FileKind {
     Pdf,
     Rtf,
+    /// Office Open XML: docx, xlsx, pptx and their kin.
+    Ooxml,
+    /// A kind of file that is known but not read.
+    Other(&'static str),
 }
 
 /// Tells the kind of a file from its content, whatever its name says. A file that is none of
@@ -200,6 +209,11 @@ fn file_kind(data: &[u8]) -> FileKind {
         .unwrap_or(0)..];
     if start.starts_with(b"{\\rt") {
         FileKind::Rtf
+    } else if data.starts_with(b"PK\x03\x04") {
+        match ooxml::is_document(&zip::entries(data)) {
+            true => FileKind::Ooxml,
+            false => FileKind::Other("a ZIP file that is not an Office document"),
+        }
     } else {
         FileKind::Pdf
     }
@@ -242,14 +256,14 @@ struct BatchReport {
 #[derive(Parser, Debug)]
 #[command(
     name = "maldocscan",
-    about = "Static triage tool for malicious documents: PDF and RTF files"
+    about = "Static triage tool for malicious documents: PDF, RTF and Office Open XML files"
 )]
 struct Cli {
     /// Path to the suspect file
     #[arg(value_name = "FILE")]
     pdf: Option<String>,
 
-    /// Directory containing files to analyze in batch mode (those named .pdf or .rtf)
+    /// Directory containing files to analyze in batch mode (PDF, RTF and Office Open XML files, by the ending of their names)
     #[arg(long)]
     batch_dir: Option<String>,
 
@@ -990,6 +1004,9 @@ fn write_document_text_report(path: &Path, report: &Report) {
     lines.push(format!("Generated UTC: {}", report.generated_utc));
     lines.push(format!("Target: {}", report.metadata.path));
     lines.push(format!("Type: {}", report.file_type));
+    if !document.description.is_empty() {
+        lines.push(format!("Kind: {}", document.description));
+    }
     lines.push(format!("Size: {} bytes", report.metadata.size_bytes));
     lines.push(String::new());
     lines.push("Hashes".into());
@@ -1198,6 +1215,9 @@ type Analysis = Result<(Report, PathBuf, PathBuf), String>;
 
 fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
     let data = fs::read(pdf_path).map_err(|e| format!("cannot read the file: {e}"))?;
+    if data.is_empty() {
+        return Err("the file is empty".to_string());
+    }
     let metadata = file_metadata(pdf_path, &data);
 
     let (file_type, features, document, triage) = match file_kind(&data) {
@@ -1212,6 +1232,13 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
             let triage = score_document(&document);
             ("rtf", None, Some(document), triage)
         }
+        FileKind::Ooxml => {
+            let mut document = ooxml::examine(&data);
+            find_urls(&mut document);
+            let triage = score_document(&document);
+            ("ooxml", None, Some(document), triage)
+        }
+        FileKind::Other(what) => return Err(format!("the file is {what}, which is not read")),
     };
 
     let report = Report {
