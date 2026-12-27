@@ -72,15 +72,15 @@ flowchart LR
 
 | What is examined | How |
 |---|---|
-| Names such as `/JS`, `/JavaScript`, `/OpenAction`, `/AA`, `/Launch`, `/EmbeddedFile`, `/XFA`, `/URI` | Counted in the bytes of the file, without following its structure, so a file that is broken on purpose is counted like any other. A name hidden behind `#xx` codes, as in `/J#61vaScript`, is counted under its plain spelling and reported as hidden |
+| Names such as `/JS`, `/JavaScript`, `/OpenAction`, `/AA`, `/Launch`, `/EmbeddedFile`, `/XFA`, `/URI` | Counted in the bytes of the file, without following its structure, so a file that is broken on purpose is counted like any other. A name hidden behind `#xx` codes, as in `/J#61vaScript`, is counted under its plain spelling and reported as hidden. Bytes inside a stream count as a name only with text before or after them, as packed and encrypted data spells short names such as `/JS` and `/AA` by chance |
 | Entropy | Of the whole file, inside streams and outside streams |
-| Objects | Every `N G obj ... endobj` from the first byte to the last, without trusting the cross-reference table. Objects that nothing refers to are counted |
+| Objects | Every `N G obj ... endobj` from the first byte to the last, without trusting the cross-reference table. Objects that nothing refers to are counted, with the references that the objects inside object streams make. If an object stream could not be read, they are not counted |
 | Object streams | Decoded (Flate, LZW, ASCII85, ASCIIHex, run-length, also in a chain) and searched |
 | URIs | Objects with a `/URI` key, also inside object streams, and addresses that are written in hex digits. URLs are checked for an IP address as host, user details in the URL, punycode, many subdomains, suspicious endings, long tokens and lure words |
 | JavaScript | What stands under `/JS`, as a string or in a stream that is decoded. It is reported with its source and searched |
 | Links to click | The place of every link on its page is compared with the places of the pictures on that page |
 | Actions | `/S /JavaScript`, `/Launch`, `/SubmitForm`, `/GoToR` and others, and action dictionaries that are unusual |
-| Structure | Several `%%EOF` markers, data after the last one, `startxref` values outside the file |
+| Structure | Several `%%EOF` markers, data after the last one, `startxref` values outside the file, and a file with neither a cross-reference table nor a cross-reference stream |
 | Encryption | The security handler, version, revision, key length and permissions that the file states. A file that opens without a password, or with one that was given, is decrypted and read |
 
 #### JavaScript in a PDF
