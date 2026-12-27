@@ -250,7 +250,18 @@ pub fn kind_of(bytes: &[u8]) -> &'static str {
     let start = &bytes[..bytes.len().min(512)];
     let lower = String::from_utf8_lossy(start).to_ascii_lowercase();
     let text = lower.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
-    if start.starts_with(b"MZ") {
+    let is_picture = start.starts_with(&[0x89, b'P', b'N', b'G'])
+        || start.starts_with(&[0xff, 0xd8, 0xff])
+        || start.starts_with(b"GIF8")
+        || start.starts_with(b"II*\0")
+        || start.starts_with(b"MM\0*")
+        || start.starts_with(&[0xd7, 0xcd, 0xc6, 0x9a])
+        || (start.starts_with(&[1, 0, 0, 0]) && start.get(40..44) == Some(b" EMF"))
+        || (start.starts_with(b"RIFF") && start.get(8..12) == Some(b"WEBP"))
+        || (start.starts_with(b"BM") && start.get(6..10) == Some(&[0, 0, 0, 0]));
+    if is_picture {
+        "picture"
+    } else if start.starts_with(b"MZ") {
         "Windows program"
     } else if start.starts_with(b"\x7fELF") {
         "Linux program"
@@ -258,6 +269,8 @@ pub fn kind_of(bytes: &[u8]) -> &'static str {
         "Windows shortcut"
     } else if start.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]) {
         "OLE file"
+    } else if start.starts_with(&crate::onenote::MAGIC) {
+        "OneNote section"
     } else if start.starts_with(b"PK\x03\x04") {
         "ZIP file"
     } else if start.starts_with(b"%PDF") {
@@ -299,11 +312,6 @@ pub fn kind_of(bytes: &[u8]) -> &'static str {
     .any(|word| text.contains(word))
     {
         "script"
-    } else if start.starts_with(&[0x89, b'P', b'N', b'G'])
-        || start.starts_with(&[0xff, 0xd8, 0xff])
-        || start.starts_with(b"GIF8")
-    {
-        "picture"
     } else {
         "unknown"
     }
@@ -312,6 +320,27 @@ pub fn kind_of(bytes: &[u8]) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_are_known_before_their_bytes_are_read_as_text() {
+        let mut enhanced = vec![1u8, 0, 0, 0, 0x6c, 0, 0, 0];
+        enhanced.resize(40, 0);
+        enhanced.extend(b" EMF");
+        assert_eq!(kind_of(&enhanced), "picture");
+        assert_eq!(
+            kind_of(b"BM\x36\x00\x00\x00\x00\x00\x00\x00\x36"),
+            "picture"
+        );
+        assert_eq!(kind_of(b"II*\0\x08\0\0\0"), "picture");
+        assert_eq!(kind_of(b"RIFF\x10\0\0\0WEBPVP8 "), "picture");
+        // Text inside a picture does not make it a script
+        assert_eq!(
+            kind_of(b"\x89PNG\r\n\x1a\n tEXt function sub dim "),
+            "picture"
+        );
+        assert_eq!(kind_of(b"BMX function test() { var a; }"), "script");
+        assert_eq!(kind_of(&crate::onenote::MAGIC), "OneNote section");
+    }
 
     #[test]
     fn an_indicator_found_again_is_counted_once_in_the_list() {

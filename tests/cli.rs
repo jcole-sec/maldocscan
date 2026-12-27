@@ -189,6 +189,16 @@ fn a_folder_is_analyzed_file_by_file() {
 }
 
 #[test]
+fn the_version_is_told() {
+    let output = analyzer().arg("--version").output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        text(&output).trim(),
+        format!("maldocscan {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+#[test]
 fn wrong_use_is_refused() {
     let folder = folder("wrong_use");
     let reports = folder.join("reports");

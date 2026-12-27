@@ -1,8 +1,8 @@
 [package]
 name = "maldocscan"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Fast static PDF malware triage tool that needs no other tools"
+description = "Fast static triage tool for malicious documents (PDF, RTF, Office, OneNote) that needs no other tools"
 license = "MIT"
 
 [dependencies]

@@ -17,6 +17,7 @@ mod filters;
 mod keywords;
 mod objects;
 mod ole;
+mod onenote;
 mod ooxml;
 mod rtf;
 mod vba;
@@ -188,7 +189,7 @@ impl Report {
 const DOCUMENT_ENDINGS: &[&str] = &[
     "pdf", "rtf", "docx", "docm", "dotx", "dotm", "xlsx", "xlsm", "xltx", "xltm", "xlam", "xlsb",
     "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "ppam", "sldx", "sldm", "doc", "dot", "xls",
-    "xlt", "xla", "xlm", "ppt", "pot", "pps", "ppa", "msg",
+    "xlt", "xla", "xlm", "ppt", "pot", "pps", "ppa", "msg", "one",
 ];
 
 /// The kinds of files that are read.
@@ -200,6 +201,8 @@ enum FileKind {
     Ooxml,
     /// An OLE file: doc, xls, ppt, msg and their kin.
     Ole,
+    /// A OneNote section.
+    OneNote,
     /// A kind of file that is known but not read.
     Other(&'static str),
 }
@@ -222,6 +225,8 @@ fn file_kind(path: &Path, data: &[u8]) -> FileKind {
         }
     } else if data.starts_with(&cfb::MAGIC) {
         FileKind::Ole
+    } else if data.starts_with(&onenote::MAGIC) {
+        FileKind::OneNote
     } else {
         // A file that is named as another kind of document and has no mark of a PDF is not one
         let ending = path
@@ -274,7 +279,8 @@ struct BatchReport {
 #[derive(Parser, Debug)]
 #[command(
     name = "maldocscan",
-    about = "Static triage tool for malicious documents: PDF, RTF and Office Open XML files"
+    version,
+    about = "Static triage tool for malicious documents: PDF, RTF, Office, Outlook message and OneNote files"
 )]
 struct Cli {
     /// Path to the suspect file
@@ -1275,6 +1281,12 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
             let triage = score_document(&document);
             ("ole", None, Some(document), triage)
         }
+        FileKind::OneNote => {
+            let mut document = onenote::examine(&data);
+            find_urls(&mut document);
+            let triage = score_document(&document);
+            ("onenote", None, Some(document), triage)
+        }
         FileKind::Other(what) => return Err(format!("the file is {what}, which is not read")),
     };
 
@@ -1686,6 +1698,28 @@ mod tests {
                 && written.contains("Macros (1)")
                 && written.contains("\nThisDocument: "),
             "{written}"
+        );
+
+        // A OneNote section with a script attached
+        let section = folder.join("notes.one");
+        fs::write(
+            &section,
+            onenote::samples::section(&[b"@echo off\r\npowershell -w hidden"], "open.bat"),
+        )
+        .unwrap();
+        let (report, _, _) = analyze_file(&section, &folder).unwrap();
+        assert_eq!(report.file_type, "onenote");
+        assert_eq!(report.triage.severity, "high");
+        let ids: Vec<String> = report
+            .document
+            .unwrap()
+            .indicators
+            .into_iter()
+            .map(|indicator| indicator.id)
+            .collect();
+        assert_eq!(
+            ids,
+            ["attached_file", "embedded_script", "risky_attachment"]
         );
 
         // A file that is named as a document and is none is refused
