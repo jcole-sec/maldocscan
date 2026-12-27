@@ -318,6 +318,9 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
 
     let mut types = String::new();
     let mut read_total = 0;
+    // A cell with a formula, in the sheet of an Excel 4.0 macro
+    let cells = Regex::new(r#"(?s)<c\b[^>]*?\br="([A-Z]+[0-9]+)"[^>]*>\s*<f\b[^>]*>(.*?)</f>"#)
+        .expect("a fixed pattern");
     for entry in &entries {
         let name = entry.name.as_str();
         let lower = name.to_ascii_lowercase();
@@ -382,6 +385,13 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
                 relationships(&mut features, name, &xml);
             } else {
                 content(&mut features, name, &xml);
+                if lower.contains("/macrosheets/") {
+                    // The formulas of an Excel 4.0 macro, each with the cell it is in
+                    for cell in cells.captures_iter(&xml) {
+                        let place = format!("{name} {}", &cell[1]);
+                        crate::xlm::text_formula(&mut features, &place, &plain(&cell[2]));
+                    }
+                }
             }
         } else {
             if is_embedded && !lower.contains("/activex/") {
@@ -761,6 +771,20 @@ mod tests {
             nested = word("", &[("word/embeddings/Document1.docx", &nested)]);
         }
         assert!(!examine(&nested).has("remote_template"));
+    }
+
+    #[test]
+    fn the_formulas_of_excel4_macros_are_read() {
+        let sheet = br#"<?xml version="1.0"?><xm:macrosheet xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><sheetData><row r="1"><c r="A1"><f>EXEC(&quot;cmd /c calc&quot;)</f><v>1</v></c><c r="B1"><v>5</v></c></row><row r="2"><c r="A2" t="b"><f>HALT()</f><v>1</v></c></row></sheetData></xm:macrosheet>"#;
+        let features = examine(&excel(&[
+            ("xl/workbook.xml", b"<workbook/>"),
+            ("xl/macrosheets/sheet1.xml", sheet),
+        ]));
+        assert_eq!(ids(&features), ["excel4_macros", "xlm_runs_program"]);
+        assert_eq!(
+            features.indicators[1].evidence,
+            ["xl/macrosheets/sheet1.xml A1: EXEC(\"cmd /c calc\")"]
+        );
     }
 
     #[test]

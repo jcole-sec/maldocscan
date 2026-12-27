@@ -21,6 +21,7 @@ mod onenote;
 mod ooxml;
 mod rtf;
 mod vba;
+mod xlm;
 mod zip;
 
 // ---- Constants ----
