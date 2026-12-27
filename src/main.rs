@@ -26,6 +26,7 @@ mod ooxml;
 mod rtf;
 mod vba;
 mod xlm;
+mod xlsb;
 mod zip;
 
 // ---- Constants ----
