@@ -37,6 +37,19 @@ pub struct Embedded {
     pub sha256: String,
 }
 
+/// The source of one module of VBA macros.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Macro {
+    /// The name of the module, after where its project is if that is inside another file.
+    pub name: String,
+    /// The length of the whole source.
+    pub size: u64,
+    /// The SHA-256 of the whole source.
+    pub sha256: String,
+    /// The source, or its start if it is very long.
+    pub source: String,
+}
+
 /// What was found in one document.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DocumentFeatures {
@@ -48,6 +61,9 @@ pub struct DocumentFeatures {
     pub parts: Vec<String>,
     pub indicators: Vec<Indicator>,
     pub embedded: Vec<Embedded>,
+    /// The VBA macros of the document.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub macros: Vec<Macro>,
     pub urls: Vec<String>,
     pub domains: Vec<String>,
     pub url_risks: BTreeMap<String, Vec<String>>,
@@ -89,8 +105,38 @@ impl DocumentFeatures {
         }
     }
 
+    /// Notes what the instruction of a field in a Word document says. `place` is where the
+    /// field is.
+    pub fn field(&mut self, place: &str, instruction: &str) {
+        let upper = instruction.to_ascii_uppercase();
+        let evidence = format!("{place}: {}", instruction.trim());
+        // Word reads DDE and DDEAUTO also when quote marks or other fields are put between the letters
+        let is_dde = upper
+            .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .any(|word| word == "DDE" || word == "DDEAUTO");
+        if is_dde {
+            self.found(
+                "dde_field",
+                "A DDE field, which can start a program when the file is opened",
+                5,
+                &evidence,
+            );
+        }
+        if (upper.contains("INCLUDEPICTURE") || upper.contains("INCLUDETEXT"))
+            && (upper.contains("HTTP") || upper.contains("\\\\"))
+        {
+            self.found(
+                "remote_include",
+                "A field loads content from an address",
+                2,
+                &evidence,
+            );
+        }
+        self.text.push_str(instruction);
+        self.text.push('\n');
+    }
+
     /// Whether an indicator was found.
-    #[cfg(test)]
     pub fn has(&self, id: &str) -> bool {
         self.indicators.iter().any(|indicator| indicator.id == id)
     }
@@ -147,6 +193,10 @@ impl DocumentFeatures {
         for mut embedded in inner.embedded {
             embedded.name = format!("{within}: {}", embedded.name);
             self.embedded.push(embedded);
+        }
+        for mut module in inner.macros {
+            module.name = format!("{within}: {}", module.name);
+            self.macros.push(module);
         }
         self.analysis_notes.extend(
             inner

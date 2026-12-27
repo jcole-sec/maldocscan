@@ -11,12 +11,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
+mod cfb;
 mod document;
 mod filters;
 mod keywords;
 mod objects;
+mod ole;
 mod ooxml;
 mod rtf;
+mod vba;
 mod zip;
 
 // ---- Constants ----
@@ -184,7 +187,8 @@ impl Report {
 /// The endings of the file names that are analyzed in a folder.
 const DOCUMENT_ENDINGS: &[&str] = &[
     "pdf", "rtf", "docx", "docm", "dotx", "dotm", "xlsx", "xlsm", "xltx", "xltm", "xlam", "xlsb",
-    "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "ppam", "sldx", "sldm",
+    "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "ppam", "sldx", "sldm", "doc", "dot", "xls",
+    "xlt", "xla", "xlm", "ppt", "pot", "pps", "ppa", "msg",
 ];
 
 /// The kinds of files that are read.
@@ -194,13 +198,15 @@ enum FileKind {
     Rtf,
     /// Office Open XML: docx, xlsx, pptx and their kin.
     Ooxml,
+    /// An OLE file: doc, xls, ppt, msg and their kin.
+    Ole,
     /// A kind of file that is known but not read.
     Other(&'static str),
 }
 
 /// Tells the kind of a file from its content, whatever its name says. A file that is none of
 /// the other kinds is read as a PDF, since a PDF may be damaged or start with other bytes.
-fn file_kind(data: &[u8]) -> FileKind {
+fn file_kind(path: &Path, data: &[u8]) -> FileKind {
     let start = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data);
     let start = &start[start
         .iter()
@@ -214,8 +220,20 @@ fn file_kind(data: &[u8]) -> FileKind {
             true => FileKind::Ooxml,
             false => FileKind::Other("a ZIP file that is not an Office document"),
         }
+    } else if data.starts_with(&cfb::MAGIC) {
+        FileKind::Ole
     } else {
-        FileKind::Pdf
+        // A file that is named as another kind of document and has no mark of a PDF is not one
+        let ending = path
+            .extension()
+            .map(|ending| ending.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let named_otherwise = ending != "pdf" && DOCUMENT_ENDINGS.contains(&ending.as_str());
+        let start = &data[..data.len().min(1024)];
+        match named_otherwise && !start.windows(4).any(|window| window == b"%PDF") {
+            true => FileKind::Other("none of the kinds of documents that are read"),
+            false => FileKind::Pdf,
+        }
     }
 }
 
@@ -1054,6 +1072,19 @@ fn write_document_text_report(path: &Path, report: &Report) {
     }
     lines.push(String::new());
 
+    if !document.macros.is_empty() {
+        lines.push(format!("Macros ({})", document.macros.len()));
+        lines.push("------".into());
+        for module in &document.macros {
+            lines.push(format!(
+                "{}: {} bytes, sha256 {}",
+                module.name, module.size, module.sha256
+            ));
+        }
+        lines.push("The source of the macros is in the JSON report.".into());
+        lines.push(String::new());
+    }
+
     lines.push(format!("URLs ({}):", document.urls.len()));
     for u in &document.urls {
         lines.push(format!("- {}", u));
@@ -1220,7 +1251,7 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
     }
     let metadata = file_metadata(pdf_path, &data);
 
-    let (file_type, features, document, triage) = match file_kind(&data) {
+    let (file_type, features, document, triage) = match file_kind(pdf_path, &data) {
         FileKind::Pdf => {
             let features = pdf_features(&data);
             let triage = score_risk(&features);
@@ -1237,6 +1268,12 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
             find_urls(&mut document);
             let triage = score_document(&document);
             ("ooxml", None, Some(document), triage)
+        }
+        FileKind::Ole => {
+            let mut document = ole::examine(&data);
+            find_urls(&mut document);
+            let triage = score_document(&document);
+            ("ole", None, Some(document), triage)
         }
         FileKind::Other(what) => return Err(format!("the file is {what}, which is not read")),
     };
@@ -1590,5 +1627,82 @@ fn main() {
             eprintln!("Analysis failed: {}", e);
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder for the files of one test.
+    fn folder(name: &str) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("maldocscan_unit_{}_{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn an_older_office_file_is_known_by_its_content_and_analyzed() {
+        let source = "Attribute VB_Name = \"ThisDocument\"\r\nSub Document_Open()\r\n  Shell \"cmd /c echo http://198.51.100.7/login\", 0\r\nEnd Sub\r\n";
+        let project = vba::samples::project("Macros/VBA", &[("ThisDocument", source)]);
+        let text = [0u8; 600];
+        let mut streams: Vec<(&str, &[u8])> = vec![("WordDocument", &text)];
+        streams.extend(
+            project
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+        );
+        let folder = folder("ole");
+        // The name says nothing: the content does
+        let file = folder.join("invoice.rtf");
+        fs::write(&file, cfb::samples::ole(&streams)).unwrap();
+
+        let (report, json_path, text_path) = analyze_file(&file, &folder).unwrap();
+        assert_eq!(report.file_type, "ole");
+        assert!(report.features.is_none());
+        assert_eq!(report.triage.severity, "high");
+        let document = report.document.unwrap();
+        assert_eq!(document.description, "Word document (97-2003)");
+        let ids: Vec<&str> = document
+            .indicators
+            .iter()
+            .map(|indicator| indicator.id.as_str())
+            .collect();
+        assert_eq!(ids, ["vba_macros", "auto_run_macro", "macro_runs_program"]);
+        assert_eq!(document.urls, ["http://198.51.100.7/login"]);
+
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(json_path).unwrap()).unwrap();
+        assert_eq!(saved["document"]["macros"][0]["name"], "ThisDocument");
+        assert!(saved["document"]["macros"][0]["source"]
+            .as_str()
+            .unwrap()
+            .contains("Sub Document_Open()"));
+        let written = fs::read_to_string(text_path).unwrap();
+        assert!(
+            written.contains("Type: ole")
+                && written.contains("Macros (1)")
+                && written.contains("\nThisDocument: "),
+            "{written}"
+        );
+
+        // A file that is named as a document and is none is refused
+        let other = folder.join("notes.doc");
+        fs::write(&other, "just some text").unwrap();
+        let refused = analyze_file(&other, &folder).unwrap_err();
+        assert!(
+            refused.contains("none of the kinds of documents"),
+            "{refused}"
+        );
+        // Named as a PDF, or with the mark of one, it is read as a PDF
+        let named = folder.join("broken.pdf");
+        fs::write(&named, "just some text").unwrap();
+        assert_eq!(analyze_file(&named, &folder).unwrap().0.file_type, "pdf");
+        let marked = folder.join("marked.doc");
+        fs::write(&marked, "junk before %PDF-1.4").unwrap();
+        assert_eq!(analyze_file(&marked, &folder).unwrap().0.file_type, "pdf");
+        let _ = fs::remove_dir_all(&folder);
     }
 }

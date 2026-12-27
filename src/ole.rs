@@ -1,0 +1,900 @@
+//! Looks at the older Office files (`.doc`, `.xls`, `.ppt`) and other OLE files.
+//!
+//! An OLE file holds storages and streams. What is searched: VBA macros, the sheets and names
+//! of a workbook, the fields of a Word document, embedded objects and their classes, the
+//! attachments of an Outlook message, and documents that are inside the file.
+
+use crate::cfb;
+use crate::document::{kind_of, wide_text, DocumentFeatures};
+use crate::{filters, keywords, ooxml, rtf, vba, zip};
+
+/// The largest stream that is read.
+const LARGEST_STREAM: usize = 32 << 20;
+/// The most bytes of all streams that are read together.
+const LARGEST_TOTAL: usize = 128 << 20;
+/// How many storages and streams are listed in the report.
+const MOST_PARTS_LISTED: usize = 500;
+/// How deep documents inside documents are looked into.
+const DEEPEST: usize = 3;
+
+const EQUATION: &str =
+    "An Equation Editor object, which the exploits of CVE-2017-11882 and CVE-2018-0802 use";
+const LOADS_CODE: &str =
+    "An object of a class that exploits use to load and run code from an address";
+const ENCRYPTED: &str =
+    "The file is protected with a password, so its content was not read. Files are sent this way to get past scanners";
+
+/// Classes of objects that say something on the risk of a file: the class identifier, the
+/// indicator, what it says and its weight.
+const CLASSES: &[(&str, &str, &str, i64)] = &[
+    (
+        "0002CE02-0000-0000-C000-000000000046",
+        "equation_editor",
+        EQUATION,
+        9,
+    ),
+    (
+        "00000300-0000-0000-C000-000000000046",
+        "ole_link",
+        "An OLE link object, which loads content from an address when the file is opened, as the exploit of CVE-2017-0199 does",
+        5,
+    ),
+    (
+        "ECABB0C7-7F19-11D2-978E-0000F8757E2A",
+        "exploit_moniker",
+        LOADS_CODE,
+        6,
+    ),
+    (
+        "ECABAFC6-7F19-11D2-978E-0000F8757E2A",
+        "exploit_moniker",
+        LOADS_CODE,
+        6,
+    ),
+    (
+        "06290BD3-48AA-11D2-8432-006008C3FBFC",
+        "exploit_moniker",
+        LOADS_CODE,
+        6,
+    ),
+    (
+        "3050F4D8-98B5-11CF-BB82-00AA00BDCE0B",
+        "exploit_moniker",
+        LOADS_CODE,
+        6,
+    ),
+    (
+        "000C1084-0000-0000-C000-000000000046",
+        "installer_package",
+        "A Windows Installer package, which runs programs when it is opened",
+        6,
+    ),
+];
+
+/// Endings of attachments that run when they are opened.
+const RUNNING_ENDINGS: &[&str] = &[
+    "exe", "scr", "com", "pif", "cpl", "js", "jse", "vbs", "vbe", "wsf", "wsh", "hta", "lnk",
+    "bat", "cmd", "ps1", "jar", "msi", "chm", "iso", "img", "vhd", "vhdx", "url", "reg", "dll",
+];
+
+/// Looks into a document that is inside another, `depth` documents deep. `None` if the bytes
+/// are not a document that is read, or if it is too deep inside.
+pub fn inside(bytes: &[u8], depth: usize) -> Option<DocumentFeatures> {
+    if depth >= DEEPEST {
+        return None;
+    }
+    match kind_of(bytes) {
+        "RTF" => Some(rtf::examine_inside(bytes, depth + 1)),
+        "OLE file" => Some(examine_inside(bytes, depth + 1)),
+        "ZIP file" if ooxml::is_document(&zip::entries(bytes)) => {
+            Some(ooxml::examine_inside(bytes, depth + 1))
+        }
+        _ => None,
+    }
+}
+
+fn u16_at(data: &[u8], at: usize) -> Option<usize> {
+    Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?) as usize)
+}
+
+fn u32_at(data: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize)
+}
+
+/// Notes what the class of a storage says.
+fn class(features: &mut DocumentFeatures, place: &str, class: &[u8; 16]) {
+    let name = cfb::class_name(class);
+    for known in CLASSES.iter().filter(|known| known.0 == name) {
+        features.found(
+            known.1,
+            known.2,
+            known.3,
+            &format!("{place}: class identifier {name}"),
+        );
+    }
+}
+
+/// What the streams of the file say it is.
+fn description(file: &cfb::File) -> &'static str {
+    let has = |name: &str| file.stream(name).is_some();
+    if has("EncryptedPackage") {
+        "Office file protected with a password"
+    } else if has("WordDocument") {
+        "Word document (97-2003)"
+    } else if has("Workbook") || has("Book") {
+        "Excel workbook (97-2003)"
+    } else if has("PowerPoint Document") {
+        "PowerPoint presentation (97-2003)"
+    } else if has("VisioDocument") {
+        "Visio drawing"
+    } else if has("__properties_version1.0") {
+        "Outlook message"
+    } else if cfb::class_name(&file.class) == "000C1084-0000-0000-C000-000000000046" {
+        "Windows Installer package"
+    } else if has("VBA/dir") {
+        "VBA project"
+    } else {
+        "OLE file"
+    }
+}
+
+/// The fields of a Word document. In the text a field starts with the byte 0x13, and its
+/// instruction ends at 0x14 or 0x15. The text is written with one or with two bytes for a
+/// character.
+fn word(features: &mut DocumentFeatures, bytes: &[u8]) {
+    if u16_at(bytes, 10).is_some_and(|flags| flags & 0x0100 != 0) {
+        features.found("encrypted", ENCRYPTED, 2, "WordDocument");
+    }
+    for width in [1, 2] {
+        let mut at = 0;
+        while at + width <= bytes.len() {
+            let character = |at: usize| match width {
+                1 => bytes.get(at).map(|&byte| byte as u32),
+                _ => u16_at(bytes, at).map(|unit| unit as u32),
+            };
+            if character(at) != Some(0x13) {
+                at += 1;
+                continue;
+            }
+            // The instruction, with the fields inside it
+            let mut instruction = String::new();
+            let mut depth = 0;
+            let mut next = at + width;
+            let mut ended = false;
+            while let Some(code) = character(next).filter(|_| instruction.len() < 2000) {
+                next += width;
+                match code {
+                    0x13 => depth += 1,
+                    0x14 if depth == 0 => ended = true,
+                    0x15 if depth == 0 => ended = true,
+                    0x14 => {}
+                    0x15 => depth -= 1,
+                    0x09 | 0x0d | 0x20..=0x7e => instruction.push(code as u8 as char),
+                    _ => break,
+                }
+                if ended {
+                    break;
+                }
+            }
+            if ended && instruction.trim().len() >= 3 {
+                features.field("WordDocument", &instruction);
+                at = next;
+            } else {
+                at += 1;
+            }
+        }
+    }
+}
+
+/// Text of a workbook: `count` characters, with one or two bytes each as its first byte says.
+fn characters(data: &[u8], count: usize, has_flags: bool) -> String {
+    let (wide, data) = match has_flags {
+        true => (
+            data.first().is_some_and(|flags| flags & 1 != 0),
+            data.get(1..).unwrap_or(&[]),
+        ),
+        false => (false, data),
+    };
+    match wide {
+        true => {
+            let units: Vec<u16> = data
+                .chunks_exact(2)
+                .take(count)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        false => data.iter().take(count).map(|&byte| byte as char).collect(),
+    }
+}
+
+/// The records of a workbook stream: its sheets, the names that start macros, DDE links.
+fn workbook(features: &mut DocumentFeatures, path: &str, bytes: &[u8]) {
+    let mut at = 0;
+    let mut newer = true;
+    while let (Some(id), Some(length)) = (u16_at(bytes, at), u16_at(bytes, at + 2)) {
+        let Some(data) = bytes.get(at + 4..at + 4 + length) else {
+            break;
+        };
+        match id {
+            0x0809 if at == 0 => newer = u16_at(data, 0) == Some(0x0600),
+            0x002f => {
+                features.found("encrypted", ENCRYPTED, 2, path);
+                break;
+            }
+            // A sheet: how it is shown, what it is, its name
+            0x0085 if data.len() >= 7 => {
+                let name = characters(&data[7..], data[6] as usize, newer);
+                if data[5] == 1 {
+                    features.found(
+                        "excel4_macros",
+                        "The workbook has Excel 4.0 macro sheets, an old kind of macro that scanners often miss",
+                        5,
+                        &name,
+                    );
+                }
+                let state = match data[4] & 3 {
+                    1 => "hidden",
+                    2 => "veryHidden",
+                    _ => "",
+                };
+                if !state.is_empty() {
+                    features.found(
+                        "hidden_sheet",
+                        "A sheet is hidden",
+                        1,
+                        &format!("{name} ({state})"),
+                    );
+                }
+            }
+            // A defined name. The names that Excel knows are written as a number
+            0x0018 if newer && data.len() >= 16 => {
+                let built_in = data[0] & 0x20 != 0;
+                let count = data[3] as usize;
+                let name = match (built_in, count, data[15]) {
+                    (true, 1, 1) => "auto_open".to_string(),
+                    (true, 1, 2) => "auto_close".to_string(),
+                    (true, 1, 10) => "auto_activate".to_string(),
+                    (true, 1, 11) => "auto_deactivate".to_string(),
+                    (true, ..) => String::new(),
+                    (false, ..) => characters(&data[14..], count, true).to_ascii_lowercase(),
+                };
+                if [
+                    "auto_open",
+                    "auto_close",
+                    "auto_activate",
+                    "auto_deactivate",
+                ]
+                .iter()
+                .any(|auto| name.contains(auto))
+                {
+                    features.found(
+                        "auto_start_name",
+                        "A defined name runs a macro when the workbook is opened or closed",
+                        4,
+                        &name,
+                    );
+                }
+            }
+            // A link to outside the workbook. A DDE link names a program and what it is told
+            0x01ae if newer && data.len() >= 6 => {
+                let count = u16_at(data, 2).unwrap_or(0);
+                if (1..=255).contains(&count) {
+                    let link = characters(&data[4..], count, true);
+                    if let Some((program, topic)) = link.split_once('\u{3}') {
+                        features.found(
+                            "dde_link",
+                            "A DDE link, which can start a program when the file is opened",
+                            6,
+                            &format!("{path}: {program}|{topic}"),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        at += 4 + length;
+    }
+}
+
+/// The objects and the VBA project of a presentation. They are OLE files that are kept packed
+/// in records of the stream.
+fn presentation(features: &mut DocumentFeatures, path: &str, bytes: &[u8], depth: usize) {
+    let mut at = 0;
+    let mut number = 0;
+    while let (Some(start), Some(kind), Some(length)) = (
+        u16_at(bytes, at),
+        u16_at(bytes, at + 2),
+        u32_at(bytes, at + 4),
+    ) {
+        at += 8;
+        if start & 0x0f == 0x0f {
+            continue; // a record that holds records: they follow
+        }
+        let data = bytes.get(at..at.saturating_add(length)).unwrap_or(&[]);
+        at = at.saturating_add(length);
+        if kind != 0x1011 {
+            continue;
+        }
+        number += 1;
+        let is_packed = start >> 4 == 1;
+        let unpacked = match is_packed {
+            true => data
+                .get(4..)
+                .and_then(|packed| filters::inflate(packed, LARGEST_STREAM, true))
+                .unwrap_or_default(),
+            false => data.to_vec(),
+        };
+        let place = format!("{path}: object {number}");
+        if unpacked.is_empty() {
+            features
+                .analysis_notes
+                .push(format!("{place} could not be unpacked"));
+        } else if let Some(inner) = inside(&unpacked, depth) {
+            features.absorb(inner, &place);
+        }
+    }
+}
+
+/// The name of the attachment of a message whose data is in the storage `storage`.
+fn attachment_name(file: &cfb::File, storage: &str) -> String {
+    for (property, is_wide) in [
+        ("3707001F", true),
+        ("3707001E", false),
+        ("3704001F", true),
+        ("3704001E", false),
+    ] {
+        let Some(entry) = file.stream(&format!("{storage}/__substg1.0_{property}")) else {
+            continue;
+        };
+        let bytes = file.read(entry, 2048);
+        let name = match is_wide {
+            true => {
+                let units: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .collect();
+                String::from_utf16_lossy(&units)
+            }
+            false => characters(&bytes, bytes.len(), false),
+        };
+        let name = name.trim_matches(['\0', ' ']).to_string();
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    storage.to_string()
+}
+
+/// Looks at an OLE file.
+pub fn examine(data: &[u8]) -> DocumentFeatures {
+    examine_inside(data, 0)
+}
+
+/// Looks at an OLE file that is `depth` documents deep inside another.
+pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
+    let mut features = DocumentFeatures::default();
+    let Some(file) = cfb::File::open(data) else {
+        features.description = "OLE file".to_string();
+        features
+            .analysis_notes
+            .push("the OLE file could not be read: its start is broken".to_string());
+        features.search(data);
+        return features;
+    };
+    features.description = description(&file).to_string();
+    features.parts = file
+        .entries
+        .iter()
+        .take(MOST_PARTS_LISTED)
+        .map(|entry| entry.path.clone())
+        .collect();
+    if file.entries.len() > MOST_PARTS_LISTED {
+        features.analysis_notes.push(format!(
+            "the file has {} storages and streams: the first {MOST_PARTS_LISTED} are listed",
+            file.entries.len()
+        ));
+    }
+    class(&mut features, "the file", &file.class);
+
+    let mut read_total = 0;
+    for entry in &file.entries {
+        if !entry.is_stream {
+            class(&mut features, &entry.path, &entry.class);
+            continue;
+        }
+        let lower = entry.name.to_ascii_lowercase();
+        let storage = entry.storage();
+        let storage_name = storage.rsplit('/').next().unwrap_or("");
+
+        // A VBA project: its streams are packed, and are read as macros
+        if storage_name.eq_ignore_ascii_case("vba") {
+            if lower == "dir" {
+                vba::examine(&mut features, "", &file, storage);
+            }
+            continue;
+        }
+        if lower == "encryptedpackage" {
+            features.found("encrypted", ENCRYPTED, 2, &entry.path);
+            continue;
+        }
+
+        if read_total >= LARGEST_TOTAL {
+            features.analysis_notes.push(format!(
+                "{} was not read: the size limit is reached",
+                entry.path
+            ));
+            continue;
+        }
+        if entry.size > LARGEST_STREAM as u64 {
+            features.analysis_notes.push(format!(
+                "{} has {} bytes: the first {LARGEST_STREAM} were read",
+                entry.path, entry.size
+            ));
+        }
+        let bytes = file.read(entry, LARGEST_STREAM);
+        read_total += bytes.len();
+        features.search(&bytes);
+
+        match lower.as_str() {
+            "worddocument" if storage.is_empty() => word(&mut features, &bytes),
+            "workbook" | "book" => workbook(&mut features, &entry.path, &bytes),
+            "powerpoint document" => presentation(&mut features, &entry.path, &bytes, depth),
+            "equation native" => features.found("equation_editor", EQUATION, 9, &entry.path),
+            "\u{1}compobj" => {
+                // The name of the class of an object
+                let names = keywords::readable_text(&bytes, 6);
+                if names.to_ascii_lowercase().contains("equation") {
+                    features.found("equation_editor", EQUATION, 9, &entry.path);
+                }
+            }
+            "\u{1}ole" => {
+                // What a linked object is linked to
+                let links = format!(
+                    "{}{}",
+                    keywords::readable_text(&bytes, 6),
+                    wide_text(&bytes, 6)
+                );
+                let outside = links.lines().find(|line| {
+                    let line = line.to_ascii_lowercase();
+                    ["http://", "https://", "\\\\", "script:", "mhtml:", "ftp://"]
+                        .iter()
+                        .any(|start| line.contains(start))
+                });
+                if let Some(link) = outside {
+                    features.found(
+                        "ole_link",
+                        CLASSES[1].2,
+                        5,
+                        &format!("{}: {}", entry.path, link.trim()),
+                    );
+                }
+            }
+            "\u{1}ole10native" => {
+                // A file that was embedded with the Packager, after the length of the data
+                let native = bytes.get(4..).unwrap_or(&[]);
+                match rtf::packaged(native) {
+                    Some((name, packed)) if !name.is_empty() => {
+                        features.found("packaged_file", "A file is embedded with the Packager, which unpacks it to the temporary folder", 4, &name);
+                        features.embed(&name, packed);
+                    }
+                    _ => features.embed(&entry.path, native),
+                }
+            }
+            "__substg1.0_37010102" => {
+                // The data of an attachment of a message
+                let name = attachment_name(&file, storage);
+                let ending = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                if name.contains('.') && RUNNING_ENDINGS.contains(&ending.as_str()) {
+                    features.found(
+                        "risky_attachment",
+                        "An attachment is of a kind that runs when it is opened",
+                        5,
+                        &name,
+                    );
+                }
+                features.embed(&name, &bytes);
+                if let Some(inner) = inside(&bytes, depth) {
+                    features.absorb(inner, &name);
+                }
+            }
+            _ => {
+                // A document that is kept in a stream as it is
+                if let Some(inner) = inside(&bytes, depth) {
+                    features.found(
+                        "embedded_object",
+                        "An object or file is embedded",
+                        1,
+                        &entry.path,
+                    );
+                    features.absorb(inner, &entry.path);
+                }
+            }
+        }
+    }
+    features
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cfb::samples::{ole, ole_with_classes};
+    use crate::vba::samples::project;
+
+    fn ids(features: &DocumentFeatures) -> Vec<&str> {
+        features
+            .indicators
+            .iter()
+            .map(|indicator| indicator.id.as_str())
+            .collect()
+    }
+
+    fn evidence<'a>(features: &'a DocumentFeatures, id: &str) -> Vec<&'a str> {
+        features
+            .indicators
+            .iter()
+            .find(|indicator| indicator.id == id)
+            .map(|indicator| indicator.evidence.iter().map(String::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    /// An OLE file with the given streams and those of a VBA project in `storage`.
+    fn with_macros(streams: &[(&str, &[u8])], storage: &str, modules: &[(&str, &str)]) -> Vec<u8> {
+        let project = project(storage, modules);
+        let mut all: Vec<(&str, &[u8])> = streams.to_vec();
+        all.extend(
+            project
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+        );
+        ole(&all)
+    }
+
+    fn wide(text: &str) -> Vec<u8> {
+        text.encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect()
+    }
+
+    fn record(id: u16, data: &[u8]) -> Vec<u8> {
+        let mut record = id.to_le_bytes().to_vec();
+        record.extend((data.len() as u16).to_le_bytes());
+        record.extend(data);
+        record
+    }
+
+    #[test]
+    fn a_word_document_with_macros_is_read() {
+        let mut text = vec![0u8; 512];
+        text.extend(b"Dear reader, see http://example.test/terms for more");
+        let source = "Attribute VB_Name = \"ThisDocument\"\r\nSub Document_Open()\r\n  Shell \"calc.exe\", 1\r\nEnd Sub\r\n";
+        let data = with_macros(
+            &[("WordDocument", &text), ("1Table", b"table")],
+            "Macros/VBA",
+            &[("ThisDocument", source)],
+        );
+        let features = examine(&data);
+        assert_eq!(features.description, "Word document (97-2003)");
+        assert_eq!(
+            ids(&features),
+            ["vba_macros", "auto_run_macro", "macro_runs_program"]
+        );
+        assert_eq!(evidence(&features, "vba_macros"), ["Macros/VBA"]);
+        assert_eq!(
+            evidence(&features, "auto_run_macro"),
+            ["ThisDocument: Document_Open"]
+        );
+        assert_eq!(features.macros[0].name, "ThisDocument");
+        assert!(features.text.contains("http://example.test/terms"));
+        assert!(features.parts.contains(&"Macros/VBA/dir".to_string()));
+        assert!(features.analysis_notes.is_empty());
+
+        // A plain document
+        let plain = examine(&ole(&[("WordDocument", &text)]));
+        assert_eq!(ids(&plain), Vec::<&str>::new());
+        assert!(plain.macros.is_empty());
+    }
+
+    #[test]
+    fn the_fields_of_a_word_document_are_read() {
+        let mut single = vec![0u8; 600];
+        single.extend(b"text\x13 DDEAUTO c:\\\\windows\\\\system32\\\\cmd.exe \"/k calc.exe\" \x14result\x15 more");
+        let features = examine(&ole(&[("WordDocument", &single)]));
+        assert_eq!(ids(&features), ["dde_field"]);
+        assert_eq!(
+            evidence(&features, "dde_field"),
+            ["WordDocument: DDEAUTO c:\\\\windows\\\\system32\\\\cmd.exe \"/k calc.exe\""]
+        );
+
+        // Two bytes for a character, and a field inside the field
+        let mut double = vec![0u8; 600];
+        double.extend(wide(
+            "\u{13} INCLUDEPICTURE \"http://198.51.100.7/a.png\" \\d \u{14}\u{1}\u{15} \u{13} DDE \u{13} QUOTE 99 \u{14}c\u{15} x \u{15} \u{13} PAGE \u{14}1\u{15}",
+        ));
+        let features = examine(&ole(&[("WordDocument", &double)]));
+        assert_eq!(ids(&features), ["remote_include", "dde_field"]);
+
+        // Bytes that only look like the start of a field
+        let mut noise = vec![0u8; 600];
+        noise.extend(b"\x13 DDE never ends \x00\x01\x02 and \x13\x13\x13");
+        assert_eq!(
+            ids(&examine(&ole(&[("WordDocument", &noise)]))),
+            Vec::<&str>::new()
+        );
+
+        // A document that is protected with a password
+        let mut protected = vec![0u8; 600];
+        protected[11] = 1;
+        let features = examine(&ole(&[("WordDocument", &protected)]));
+        assert_eq!(ids(&features), ["encrypted"]);
+    }
+
+    #[test]
+    fn the_sheets_and_names_of_a_workbook_are_read() {
+        let sheet = |state: u8, kind: u8, name: &str| {
+            let mut data = vec![0, 0, 0, 0, state, kind, name.len() as u8, 0];
+            data.extend(name.bytes());
+            record(0x0085, &data)
+        };
+        let mut book = record(0x0809, &[0, 6, 5, 0, 0, 0, 0, 0]);
+        book.extend(sheet(0, 0, "Sheet1"));
+        book.extend(sheet(2, 1, "Macro1"));
+        book.extend(sheet(1, 0, "Data"));
+        // The built-in name Auto_Open, and a name that is written out
+        let mut name = vec![0x20, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        book.extend(record(0x0018, &name));
+        name = vec![0, 0, 0, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        name.extend(b"Auto_Close_abc");
+        book.extend(record(0x0018, &name));
+        // A DDE link, a link to this workbook and one to another workbook
+        let mut link = vec![1, 0, 15, 0, 0];
+        link.extend(b"cmd\x03/c calc.exe");
+        book.extend(record(0x01ae, &link));
+        book.extend(record(0x01ae, &[3, 0, 1, 4]));
+        book.extend(record(
+            0x01ae,
+            &[1, 0, 5, 0, 0, b'b', b'.', b'x', b'l', b's'],
+        ));
+        book.extend(record(0x000a, &[]));
+
+        let features = examine(&ole(&[("Workbook", &book)]));
+        assert_eq!(features.description, "Excel workbook (97-2003)");
+        assert_eq!(
+            ids(&features),
+            [
+                "excel4_macros",
+                "hidden_sheet",
+                "auto_start_name",
+                "dde_link"
+            ]
+        );
+        assert_eq!(evidence(&features, "excel4_macros"), ["Macro1"]);
+        assert_eq!(
+            evidence(&features, "hidden_sheet"),
+            ["Macro1 (veryHidden)", "Data (hidden)"]
+        );
+        assert_eq!(
+            evidence(&features, "auto_start_name"),
+            ["auto_open", "auto_close_abc"]
+        );
+        assert_eq!(
+            evidence(&features, "dde_link"),
+            ["Workbook: cmd|/c calc.exe"]
+        );
+
+        // Names with two bytes for a character
+        let mut data = vec![0, 0, 0, 0, 1, 0, 2, 1];
+        data.extend(wide("Zw"));
+        let mut book = record(0x0809, &[0, 6, 5, 0]);
+        book.extend(record(0x0085, &data));
+        let features = examine(&ole(&[("Workbook", &book)]));
+        assert_eq!(evidence(&features, "hidden_sheet"), ["Zw (hidden)"]);
+
+        // A workbook that is protected with a password is not read further
+        let mut book = record(0x0809, &[0, 6, 5, 0]);
+        book.extend(record(0x002f, &[1, 0, 1, 0, 1, 0]));
+        book.extend(sheet(2, 1, "Macro1"));
+        assert_eq!(ids(&examine(&ole(&[("Workbook", &book)]))), ["encrypted"]);
+
+        // Records that are cut off
+        for length in 0..book.len() {
+            examine(&ole(&[("Workbook", &book[..length])]));
+        }
+    }
+
+    #[test]
+    fn objects_are_known_by_class_and_content() {
+        let equation = [
+            0x02, 0xce, 0x02, 0x00, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46,
+        ];
+        let link = [0x00, 0x03, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46];
+        let mut packed = vec![0u8; 4];
+        packed.extend([2, 0]);
+        packed.extend(b"invoice.exe\0C:\\Users\\a\\invoice.exe\0");
+        packed.extend([0, 0, 3, 0]);
+        packed.extend(7u32.to_le_bytes());
+        packed.extend(b"C:\\temp");
+        packed.extend(4u32.to_le_bytes());
+        packed.extend(b"MZ\x90\x00");
+        let mut linked = vec![1, 0, 0, 2, 1, 0, 0, 0];
+        linked.extend(wide("http://198.51.100.7/update.hta"));
+        let data = ole_with_classes(
+            &[
+                ("WordDocument", &[0u8; 600]),
+                ("ObjectPool/_1/Equation Native", b"data"),
+                ("ObjectPool/_2/\u{1}Ole10Native", &packed),
+                ("ObjectPool/_3/\u{1}Ole", &linked),
+                (
+                    "ObjectPool/_4/\u{1}CompObj",
+                    b"\x01\x00Microsoft Equation 3.0\x00",
+                ),
+            ],
+            &[("ObjectPool/_1", equation), ("ObjectPool/_3", link)],
+        );
+        let features = examine(&data);
+        assert_eq!(
+            ids(&features),
+            [
+                "equation_editor",
+                "packaged_file",
+                "embedded_program",
+                "ole_link"
+            ]
+        );
+        assert_eq!(
+            evidence(&features, "equation_editor"),
+            [
+                "ObjectPool/_1: class identifier 0002CE02-0000-0000-C000-000000000046",
+                "ObjectPool/_1/Equation Native",
+                "ObjectPool/_4/\u{1}CompObj"
+            ]
+        );
+        assert_eq!(
+            evidence(&features, "ole_link"),
+            [
+                "ObjectPool/_3: class identifier 00000300-0000-0000-C000-000000000046",
+                "ObjectPool/_3/\u{1}Ole: http://198.51.100.7/update.hta"
+            ]
+        );
+        assert_eq!(features.embedded[0].name, "C:\\Users\\a\\invoice.exe");
+        assert_eq!(features.embedded[0].kind, "Windows program");
+        assert_eq!(features.embedded[0].size, 4);
+
+        // The class of the file itself
+        let installer = [
+            0x84, 0x10, 0x0c, 0x00, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46,
+        ];
+        let features = examine(&ole_with_classes(&[("Data", b"x")], &[("", installer)]));
+        assert_eq!(features.description, "Windows Installer package");
+        assert_eq!(ids(&features), ["installer_package"]);
+    }
+
+    #[test]
+    fn the_objects_of_a_presentation_are_unpacked() {
+        let source = "Attribute VB_Name = \"Module1\"\r\nSub Auto_Open()\r\nEnd Sub\r\n";
+        let project = crate::vba::samples::project_file(&[("Module1", source)]);
+        let mut packed = (project.len() as u32).to_le_bytes().to_vec();
+        packed.extend(miniz_oxide::deflate::compress_to_vec_zlib(&project, 6));
+        let atom = |start: u16, kind: u16, data: &[u8]| {
+            let mut atom = start.to_le_bytes().to_vec();
+            atom.extend(kind.to_le_bytes());
+            atom.extend((data.len() as u32).to_le_bytes());
+            atom.extend(data);
+            atom
+        };
+        let mut stream = atom(0x000f, 0x03e8, &[]); // a record that holds the ones that follow
+        stream.extend(atom(0x0000, 0x03e9, &[0u8; 20]));
+        stream.extend(atom(0x0010, 0x1011, &packed));
+        stream.extend(atom(0x0000, 0x1011, &project));
+        stream.extend(atom(0x0010, 0x1011, b"\0\0\0\0not packed"));
+        let features = examine(&ole(&[("PowerPoint Document", &stream)]));
+        assert_eq!(features.description, "PowerPoint presentation (97-2003)");
+        assert_eq!(ids(&features), ["vba_macros", "auto_run_macro"]);
+        assert_eq!(
+            evidence(&features, "auto_run_macro"),
+            [
+                "PowerPoint Document: object 1: Module1: Auto_Open",
+                "PowerPoint Document: object 2: Module1: Auto_Open"
+            ]
+        );
+        assert_eq!(
+            features.macros[0].name,
+            "PowerPoint Document: object 1: Module1"
+        );
+        assert_eq!(
+            features.analysis_notes,
+            ["PowerPoint Document: object 3 could not be unpacked"]
+        );
+    }
+
+    #[test]
+    fn the_attachments_of_a_message_are_read() {
+        let rels = crate::ooxml::samples::relationship(
+            "attachedTemplate",
+            "https://example.test/t.dotm",
+            true,
+        );
+        let document = crate::ooxml::samples::word("", &[("word/_rels/settings.xml.rels", &rels)]);
+        let data = ole(&[
+            ("__properties_version1.0", &[0u8; 32]),
+            (
+                "__substg1.0_1000001F",
+                &wide("Please see https://example.test/pay today"),
+            ),
+            (
+                "__attach_version1.0_#00000000/__substg1.0_37010102",
+                &document,
+            ),
+            (
+                "__attach_version1.0_#00000000/__substg1.0_3707001F",
+                &wide("invoice.docx\0"),
+            ),
+            (
+                "__attach_version1.0_#00000001/__substg1.0_37010102",
+                b"var a = 1;",
+            ),
+            (
+                "__attach_version1.0_#00000001/__substg1.0_3704001E",
+                b"run.js\0",
+            ),
+            (
+                "__attach_version1.0_#00000002/__substg1.0_37010102",
+                b"plain",
+            ),
+        ]);
+        let features = examine(&data);
+        assert_eq!(features.description, "Outlook message");
+        assert_eq!(
+            ids(&features),
+            ["remote_template", "risky_attachment", "embedded_script"]
+        );
+        assert_eq!(
+            evidence(&features, "remote_template"),
+            ["invoice.docx: word/_rels/settings.xml.rels: https://example.test/t.dotm"]
+        );
+        assert_eq!(evidence(&features, "risky_attachment"), ["run.js"]);
+        let names: Vec<&str> = features
+            .embedded
+            .iter()
+            .map(|embedded| embedded.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["invoice.docx", "run.js", "__attach_version1.0_#00000002"]
+        );
+        assert!(features.text.contains("https://example.test/pay"));
+    }
+
+    #[test]
+    fn protected_and_broken_files_are_told() {
+        let features = examine(&ole(&[
+            ("EncryptedPackage", &[0x55u8; 5000]),
+            ("EncryptionInfo", b"info"),
+        ]));
+        assert_eq!(
+            features.description,
+            "Office file protected with a password"
+        );
+        assert_eq!(ids(&features), ["encrypted"]);
+
+        let mut broken = cfb::MAGIC.to_vec();
+        broken.extend([0xffu8; 600]);
+        let features = examine(&broken);
+        assert_eq!(features.description, "OLE file");
+        assert_eq!(
+            features.analysis_notes,
+            ["the OLE file could not be read: its start is broken"]
+        );
+
+        // Documents inside documents are not followed without end
+        let mut nested = ole(&[("WordDocument", &[0u8; 600]), ("EncryptedPackage", b"x")]);
+        for _ in 0..2 {
+            nested = ole(&[("Package", &nested)]);
+        }
+        assert_eq!(ids(&examine(&nested)), ["embedded_object", "encrypted"]);
+        for _ in 0..3 {
+            nested = ole(&[("Package", &nested)]);
+        }
+        assert_eq!(ids(&examine(&nested)), ["embedded_object"]);
+    }
+}

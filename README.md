@@ -1,6 +1,6 @@
 # maldocscan
 
-Fast static triage tool for malicious documents, written in Rust. It reads PDF, RTF and Office Open XML files (Word, Excel and PowerPoint files such as `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx`).
+Fast static triage tool for malicious documents, written in Rust. It reads PDF and RTF files, Office files old and new (`.doc`, `.xls`, `.ppt`, `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx` and their kin) and Outlook messages (`.msg`), and it extracts the VBA macros of Office files.
 
 Up to version 0.1.1 the program was named `pdf_malware_analyzer`.
 
@@ -8,7 +8,9 @@ It is one program file that reads the files itself, and builds on Linux, Windows
 
 ## What It Does
 
-- Scans PDF, RTF and Office Open XML files for suspicious indicators and exploit-related patterns
+- Scans PDF, RTF, Office and Outlook message files for suspicious indicators and exploit-related patterns
+- Extracts the source of VBA macros and reports what they do
+- Looks into documents that are inside documents
 - Tells the kind of a file from its content, whatever its name says
 - Produces risk scoring and severity (`informational`, `low`, `medium`, `high`)
 - Generates JSON and text reports
@@ -64,14 +66,44 @@ A `.docx`, `.xlsx` or `.pptx` file, and their macro, template and add-in variant
 
 | What is examined | How |
 |---|---|
-| Macros | A VBA project (`vbaProject.bin`), Excel 4.0 macro sheets, and a ribbon that runs a macro when the file is loaded |
+| Macros | The VBA project (`vbaProject.bin`) is read as described under [VBA macros](#vba-macros). Excel 4.0 macro sheets, and a ribbon that runs a macro when the file is loaded |
 | Content from outside | Relationships that point outside the file: a template that is loaded from an address (template injection), a linked OLE object, an `mhtml:` link as in the exploit of CVE-2021-40444, links to handlers such as `ms-msdt:` as in the exploit of CVE-2022-30190, frames and imported documents. A template or object on the reader's own disk is not counted as a risk |
 | File shares | A picture, media file or link that points to a file share, which sends the reader's Windows login to that server |
 | Fields and formulas | DDE fields in Word, also when the field is split over several runs, DDE links and DDE formulas in Excel, and fields that include content from an address |
 | Workbooks | Names that run when the workbook is opened (`Auto_Open` and others), hidden and very hidden sheets, links to other workbooks |
 | Embedded content | ActiveX controls, embedded objects with their size and SHA-256, the Equation Editor, and what the first bytes of an embedded file show it to be |
-| Documents inside | An RTF file or another Office file inside the file is examined in the same way, two levels deep, and what is found is reported with the name of the part it is in |
+| Documents inside | An RTF file, an OLE object or another Office file inside the file is examined in the same way, three levels deep, and what is found is reported with the name of the part it is in |
 | URLs | In all parts, without the addresses of the XML schemas, with the same checks as for a PDF |
+
+### Older Office files and other OLE files
+
+A `.doc`, `.xls` or `.ppt` file is an OLE file: a small file system of storages and streams. So are an Outlook message (`.msg`), a Windows Installer package, an Office file that is protected with a password, and the objects that are embedded in other documents. The container is read by the program itself, without trusting its tables.
+
+| What is examined | How |
+|---|---|
+| Macros | Every VBA project in the file, as described under [VBA macros](#vba-macros). In a presentation the project is unpacked from the records it is kept in |
+| Workbooks | Excel 4.0 macro sheets, hidden and very hidden sheets, names that run when the workbook is opened (`Auto_Open` and others, also in the short form Excel writes them in), DDE links |
+| Word documents | DDE fields and fields that include content from an address, in text of one or of two bytes for a character |
+| Objects | The class of every storage: Equation Editor, OLE link objects and the classes that exploits use to load code from an address (as in CVE-2017-0199 and CVE-2017-8759). Files embedded with the Packager, with name, size and SHA-256. What a linked object is linked to |
+| Protection | A file, document or workbook that is protected with a password is reported, since its content cannot be read |
+| Messages | Every attachment of an Outlook message with its name, size, SHA-256 and kind. An attachment of a kind that runs when it is opened is an indicator, and an attachment that is a document is examined |
+| Documents inside | A stream that holds an RTF file, an Office file or another OLE file is examined in the same way |
+| URLs | In all streams, as single bytes and as two-byte characters, and in the source of the macros |
+
+### VBA macros
+
+The source of every module is unpacked from the VBA project and put into the JSON report under `macros`, with its length and SHA-256. Modules without a line of their own, as every sheet of a workbook has one, are left out. If the list of modules is broken or was changed to mislead, the source is found by how it starts.
+
+| Indicator | What is searched in the source |
+|---|---|
+| `auto_run_macro` | A procedure that runs by itself: `AutoOpen`, `Document_Open`, `Workbook_Open`, `Auto_Close` and others |
+| `macro_runs_program` | `Shell`, `WScript.Shell`, `Shell.Application`, `Win32_Process`, `powershell`, `cmd /c`, `mshta`, `rundll32`, `regsvr32` and others |
+| `macro_downloads` | `URLDownloadToFile`, `XMLHTTP`, `WinHttpRequest`, `Net.WebClient`, `ADODB.Stream` and others |
+| `macro_injects_code` | `VirtualAlloc`, `WriteProcessMemory`, `CreateThread` and the other Windows functions used to run code in memory |
+| `macro_changes_security` | The macro security settings of Office in the registry |
+| `macro_persistence` | The `Run` keys of the registry, the startup folder, `RegWrite` |
+| `macro_obfuscation` | Text that is put together from many `Chr` calls, turned around with `StrReverse`, or packed in one long run of letters |
+| `macro_calls_windows`, `macro_writes_file` | Declared functions of Windows libraries, and writing or copying files. These say little alone and have almost no weight |
 
 Each of these is an indicator with a weight. The weights of the indicators that were found, and the URL checks, add up to the score.
 
@@ -80,9 +112,11 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - An encrypted file is not decrypted. Its names and structure are examined as they are, the report says that it is encrypted, and what is inside its strings and streams stays unseen
 - Of the streams, only object streams are decoded. JavaScript in another packed stream is seen as a `/JS` or `/JavaScript` name, but its text is not searched
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
-- In an RTF file, an embedded Office document is reported but not looked into
-- In an Office file, a VBA project is reported but its macros are not read yet. A file that is protected with a password is an OLE file and not a ZIP file, and is not read
-- A ZIP file that is not an Office document is refused, as are the older `.doc`, `.xls` and `.ppt` files
+- Only the source of a macro is read. The compiled form that is stored next to it is not, so a file whose source was removed or replaced on purpose (VBA stomping) is not seen through
+- A file that is protected with a password is reported as such and not decrypted
+- The formulas of Excel 4.0 macro sheets are not read: that such sheets are there is reported
+- In the older Word, Excel and PowerPoint files the text is searched as bytes. Their structure is read only as far as the tables above say
+- A ZIP file that is not an Office document is refused, as is a file that is named as a document and is none
 - The score is a help for sorting files, not a verdict. A low score does not show that a file is harmless
 
 ## Install
@@ -112,7 +146,7 @@ Options:
 | Option | Meaning |
 |---|---|
 | `<FILE>` | Path to the suspect file |
-| `--batch-dir <DIR>` | Analyze every PDF, RTF and Office Open XML file in a folder, chosen by the ending of its name (`.pdf`, `.rtf`, `.docx`, `.docm`, `.dotx`, `.dotm`, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam`, `.xlsb`, `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm`, `.ppam`, `.sldx`, `.sldm`) |
+| `--batch-dir <DIR>` | Analyze every document in a folder, chosen by the ending of its name (`.pdf`, `.rtf`, `.doc`, `.dot`, `.xls`, `.xlt`, `.xla`, `.xlm`, `.ppt`, `.pot`, `.pps`, `.ppa`, `.msg`, `.docx`, `.docm`, `.dotx`, `.dotm`, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam`, `.xlsb`, `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm`, `.ppam`, `.sldx`, `.sldm`) |
 | `--recursive` | With `--batch-dir`, also the folders below it |
 | `--workers <N>` | With `--batch-dir`, how many files are analyzed at the same time (default: the number of processors, at most 8) |
 | `-o, --output-dir <DIR>` | Where the reports are saved (default: `pdf_analysis_reports`) |
@@ -121,9 +155,9 @@ For each file a JSON report and a text report are saved, and for a batch also a 
 
 ## Report
 
-The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf` or `ooxml`), what was found and the score with its reasons (`triage`).
+The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml` or `ole`), what was found and the score with its reasons (`triage`).
 
-For an RTF or Office file, what was found is in `document`: a `description` of the file, its `parts`, the `indicators` (each with `id`, `description`, `weight`, `count` and `evidence`), the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`.
+For every kind of file but a PDF, what was found is in `document`: a `description` of the file, its `parts`, the `macros` (each with `name`, `size`, `sha256` and `source`), the `indicators` (each with `id`, `description`, `weight`, `count` and `evidence`), the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`.
 
 For a PDF, what was found is in `features`. Some names in `features` come from the tools that earlier versions ran and are kept so that existing readers of the report still work:
 
@@ -151,4 +185,4 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs` and `src/ooxml.rs` for Office Open XML files, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs` and `src/ooxml.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/vba.rs` for macros, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.
