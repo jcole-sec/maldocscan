@@ -1,6 +1,6 @@
 # maldocscan
 
-Fast static triage tool for malicious documents, written in Rust. It reads PDF and RTF files, Office files old and new (`.doc`, `.xls`, `.ppt`, `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx` and their kin), Outlook messages (`.msg`) and OneNote sections (`.one`), and it extracts the VBA macros of Office files.
+Fast static triage tool for malicious documents, written in Rust. It reads PDF and RTF files, Office files old and new (`.doc`, `.xls`, `.ppt`, `.docx`, `.docm`, `.xlsx`, `.xlsm`, `.pptx` and their kin), Outlook messages (`.msg`), email files (`.eml`), MHTML documents (`.mht`) and OneNote sections (`.one`), and it extracts the VBA macros of Office files.
 
 Up to version 0.1.1 the program was named `pdf_malware_analyzer`.
 
@@ -8,7 +8,7 @@ It is one program file that reads the files itself, and builds on Linux, Windows
 
 ## What It Does
 
-- Scans PDF, RTF, Office, Outlook message and OneNote files for suspicious indicators and exploit-related patterns
+- Scans PDF, RTF, Office, email, MHTML and OneNote files for suspicious indicators and exploit-related patterns
 - Extracts the source of VBA macros and reports what they do
 - Looks into documents that are inside documents
 - Tells the kind of a file from its content, whatever its name says
@@ -28,6 +28,11 @@ flowchart LR
     B --> E[Office Open XML<br>docx, xlsx, pptx]
     B --> F[OLE<br>doc, xls, ppt, msg]
     B --> G[OneNote]
+    B --> M[Email and MHTML<br>eml, mht]
+    M --> H
+    H --> M
+    H --> C
+    M --> J
     D --> H[Objects, files and<br>documents inside]
     E --> H
     F --> H
@@ -116,6 +121,21 @@ A `.doc`, `.xls` or `.ppt` file is an OLE file: a small file system of storages 
 | Documents inside | A stream that holds an RTF file, an Office file or another OLE file is examined in the same way |
 | URLs | In all streams, as single bytes and as two-byte characters, and in the source of the macros |
 
+### Email messages and MHTML documents
+
+An `.eml` file and an `.mht` file are text in the MIME format: header lines, and a body of parts. Word also opens an MHTML file that is named `.doc`.
+
+| What is examined | How |
+|---|---|
+| Parts | Parts inside parts and messages inside messages are followed. Base64 and quoted-printable are decoded, as are file names in other character sets |
+| Text | The plain and the HTML text of the message is searched for URLs |
+| Attachments | Every attachment with its name, size, SHA-256 and kind. An attachment of a kind that runs when it is opened is an indicator. An attachment that is a document, a PDF or another message is examined |
+| HTML attachments | A page that puts a file together in the browser (HTML smuggling), asks for a password, or writes itself from packed text |
+| ActiveMime | A part in the ActiveMime format, in which an MHTML document carries its macros, is unpacked and its macros are read |
+| Sender | A `Reply-To` address in another domain than the `From` address |
+
+A PDF inside any of these files is scored as a PDF, and a score of low or more is one indicator (`risky_pdf`) of the file it is in.
+
 ### Excel 4.0 macros
 
 An Excel 4.0 macro is a sheet of formulas. In `.xlsm` files the formulas are text, in `.xls` files they are rows of tokens. Both are read, and the text in them is searched for URLs.
@@ -165,6 +185,7 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - Excel 4.0 macros are not run. A macro that builds its formulas while it runs is reported as doing so, and what it builds stays unseen. Macro sheets in `.xlsb` files are not read
 - In the older Word, Excel and PowerPoint files the text is searched as bytes. Their structure is read only as far as the tables above say
 - Of a OneNote section only the attached files and the text are read, not the structure of its pages. Notebooks that are packed into one file (`.onepkg`) are not read
+- The header lines of an email are not checked for forgery (SPF, DKIM, the path of the message), and the HTML of the message itself is searched only for URLs
 - A ZIP file that is not an Office document is refused, as is a file that is named as a document and is none
 - The score is a help for sorting files, not a verdict. A low score does not show that a file is harmless
 
@@ -195,7 +216,7 @@ Options:
 | Option | Meaning |
 |---|---|
 | `<FILE>` | Path to the suspect file |
-| `--batch-dir <DIR>` | Analyze every document in a folder, chosen by the ending of its name (`.pdf`, `.rtf`, `.doc`, `.dot`, `.xls`, `.xlt`, `.xla`, `.xlm`, `.ppt`, `.pot`, `.pps`, `.ppa`, `.msg`, `.one`, `.docx`, `.docm`, `.dotx`, `.dotm`, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam`, `.xlsb`, `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm`, `.ppam`, `.sldx`, `.sldm`) |
+| `--batch-dir <DIR>` | Analyze every document in a folder, chosen by the ending of its name (`.pdf`, `.rtf`, `.doc`, `.dot`, `.xls`, `.xlt`, `.xla`, `.xlm`, `.ppt`, `.pot`, `.pps`, `.ppa`, `.msg`, `.eml`, `.mht`, `.mhtml`, `.one`, `.docx`, `.docm`, `.dotx`, `.dotm`, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam`, `.xlsb`, `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm`, `.ppam`, `.sldx`, `.sldm`) |
 | `--recursive` | With `--batch-dir`, also the folders below it |
 | `--workers <N>` | With `--batch-dir`, how many files are analyzed at the same time (default: the number of processors, at most 8) |
 | `-o, --output-dir <DIR>` | Where the reports are saved (default: `pdf_analysis_reports`) |
@@ -205,7 +226,7 @@ For each file a JSON report and a text report are saved, and for a batch also a 
 
 ## Report
 
-The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml`, `ole` or `onenote`), what was found and the score with its reasons (`triage`).
+The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml`, `ole`, `onenote` or `mime`), what was found and the score with its reasons (`triage`).
 
 For every kind of file but a PDF, what was found is in `document`: a `description` of the file, its `parts`, the `macros` (each with `name`, `size`, `sha256` and `source`), the `indicators` (each with `id`, `description`, `weight`, `count` and `evidence`), the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`.
 
@@ -235,4 +256,4 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs` and `src/ooxml.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, encryption) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs` and `src/ooxml.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. No malware samples are in this repository.

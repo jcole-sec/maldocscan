@@ -15,6 +15,7 @@ mod cfb;
 mod document;
 mod filters;
 mod keywords;
+mod mime;
 mod objects;
 mod ole;
 mod onenote;
@@ -190,7 +191,7 @@ impl Report {
 const DOCUMENT_ENDINGS: &[&str] = &[
     "pdf", "rtf", "docx", "docm", "dotx", "dotm", "xlsx", "xlsm", "xltx", "xltm", "xlam", "xlsb",
     "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "ppam", "sldx", "sldm", "doc", "dot", "xls",
-    "xlt", "xla", "xlm", "ppt", "pot", "pps", "ppa", "msg", "one",
+    "xlt", "xla", "xlm", "ppt", "pot", "pps", "ppa", "msg", "one", "eml", "mht", "mhtml",
 ];
 
 /// The kinds of files that are read.
@@ -204,6 +205,8 @@ enum FileKind {
     Ole,
     /// A OneNote section.
     OneNote,
+    /// An email message or MHTML document.
+    Mime,
     /// A kind of file that is known but not read.
     Other(&'static str),
 }
@@ -222,12 +225,16 @@ fn file_kind(path: &Path, data: &[u8]) -> FileKind {
     } else if data.starts_with(b"PK\x03\x04") {
         match ooxml::is_document(&zip::entries(data)) {
             true => FileKind::Ooxml,
-            false => FileKind::Other("a ZIP file that is not an Office document"),
+            false => FileKind::Other(
+                "the file is a ZIP file that is not an Office document, which is not read",
+            ),
         }
     } else if data.starts_with(&cfb::MAGIC) {
         FileKind::Ole
     } else if data.starts_with(&onenote::MAGIC) {
         FileKind::OneNote
+    } else if mime::is_message(data) {
+        FileKind::Mime
     } else {
         // A file that is named as another kind of document and has no mark of a PDF is not one
         let ending = path
@@ -237,7 +244,7 @@ fn file_kind(path: &Path, data: &[u8]) -> FileKind {
         let named_otherwise = ending != "pdf" && DOCUMENT_ENDINGS.contains(&ending.as_str());
         let start = &data[..data.len().min(1024)];
         match named_otherwise && !start.windows(4).any(|window| window == b"%PDF") {
-            true => FileKind::Other("none of the kinds of documents that are read"),
+            true => FileKind::Other("the file is none of the kinds of documents that are read"),
             false => FileKind::Pdf,
         }
     }
@@ -281,7 +288,7 @@ struct BatchReport {
 #[command(
     name = "maldocscan",
     version,
-    about = "Static triage tool for malicious documents: PDF, RTF, Office, Outlook message and OneNote files"
+    about = "Static triage tool for malicious documents: PDF, RTF, Office, email, MHTML and OneNote files"
 )]
 struct Cli {
     /// Path to the suspect file
@@ -1288,7 +1295,13 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
             let triage = score_document(&document);
             ("onenote", None, Some(document), triage)
         }
-        FileKind::Other(what) => return Err(format!("the file is {what}, which is not read")),
+        FileKind::Mime => {
+            let mut document = mime::examine(&data);
+            find_urls(&mut document);
+            let triage = score_document(&document);
+            ("mime", None, Some(document), triage)
+        }
+        FileKind::Other(why) => return Err(why.to_string()),
     };
 
     let report = Report {
@@ -1722,6 +1735,21 @@ mod tests {
             ids,
             ["attached_file", "embedded_script", "risky_attachment"]
         );
+
+        // An email with a PDF attached that starts a program
+        let letter = folder.join("letter.eml");
+        fs::write(
+            &letter,
+            "From: a@example.test\r\nTo: b@example.test\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"a.pdf\"\r\n\r\n%PDF-1.4\n1 0 obj\n<< /Type /Catalog /OpenAction 2 0 R >>\nendobj\n2 0 obj\n<< /S /JavaScript /JS (app.alert(1)) >>\nendobj\n3 0 obj\n<< /S /Launch /F (cmd.exe) >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n\r\n--b--\r\n",
+        )
+        .unwrap();
+        let (report, _, _) = analyze_file(&letter, &folder).unwrap();
+        assert_eq!(report.file_type, "mime");
+        let document = report.document.unwrap();
+        assert_eq!(document.description, "Email message");
+        assert_eq!(document.indicators[0].id, "risky_pdf");
+        assert_eq!(document.embedded[0].name, "a.pdf");
+        assert_eq!(document.embedded[0].kind, "PDF");
 
         // A file that is named as a document and is none is refused
         let other = folder.join("notes.doc");
