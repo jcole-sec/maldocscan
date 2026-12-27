@@ -8,6 +8,7 @@
 
 use crate::document::{kind_of, DocumentFeatures};
 use crate::{filters, ole};
+use regex::Regex;
 
 /// How deep parts inside parts are followed.
 const DEEPEST_PART: usize = 8;
@@ -413,6 +414,145 @@ fn read(
     }
 }
 
+/// The domain of the address in the value of a header such as `From`.
+fn address_domain(value: &str) -> Option<String> {
+    let address = value.rsplit('<').next().unwrap_or(value);
+    let domain = address.rsplit_once('@')?.1;
+    let domain: String = domain
+        .chars()
+        .take_while(|character| character.is_ascii_alphanumeric() || ".-".contains(*character))
+        .collect();
+    Some(domain.trim_matches('.').to_ascii_lowercase()).filter(|domain| !domain.is_empty())
+}
+
+/// The last two labels of a domain, by which two domains of one owner are told to belong
+/// together: `mail.example.com` and `example.com`.
+fn owner(domain: &str) -> String {
+    let labels: Vec<&str> = domain.rsplit('.').take(2).collect();
+    labels.into_iter().rev().collect::<Vec<_>>().join(".")
+}
+
+/// What the header lines of a message say about where it came from: the results of the
+/// checks that the receiving server made, and names and addresses that do not fit together.
+/// Every line of a header can be written by the sender, apart from those that the servers of
+/// the receiver put on top, so the first line of a kind is the one that is read.
+fn header_checks(features: &mut DocumentFeatures, top: &Part) {
+    // The results of SPF, DKIM and DMARC, as the receiving server noted them
+    let result =
+        Regex::new(r"(?i)\b(spf|dkim|dmarc|compauth)\s*=\s*([a-z]+)").expect("a fixed pattern");
+    let mut results: Vec<(String, String)> = Vec::new();
+    if let Some(value) = top.header("authentication-results") {
+        for found in result.captures_iter(value) {
+            let pair = (found[1].to_ascii_lowercase(), found[2].to_ascii_lowercase());
+            if !results.iter().any(|known| known.0 == pair.0) {
+                results.push(pair);
+            }
+        }
+    }
+    if let Some(value) = top.header("received-spf") {
+        let word: String = value
+            .chars()
+            .take_while(char::is_ascii_alphabetic)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if !word.is_empty() && !results.iter().any(|known| known.0 == "spf") {
+            results.push(("spf".to_string(), word));
+        }
+    }
+    for (check, outcome) in &results {
+        let text = format!("{check}={outcome}");
+        match outcome.as_str() {
+            "fail" | "hardfail" => features.found(
+                "authentication_failed",
+                "The receiving server found that the message does not come from where it says: a check of SPF, DKIM or DMARC failed",
+                3,
+                &text,
+            ),
+            "softfail" | "permerror" => features.found(
+                "authentication_weak",
+                "A check of SPF, DKIM or DMARC did not pass",
+                1,
+                &text,
+            ),
+            _ => features.found(
+                "authentication_results",
+                "The results of the checks of SPF, DKIM and DMARC that the message carries",
+                0,
+                &text,
+            ),
+        }
+    }
+
+    let from = top.header("from").map(words).unwrap_or_default();
+    let from_domain = address_domain(&from);
+    if let Some(domain) = &from_domain {
+        // The name that is shown has an address of its own, of another domain: a reader that
+        // shows the name alone shows the wrong sender
+        let shown = from.rsplit_once('<').map_or("", |parts| parts.0);
+        let address = Regex::new(r"[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)")
+            .expect("a fixed pattern");
+        if let Some(found) = address.captures(shown) {
+            let named = found[1].to_ascii_lowercase();
+            if owner(&named) != owner(domain) {
+                features.found(
+                    "display_name_address",
+                    "The name of the sender is written as an address of another domain than the one the message is sent from",
+                    3,
+                    &format!("shown {}, sent from {domain}", &found[0]),
+                );
+            }
+        }
+        if domain.split('.').any(|label| label.starts_with("xn--")) {
+            features.found(
+                "punycode_sender",
+                "The domain of the sender is written with letters of another alphabet, which can look like a known name",
+                2,
+                domain,
+            );
+        }
+        // Where failed deliveries go to, which is the sender that the servers saw
+        if let Some(path) = top.header("return-path").and_then(address_domain) {
+            if owner(&path) != owner(domain) {
+                features.found(
+                    "return_path_differs",
+                    "The message was handed over by another domain than the one it says it is from. Mailing services do so as well",
+                    1,
+                    &format!("from {domain}, return path {path}"),
+                );
+            }
+        }
+    }
+
+    // The first server on the way, which is in the last Received line, and what the sending
+    // program noted as the address of its user
+    let address = Regex::new(r"\[(?:IPv6:)?([0-9A-Fa-f:.]{3,45})\]").expect("a fixed pattern");
+    let first_hop = top
+        .headers
+        .iter()
+        .rev()
+        .find(|header| header.0 == "received")
+        .and_then(|header| {
+            address
+                .captures(&header.1)
+                .map(|found| found[1].to_string())
+        });
+    let noted = top.header("x-originating-ip").map(|value| {
+        value
+            .trim_matches(|character| "[] ".contains(character))
+            .to_string()
+    });
+    for (place, value) in [("first server", first_hop), ("x-originating-ip", noted)] {
+        if let Some(value) = value.filter(|value| value.parse::<std::net::IpAddr>().is_ok()) {
+            features.found(
+                "origin_address",
+                "The address the message was first sent from, as its header lines say",
+                0,
+                &format!("{place}: {value}"),
+            );
+        }
+    }
+}
+
 /// Looks at an email message or MHTML document.
 pub fn examine(data: &[u8]) -> DocumentFeatures {
     examine_inside(data, 0)
@@ -433,21 +573,9 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
     .to_string();
 
     // An answer that goes to another address than the one the message seems to come from
-    let domain = |name: &str| {
-        top.header(name).and_then(|value| {
-            let address = value.rsplit('<').next().unwrap_or(value);
-            let domain = address.rsplit_once('@')?.1;
-            let domain: String = domain
-                .chars()
-                .take_while(|character| {
-                    character.is_ascii_alphanumeric() || ".-".contains(*character)
-                })
-                .collect();
-            Some(domain.to_ascii_lowercase()).filter(|domain| !domain.is_empty())
-        })
-    };
+    let domain = |name: &str| top.header(name).and_then(address_domain);
     if let (Some(from), Some(reply)) = (domain("from"), domain("reply-to")) {
-        if from != reply {
+        if owner(&from) != owner(&reply) {
             features.found(
                 "reply_to_differs",
                 "Answers go to another domain than the one the message says it is from",
@@ -455,6 +583,10 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
                 &format!("from {from}, reply to {reply}"),
             );
         }
+    }
+
+    if is_email {
+        header_checks(&mut features, &top);
     }
 
     let mut count = 0;
@@ -618,6 +750,69 @@ mod tests {
         assert!(!features.text.contains("after the end"));
         assert_eq!(features.parts.len(), 5);
         assert!(features.analysis_notes.is_empty());
+    }
+
+    #[test]
+    fn the_header_lines_are_checked() {
+        let spoofed = b"Received: from mx.receiver.test (mx.receiver.test [203.0.113.9]) by inbox.receiver.test; Mon, 1 Jan 2024 10:00:02 +0000\r\nAuthentication-Results: mx.receiver.test; spf=softfail smtp.mailfrom=bounce.other.test; dkim=none; dmarc=fail (p=NONE) header.from=bank.test\r\nAuthentication-Results: forged.test; dmarc=pass; spf=pass\r\nReceived-SPF: Pass (written by the sender)\r\nReceived: from [192.0.2.44] (helo=pc) by relay.other.test; Mon, 1 Jan 2024 10:00:00 +0000\r\nReturn-Path: <bounce@mail.other.test>\r\nFrom: \"service@bank.test\" <a@xn--bnk-5ma.other.test>\r\nTo: b@receiver.test\r\nSubject: Your account\r\nX-Originating-IP: [198.51.100.20]\r\n\r\nPlease answer.\r\n";
+        let features = examine(spoofed);
+        assert_eq!(
+            ids(&features),
+            [
+                "authentication_weak",
+                "authentication_results",
+                "authentication_failed",
+                "display_name_address",
+                "punycode_sender",
+                "origin_address"
+            ]
+        );
+        assert_eq!(evidence(&features, "authentication_weak"), ["spf=softfail"]);
+        assert_eq!(evidence(&features, "authentication_results"), ["dkim=none"]);
+        assert_eq!(evidence(&features, "authentication_failed"), ["dmarc=fail"]);
+        assert_eq!(
+            evidence(&features, "display_name_address"),
+            ["shown service@bank.test, sent from xn--bnk-5ma.other.test"]
+        );
+        assert_eq!(
+            evidence(&features, "origin_address"),
+            [
+                "first server: 192.0.2.44",
+                "x-originating-ip: 198.51.100.20"
+            ]
+        );
+
+        // A message of a mailing service that passed its checks
+        let sound = b"Authentication-Results: mx.receiver.test; spf=pass; dkim=pass; dmarc=pass\r\nReceived: from out.mailer.test (out.mailer.test [IPv6:2001:db8::25]) by mx.receiver.test\r\nReturn-Path: <b-1@bounce.mailer.test>\r\nFrom: =?utf-8?B?U2hvcA==?= <news@mail.shop.test>\r\nReply-To: help@shop.test\r\nTo: b@receiver.test\r\n\r\nHello.\r\n";
+        let features = examine(sound);
+        assert_eq!(
+            ids(&features),
+            [
+                "authentication_results",
+                "return_path_differs",
+                "origin_address"
+            ]
+        );
+        assert_eq!(
+            evidence(&features, "authentication_results"),
+            ["spf=pass", "dkim=pass", "dmarc=pass"]
+        );
+        assert_eq!(
+            evidence(&features, "origin_address"),
+            ["first server: 2001:db8::25"]
+        );
+        let weight: i64 = features
+            .indicators
+            .iter()
+            .map(|indicator| indicator.weight)
+            .sum();
+        assert_eq!(weight, 1);
+
+        // The check of SPF alone, and a name with the address of the same owner
+        let plain = b"Received-SPF: fail (mx.receiver.test: domain of a@shop.test does not designate 203.0.113.5)\r\nFrom: \"a@shop.test\" <a@mail.shop.test>\r\nReturn-Path: <>\r\nTo: b@receiver.test\r\n\r\nHello.\r\n";
+        let features = examine(plain);
+        assert_eq!(ids(&features), ["authentication_failed"]);
+        assert_eq!(evidence(&features, "authentication_failed"), ["spf=fail"]);
     }
 
     #[test]
