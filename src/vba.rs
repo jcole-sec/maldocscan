@@ -202,6 +202,95 @@ pub fn modules(file: &cfb::File, storage: &str) -> Vec<(String, String)> {
     found
 }
 
+/// The compiled form of the macros of the project: the list of names that all modules share,
+/// and what each module has before its source. Office runs this form, and not the source,
+/// when the file is opened with the version of Office that wrote it.
+fn compiled(file: &cfb::File, storage: &str) -> Vec<u8> {
+    let path = |name: &str| match storage.is_empty() {
+        true => name.to_string(),
+        false => format!("{storage}/{name}"),
+    };
+    let mut bytes = file
+        .stream(&path("_VBA_PROJECT"))
+        .map(|entry| file.read(entry, LARGEST_SOURCE))
+        .unwrap_or_default();
+    let dir = file
+        .stream(&path("dir"))
+        .and_then(|entry| decompress(&file.read(entry, LARGEST_SOURCE), LARGEST_SOURCE))
+        .unwrap_or_default();
+    for module in listed(&dir) {
+        if let Some(entry) = file.stream(&path(&module.stream)) {
+            let stream = file.read(entry, LARGEST_SOURCE);
+            bytes.push(0);
+            bytes.extend(&stream[..module.offset.min(stream.len())]);
+        }
+        if bytes.len() > LARGEST_SOURCE {
+            break;
+        }
+    }
+    bytes
+}
+
+/// The words that tell what a macro does and that are looked for in its compiled form.
+const COMPILED_WORDS: &[&str] = &[
+    "Shell",
+    "ShellExecute",
+    "ShellExecuteA",
+    "WinExec",
+    "CreateObject",
+    "GetObject",
+    "URLDownloadToFile",
+    "URLDownloadToFileA",
+    "VirtualAlloc",
+    "VirtualProtect",
+    "RtlMoveMemory",
+    "CreateThread",
+    "WriteProcessMemory",
+    "CreateRemoteThread",
+    "WScript.Shell",
+    "powershell",
+    "cmd.exe",
+    "AutoOpen",
+    "Auto_Open",
+    "AutoExec",
+    "Document_Open",
+    "Workbook_Open",
+];
+
+/// The words of `COMPILED_WORDS` that are in the compiled form of the macros and not in
+/// their source. A word counts where no letter or digit is next to it, written in one byte
+/// or in two bytes a character.
+fn only_compiled(compiled: &[u8], sources: &str) -> Vec<&'static str> {
+    let lower: Vec<u8> = compiled.to_ascii_lowercase();
+    let sources = sources.to_ascii_lowercase();
+    let is_word =
+        |byte: Option<&u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+    let mut found = Vec::new();
+    for word in COMPILED_WORDS {
+        let narrow = word.to_ascii_lowercase().into_bytes();
+        if sources.contains(&word.to_ascii_lowercase()) {
+            continue;
+        }
+        let wide: Vec<u8> = narrow.iter().flat_map(|&byte| [byte, 0]).collect();
+        let in_narrow = lower.windows(narrow.len()).enumerate().any(|(at, window)| {
+            window == narrow
+                && !is_word(at.checked_sub(1).and_then(|before| lower.get(before)))
+                && !is_word(lower.get(at + narrow.len()))
+        });
+        let in_wide = || {
+            lower.windows(wide.len()).enumerate().any(|(at, window)| {
+                window == wide
+                    && !is_word(at.checked_sub(2).and_then(|before| lower.get(before)))
+                    && !is_word(lower.get(at + wide.len()))
+            })
+        };
+        if in_narrow || in_wide() {
+            found.push(*word);
+        }
+    }
+    found
+}
+
 /// What is searched in the source of a macro: the name of the indicator, what it says, its
 /// weight and the pattern.
 const SEARCHED: &[(&str, &str, i64, &str)] = &[
@@ -270,6 +359,25 @@ pub fn examine(features: &mut DocumentFeatures, within: &str, file: &cfb::File, 
         })
     };
     let found = modules(file, storage);
+    // The source is what is shown and searched, and the compiled form is what runs. A word
+    // that the compiled form alone has tells that the source was changed or emptied afterwards
+    let sources: String = found
+        .iter()
+        .map(|(_, source)| source.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let compiled = compiled(file, storage);
+    let stomped = only_compiled(&compiled, &sources);
+    if !stomped.is_empty() {
+        features.found(
+            "vba_stomping",
+            "The compiled form of the macros has words that their source does not have: the source may have been replaced or emptied to mislead (VBA stomping). Names of macros that were deleted can stay behind as well",
+            5,
+            &placed(stomped.join(", ")),
+        );
+        // What the source does not show: the URLs in the compiled form
+        features.search(&compiled);
+    }
     if found.is_empty() {
         features.found("vba_macros", "The file holds VBA macros", 5, storage);
         features.analysis_notes.push(placed(
@@ -277,7 +385,7 @@ pub fn examine(features: &mut DocumentFeatures, within: &str, file: &cfb::File, 
         ));
         return;
     }
-    if found.iter().all(|(_, source)| is_empty(source)) {
+    if found.iter().all(|(_, source)| is_empty(source)) && stomped.is_empty() {
         features.found(
             "empty_vba_project",
             "The file has a VBA project without a line of macro in it",
@@ -558,6 +666,70 @@ End Sub
         // Words inside other words are not taken for them
         let harmless = "Attribute VB_Name = \"M\"\r\nSub Reshell()\r\n  x = Shell32Count + AutoOpenCount\r\n  ' cmdline for output\r\nEnd Sub\r\n";
         assert_eq!(ids(&examined(&[("M", harmless)])), ["macro_writes_file"]);
+    }
+
+    /// A project file whose compiled form has the given bytes in its list of names.
+    fn with_compiled(modules: &[(&str, &str)], names: &[u8]) -> Vec<u8> {
+        let mut streams = super::samples::project("VBA", modules);
+        for (name, bytes) in streams.iter_mut() {
+            if name.ends_with("_VBA_PROJECT") {
+                bytes.extend(names);
+            }
+        }
+        let streams: Vec<(&str, &[u8])> = streams
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        crate::cfb::samples::ole(&streams)
+    }
+
+    #[test]
+    fn words_that_the_compiled_form_alone_has_are_noted() {
+        let wide: Vec<u8> = "\u{1}URLDownloadToFileA\u{1}"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        let mut names = b"\x00\x05Shell\x00\x0cCreateObject\x00\x09Shellfish\x00MyShell\x00http://198.51.100.7/stage2.bin\x00".to_vec();
+        names.extend(wide);
+
+        // The source was replaced with a harmless one
+        let data = with_compiled(
+            &[("ThisDocument", "Attribute VB_Name = \"ThisDocument\"\r\nSub Hello()\r\n  MsgBox \"hello\"\r\nEnd Sub\r\n")],
+            &names,
+        );
+        let file = cfb::File::open(&data).unwrap();
+        let mut features = DocumentFeatures::default();
+        examine(&mut features, "", &file, "VBA");
+        assert_eq!(ids(&features), ["vba_stomping", "vba_macros"]);
+        assert_eq!(
+            features.indicators[0].evidence,
+            ["Shell, CreateObject, URLDownloadToFileA"]
+        );
+        assert!(features.text.contains("http://198.51.100.7/stage2.bin"));
+
+        // The source was emptied: the project is not taken for an empty one
+        let data = with_compiled(
+            &[("ThisDocument", "Attribute VB_Name = \"ThisDocument\"\r\n")],
+            &names,
+        );
+        let file = cfb::File::open(&data).unwrap();
+        let mut features = DocumentFeatures::default();
+        examine(&mut features, "word/vbaProject.bin", &file, "VBA");
+        assert_eq!(ids(&features), ["vba_stomping", "vba_macros"]);
+        assert_eq!(
+            features.indicators[0].evidence,
+            ["word/vbaProject.bin: Shell, CreateObject, URLDownloadToFileA"]
+        );
+
+        // Source and compiled form that fit together
+        let data = with_compiled(
+            &[("Module1", "Attribute VB_Name = \"Module1\"\r\nSub Run()\r\n  Set o = CreateObject(\"WScript.Shell\")\r\n  Shell \"calc\"\r\n  URLDownloadToFileA 0, a, b, 0, 0\r\nEnd Sub\r\n")],
+            &names,
+        );
+        let file = cfb::File::open(&data).unwrap();
+        let mut features = DocumentFeatures::default();
+        examine(&mut features, "", &file, "VBA");
+        assert!(!ids(&features).contains(&"vba_stomping"));
     }
 
     #[test]
