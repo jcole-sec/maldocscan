@@ -11,6 +11,7 @@ The application builds on Linux, Windows and macOS with no additional component 
 - Scans PDF, RTF, Office, email, MHTML, OneNote, shortcut, HTML and script files, and the files inside archives and disk images, for suspicious indicators and exploit-related patterns
 - Extracts the source of VBA macros and the JavaScript of PDFs and reports what they do, and saves macros and embedded files on request
 - Unpacks text that is packed in layers (Base64, hex digits, character codes, gzip, XOR with one byte), reports each layer, and searches what comes out for URLs, files and shellcode
+- Works out what Excel 4.0 macros build from their cells while they run, and finds addresses that are kept in the cells of a sheet as numbers or as shifted letters
 - Names the link of a PDF that the reader is meant to click, and reads PDFs that are encrypted but open without a password
 - Looks into documents that are inside documents
 - Tells the kind of a file from its content, whatever its name says
@@ -284,14 +285,39 @@ The names of an ISO image are taken from its long-name (Joliet) list when it has
 
 ### Excel 4.0 macros
 
-An Excel 4.0 macro is a sheet of formulas. In `.xlsm` files the formulas are text, in `.xls` files they are rows of tokens. Both are read, and the text in them is searched for URLs.
+An Excel 4.0 macro is a sheet of formulas. In `.xlsm` files the formulas are text, in `.xls` and `.xlsb` files they are rows of tokens. Both are read and reported as formulas, and the text in them is searched for URLs.
 
 | Indicator | Functions |
 |---|---|
 | `xlm_runs_program` | `EXEC`, `CALL`, `REGISTER`: starting a program or calling a function of a Windows library |
 | `xlm_writes_file` | `FOPEN`, `FWRITE`, `FWRITELN` |
-| `xlm_obfuscation` | `FORMULA` and `FORMULA.FILL`, which write formulas while the macro runs, and text put together from `CHAR` calls |
-| `xlm_checks_environment` | `GET.WORKSPACE`, `GET.CELL`, `GET.DOCUMENT`, which macros use to find out whether they are being analyzed |
+| `xlm_obfuscation` | `FORMULA` and `FORMULA.FILL`, which write formulas while the macro runs, `GET.NOTE` and `EVALUATE`, and text put together from `CHAR` calls |
+| `xlm_checks_environment` | `GET.WORKSPACE`, `GET.CELL`, `GET.DOCUMENT`, `GET.WINDOW`, `GET.WORKBOOK`, which macros use to find out whether they are being analyzed. For `GET.WORKSPACE` the report says what is asked: the size of the window (13, 14), whether there is a mouse (19), whether the computer can play sounds (42) and others |
+| `xlm_hides_sheet` | `WORKBOOK.HIDE`, `HIDE`: the macro hides a sheet or a window while it runs |
+| `xlm_waits` | `ON.TIME`, `WAIT`: the macro waits, or sets a time at which it goes on |
+| `xlm_worked_out` | Not a function: what the macro builds while it runs was worked out (see below). No weight |
+
+#### What a macro builds while it runs
+
+A macro seldom holds its command as it is. It joins it from single characters (`CHAR(104)&CHAR(116)...`), takes pieces of it from cells of other sheets, and writes the formulas that do the work into the sheet with `FORMULA` while it runs. The cells of all sheets are read, with the texts that cells share and the defined names, and the formulas of the macro sheets are worked out from them:
+
+- `CHAR`, `CODE`, `MID`, `LEFT`, `RIGHT`, `LEN`, `UPPER`, `LOWER`, `TRIM`, `REPT`, `SUBSTITUTE`, `REPLACE`, `CONCATENATE`, `T`, `N`, `VALUE`, `INT`, `ABS`, `ROUND`, `MOD`, `SUM`, `IF`, `NOT`, `&`, the arithmetic and the comparisons are worked out, and so are the cells and the names that they are given
+- What `FORMULA`, `FORMULA.FILL`, `FORMULA.ARRAY` and `SET.VALUE` write into a cell, and what `SET.NAME` gives a name to, is noted. A text that is written and starts with `=` is read as a formula, which may write another
+- A formula that says more once its pieces are put in, and every formula that was written by another, is reported under `xlm_worked_out` with its cell, for example `Macro1 R6C1, written by Macro1 R4C1: CALL("urlmon","URLDownloadToFileA",...,"http://...")`. It is searched for the functions of the table above, for URLs and with the checks for scripts, and listed under `decoded` with the chain `Excel 4.0 formulas`
+
+Nothing is run. A function that asks for the time, the window, a file or the system has no result here, and what depends on it stays as it is written.
+
+### Text in the cells of a sheet
+
+Some families of malicious workbooks keep their addresses in the cells of a plain sheet and put them together in a macro. Three ways of this are undone, in `.xls`, `.xlsx`, `.xlsm` and `.xlsb` files:
+
+| How the text is kept | What is reported |
+|---|---|
+| Numbers that are character codes, along a row or down a column | `numbers in cells` |
+| Numbers that say where in the text the character belongs whose code is the number of their row | `the rows of numbered cells` |
+| A text whose letters are shifted by the digits of another text of the same sheet | `letters shifted by digits` |
+
+A text that comes out of numbers is reported only if it has an address that starts with `http://` or `https://`, or the name of a program that runs commands, as any run of numbers gives some text. A text that comes out of shifted letters is also reported if it names hosts with paths. The indicator is `cell_packed_text`, and the text is listed under `decoded`.
 
 ### OneNote sections
 
@@ -333,7 +359,8 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
 - The compiled form of a macro is not taken apart. It is searched for a list of telling words that the source does not have, so a stomped file is flagged, but what its macro does is not shown. A name that was deleted from the source can stay in the compiled form and be flagged as well
 - A file that is protected with a password that is not known is reported as such and not read. Decrypted are the new Office files, the workbook stream of the older Excel files and PDFs; the older Word and PowerPoint files and archives are not
-- Excel 4.0 macros are not run. A macro that builds its formulas while it runs is reported as doing so, and what it builds stays unseen. In `.xlsb` files the formulas of macro sheets are read, and those of other sheets are not
+- Excel 4.0 macros are not run. What a macro builds is worked out from its cells as far as the file alone tells it: the order of `GOTO`, `IF` and loops is not followed, every formula is taken once down its column, and of an area that is written to only the first cell is noted. What depends on the time, the system, a file, the notes of cells (`GET.NOTE`) or a function that is not in the list stays unseen. In `.xlsb` files the formulas of macro sheets are read, and of other sheets the values that the cells held when the file was saved
+- Text in the cells of a sheet is found only if it is kept in one of the three ways listed. Addresses that a text of shifted letters gives without their start (`host/path`) are in the report as text and not among the URLs
 - In the older Word, Excel and PowerPoint files the text is searched as bytes. Their structure is read only as far as the tables above say
 - Of a OneNote section only the attached files and the text are read, not the structure of its pages. Notebooks that are packed into one file (`.onepkg`) are not read
 - SPF, DKIM and DMARC are not checked by the program: it reports the results that the receiving server noted in the header lines, and a message without those lines is not judged. The HTML of the message itself is searched only for URLs
@@ -429,4 +456,4 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/xlm.rs` for Excel 4.0 macros, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/decode.rs` for packed text, `src/shellcode.rs` for shellcode, `src/archive.rs` for archives and disk images, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/xlm.rs` for the formulas of Excel 4.0 macros and `src/cells.rs` for what they build and for text in the cells of a sheet, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/decode.rs` for packed text, `src/shellcode.rs` for shellcode, `src/archive.rs` for archives and disk images, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. No malware samples are in this repository.

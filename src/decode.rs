@@ -345,6 +345,13 @@ pub fn bytes(features: &mut DocumentFeatures, bytes: &[u8], how: &str) {
     bytes_found(features, "", bytes, how, 1, &mut work);
 }
 
+/// Looks at text that a reader of a document format worked out from the document, for
+/// example from the formulas of a sheet. `how` says from what.
+pub fn worked_out(features: &mut DocumentFeatures, text: String, how: &str) {
+    let mut work = Work::default();
+    text_found(features, "", text, how, 1, &mut work);
+}
+
 /// A run of pieces of text that a script joins: text in quote marks and character codes.
 struct Joined {
     pieces: Vec<String>,

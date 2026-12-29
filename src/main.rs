@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 mod archive;
+mod cells;
 mod cfb;
 mod crypt;
 mod decode;
