@@ -278,6 +278,138 @@ fn divided<'a>(body: &'a [u8], boundary: &str) -> Vec<&'a [u8]> {
     parts
 }
 
+/// The most text of a message in which the password of its attachments is looked for.
+const MOST_TEXT: usize = 1 << 20;
+/// The most words of a message that are tried as passwords.
+const MOST_WORDS: usize = 300;
+
+/// Adds the text of a part, and of the parts inside it, to `text`: what the reader of the
+/// message is shown, without what is attached.
+fn shown_text(data: &[u8], part_depth: usize, text: &mut String) {
+    let found = part(data);
+    let kind = found.header("content-type").unwrap_or("text/plain");
+    let kind_name = kind
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if part_depth == 0 {
+        text.push_str(&words(found.header("subject").unwrap_or("")));
+        text.push('\n');
+    }
+    if text.len() >= MOST_TEXT || part_depth > DEEPEST_PART {
+        return;
+    }
+    if kind_name.starts_with("multipart/") {
+        if let Some(boundary) = parameter(kind, "boundary").filter(|boundary| !boundary.is_empty())
+        {
+            for inner in divided(found.body, &boundary).into_iter().take(MOST_PARTS) {
+                shown_text(inner, part_depth + 1, text);
+            }
+        }
+        return;
+    }
+    let is_attached = found
+        .header("content-disposition")
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("attachment"));
+    if !kind_name.starts_with("text/") || is_attached {
+        return;
+    }
+    let encoding = found
+        .header("content-transfer-encoding")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let body = &found.body[..found.body.len().min(MOST_TEXT)];
+    let bytes = match encoding.as_str() {
+        "base64" => base64(body),
+        "quoted-printable" => quoted_printable(body),
+        _ => body.to_vec(),
+    };
+    let shown = String::from_utf8_lossy(&bytes);
+    if kind_name != "text/html" {
+        text.push_str(&shown);
+        text.push('\n');
+        return;
+    }
+    text.push_str(&without_tags(&shown));
+    text.push('\n');
+}
+
+/// A page without its tags, with the characters that are written by name put back.
+pub(crate) fn without_tags(page: &str) -> String {
+    let mut in_tag = false;
+    let mut plain = String::with_capacity(page.len());
+    for character in page.chars() {
+        match character {
+            '<' => {
+                in_tag = true;
+                plain.push(' ');
+            }
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => plain.push(character),
+            _ => {}
+        }
+    }
+    for (name, character) in [
+        ("&nbsp;", " "),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&amp;", "&"),
+    ] {
+        plain = plain.replace(name, character);
+    }
+    plain
+}
+
+/// The words of a text that may be a password: those that follow the word "password" in one
+/// of several languages, and all of them. Each word is there as it is written and without
+/// the marks around it, since a password may end with a mark of its own.
+pub(crate) fn password_words(text: &str) -> (Vec<String>, Vec<String>) {
+    static CALLED: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let called = CALLED.get_or_init(|| {
+        Regex::new(
+            r"(?i)pass(?:word|code|wort|phrase|e)?\b|\bpwd?\b|kennwort|contrase[n\u{f1}]a|\bclave\b|\bsenha\b|wachtwoord|\u{43f}\u{430}\u{440}\u{43e}\u{43b}|has[l\u{142}]o\b|\u{15f}ifre|\u{5bc6}\u{7801}|\u{5bc6}\u{78bc}|\u{30d1}\u{30b9}\u{30ef}\u{30fc}\u{30c9}|\bpin\b|\bcode\b",
+        )
+        .expect("a fixed pattern")
+    });
+    let forms = |word: &str, found: &mut Vec<String>| {
+        let around: &[char] = &[
+            '"', '\'', '(', ')', '[', ']', '{', '}', '<', '>', '*', '`', '\u{201c}', '\u{201d}',
+            '\u{2018}', '\u{2019}', '\u{ab}', '\u{bb}',
+        ];
+        let bare = word.trim_matches(around);
+        // The mark that ends the sentence may stand after the closing quote mark
+        let ended = bare
+            .trim_end_matches(['.', ',', ';', ':'])
+            .trim_matches(around);
+        let started = ended.trim_start_matches([':', '=', '-']);
+        for form in [bare, ended, started, started.trim_end_matches(['!', '?'])] {
+            let length = form.chars().count();
+            if (3..=64).contains(&length) && !found.iter().any(|known| known == form) {
+                found.push(form.to_string());
+            }
+        }
+    };
+    let mut near = Vec::new();
+    for found in called.find_iter(text).take(20) {
+        let after: String = text[found.end()..].chars().take(120).collect();
+        for word in after.split_whitespace().take(6) {
+            forms(word, &mut near);
+        }
+    }
+    let mut all = Vec::new();
+    for word in text.split_whitespace() {
+        if all.len() >= MOST_WORDS {
+            break;
+        }
+        forms(word, &mut all);
+    }
+    (near, all)
+}
+
 /// Reads one part, and the parts inside it.
 fn read(
     features: &mut DocumentFeatures,
@@ -387,6 +519,11 @@ fn read(
         features.search(&bytes);
         features.text.push_str(&String::from_utf8_lossy(&bytes));
         features.text.push('\n');
+        // What a page that is attached is searched for, the page of the message itself is
+        // searched for as well: it can ask for a password or tell the reader to run a command
+        if kind_name == "text/html" && features.description == "Email message" {
+            crate::html::checks(features, "the text of the message", &bytes, depth);
+        }
         return;
     }
     if file_kind == "picture" && !is_attached {
@@ -588,6 +725,12 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
     if is_email {
         header_checks(&mut features, &top);
     }
+
+    // A message often names the password of what is attached to it
+    let mut shown = String::new();
+    shown_text(start, 0, &mut shown);
+    let (near, all) = password_words(&shown);
+    let _named = crate::crypt::name(near, all);
 
     let mut count = 0;
     read(&mut features, start, 0, depth, &mut count);
@@ -900,5 +1043,75 @@ mod tests {
             features.analysis_notes,
             ["parts are nested too deep: the inner ones were not read"]
         );
+    }
+
+    #[test]
+    fn the_words_that_may_be_a_password_are_taken_from_the_text() {
+        let (near, all) = password_words(
+            "Dear reader,\nthe report is attached. Password: \u{201c}Sesame42!\u{201d}. Kind regards",
+        );
+        assert!(near.contains(&"Sesame42!".to_string()), "{near:?}");
+        assert!(near.contains(&"Sesame42".to_string()));
+        assert!(all.contains(&"report".to_string()) && all.contains(&"Sesame42!".to_string()));
+        assert!(!near.contains(&"report".to_string()));
+        let (near, _) = password_words("Das Kennwort lautet: Fr\u{fc}hling#2024");
+        assert!(near.contains(&"Fr\u{fc}hling#2024".to_string()), "{near:?}");
+        let (near, all) = password_words(&"word ".repeat(100_000));
+        assert!(near.is_empty() && all == ["word"]);
+    }
+
+    #[test]
+    fn an_attachment_opens_with_the_password_that_the_message_names() {
+        let archive = to_base64(include_bytes!("../tests/data/protected_zipcrypto.zip"));
+        let mail = |text: &str| {
+            format!(
+                "From: a@example.test\r\nTo: b@example.test\r\nSubject: Scan\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\nContent-Type: text/html\r\n\r\n{text}\r\n--outer\r\nContent-Type: application/zip; name=\"scan.zip\"\r\nContent-Disposition: attachment; filename=\"scan.zip\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{archive}\r\n--outer--\r\n"
+            )
+            .into_bytes()
+        };
+        let features = examine(&mail("<p>The archive opens with <b>Sesame42!</b></p>"));
+        assert_eq!(ids(&features), ["password_in_message"]);
+        assert_eq!(
+            evidence(&features, "password_in_message"),
+            ["scan.zip: the archive opens with Sesame42!"]
+        );
+        assert!(features
+            .embedded
+            .iter()
+            .any(|file| file.name == "scan.zip: note.txt"));
+
+        let features = examine(&mail("<p>See the attachment.</p>"));
+        assert_eq!(ids(&features), ["encrypted_archive"]);
+        // The words are tried for this message only
+        assert!(!crate::crypt::candidates().contains(&"Sesame42!".to_string()));
+    }
+
+    #[test]
+    fn the_page_of_a_message_is_searched_like_one_that_is_attached() {
+        let mail = |head: &str, page: &str| {
+            format!("{head}MIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n{page}\r\n")
+                .into_bytes()
+        };
+        let lure = "<html><script>navigator.clipboard.writeText('powershell -w hidden -c iex(1)')</script><p>Press Windows + R, then Ctrl + V</p></html>";
+        let features = examine(&mail(
+            "From: a@example.test\r\nTo: b@example.test\r\n",
+            lure,
+        ));
+        assert!(
+            ids(&features).contains(&"clipboard_lure"),
+            "{:?}",
+            ids(&features)
+        );
+        assert_eq!(
+            evidence(&features, "clipboard_lure"),
+            ["the text of the message: tells the reader to press Windows+R and paste, names powershell"]
+        );
+        // A page that was saved from the web is none that was sent
+        let features = examine(&mail(
+            "",
+            "<html><script>location.href = 'https://example.test/next';</script></html>",
+        ));
+        assert_eq!(features.description, "MHTML document");
+        assert_eq!(ids(&features), Vec::<&str>::new());
     }
 }

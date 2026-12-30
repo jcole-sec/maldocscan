@@ -16,19 +16,45 @@ pub fn checks(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: 
     let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
 
-    let builds_file = has(&[
-        "mssaveoropenblob",
-        "createobjecturl",
-        "new blob(",
-        "download=",
-    ]);
-    let unpacks = has(&["atob(", "fromcharcode", "unescape(", "decodeuricomponent("]);
+    // Names that the page puts together from pieces, as in window["at" + "ob"]: a page has
+    // no other reason to do so than to keep them from being found
+    let built: Vec<String> = match text.contains("<script") || !text.contains('<') {
+        true => crate::fold::constants(&String::from_utf8_lossy(bytes))
+            .into_iter()
+            .map(|name| name.trim().to_ascii_lowercase())
+            .collect(),
+        false => Vec::new(),
+    };
+    let builds = |names: &[&'static str]| -> Option<&'static str> {
+        names
+            .iter()
+            .find(|name| built.iter().any(|built| built == *name))
+            .copied()
+    };
+    let hidden_file = builds(&["createobjecturl", "mssaveoropenblob", "blob", "download"]);
+    let hidden_unpack = builds(&["atob", "fromcharcode", "unescape", "decodeuricomponent"]);
+    let builds_file = hidden_file.is_some()
+        || has(&[
+            "mssaveoropenblob",
+            "createobjecturl",
+            "new blob(",
+            "download=",
+        ]);
+    let unpacks = hidden_unpack.is_some()
+        || has(&["atob(", "fromcharcode", "unescape(", "decodeuricomponent("]);
     if builds_file && unpacks {
+        let hidden: Vec<&str> = hidden_file.into_iter().chain(hidden_unpack).collect();
         features.found(
             "html_smuggling",
             "A page puts a file together in the browser and offers it for download, which carries the file past scanners",
             6,
-            name,
+            &match hidden.is_empty() {
+                true => name.to_string(),
+                false => format!(
+                    "{name}: the page puts the names {} together from pieces",
+                    hidden.join(" and ")
+                ),
+            },
         );
     }
     if has(&["type=\"password\"", "type='password'", "type=password"]) {
@@ -315,5 +341,19 @@ mod tests {
             "QUJD".repeat(600)
         );
         assert_eq!(ids(&examine(noise.as_bytes())), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn names_that_a_page_puts_together_from_pieces_are_found() {
+        let page = br#"<html><script>var w = window; var d = w["at" + "ob"]("TVqQAA=="); var b = new w["Bl" + "ob"]([d]); var k = "cre" + "ateObj" + "ectURL"; var a = document.createElement("a"); a.href = w.URL[k](b); a["down" + "load"] = "x.iso"; a.click();</script></html>"#;
+        let features = examine(page);
+        assert_eq!(ids(&features), ["html_smuggling"]);
+        assert_eq!(
+            features.indicators[0].evidence,
+            ["the page: the page puts the names createobjecturl and atob together from pieces"]
+        );
+        // A page that joins other text builds no names
+        let plain = br#"<html><script>var greeting = "Hel" + "lo"; var blobs = "many " + "blobs";</script></html>"#;
+        assert_eq!(ids(&examine(plain)), Vec::<&str>::new());
     }
 }

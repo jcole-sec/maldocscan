@@ -4,7 +4,11 @@
 //! entries themselves if the directory is missing or damaged, and entries that are stored or
 //! deflated. The sizes that a file states are not trusted: a deflated entry is read until its
 //! data ends or a limit is reached.
+//!
+//! Entries that are protected with a password are opened if the password is among those that
+//! are tried: with the old encryption of ZIP files, and with AES as WinZip introduced it.
 
+use crate::crypt;
 use crate::filters;
 
 /// The most entries that are listed.
@@ -21,7 +25,16 @@ pub struct Entry {
     /// Where its local header is.
     at: usize,
     pub encrypted: bool,
+    /// The checksum of the content that the file states.
+    checksum: u32,
+    /// The time of the entry, which stands in for the checksum when that is written after
+    /// the data.
+    time: u16,
 }
+
+/// How many passwords are tried on an entry that is encrypted with AES, where each takes a
+/// thousand rounds of hashing.
+const MOST_TRIED: usize = 400;
 
 fn u16_at(data: &[u8], at: usize) -> Option<usize> {
     Some(u16::from_le_bytes(data.get(at..at + 2)?.try_into().ok()?) as usize)
@@ -56,6 +69,8 @@ fn from_directory(data: &[u8]) -> Option<Vec<Entry>> {
             packed: u32_at(data, at + 20)?,
             at: u32_at(data, at + 42)?,
             encrypted: u16_at(data, at + 8)? & 1 == 1,
+            checksum: u32_at(data, at + 16)? as u32,
+            time: u16_at(data, at + 12)? as u16,
         });
         at += 46 + name_length + u16_at(data, at + 30)? + u16_at(data, at + 32)?;
     }
@@ -82,6 +97,8 @@ fn from_headers(data: &[u8]) -> Vec<Entry> {
                 packed: u32_at(data, at + 18)?,
                 at,
                 encrypted: u16_at(data, at + 6)? & 1 == 1,
+                checksum: u32_at(data, at + 14)? as u32,
+                time: u16_at(data, at + 10)? as u16,
             })
         })();
         match header {
@@ -98,6 +115,195 @@ fn from_headers(data: &[u8]) -> Vec<Entry> {
 /// Lists the entries of a ZIP file. The list is empty if the file is not one.
 pub fn entries(data: &[u8]) -> Vec<Entry> {
     from_directory(data).unwrap_or_else(|| from_headers(data))
+}
+
+fn checksum_table() -> &'static [u32; 256] {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u32; 256];
+        for (number, entry) in table.iter_mut().enumerate() {
+            let mut value = number as u32;
+            for _ in 0..8 {
+                value = match value & 1 {
+                    1 => 0xedb8_8320 ^ (value >> 1),
+                    _ => value >> 1,
+                };
+            }
+            *entry = value;
+        }
+        table
+    })
+}
+
+/// The CRC-32 checksum that ZIP files have for their entries.
+pub fn checksum(data: &[u8]) -> u32 {
+    let table = checksum_table();
+    !data.iter().fold(!0u32, |sum, byte| {
+        table[((sum ^ *byte as u32) & 0xff) as usize] ^ (sum >> 8)
+    })
+}
+
+/// The keys of the old encryption of ZIP files.
+struct Keys([u32; 3]);
+
+impl Keys {
+    fn new(password: &[u8]) -> Keys {
+        let mut keys = Keys([0x1234_5678, 0x2345_6789, 0x3456_7890]);
+        for byte in password {
+            keys.update(*byte);
+        }
+        keys
+    }
+
+    fn update(&mut self, byte: u8) {
+        let table = checksum_table();
+        let [first, second, third] = &mut self.0;
+        *first = table[((*first ^ byte as u32) & 0xff) as usize] ^ (*first >> 8);
+        *second = second
+            .wrapping_add(*first & 0xff)
+            .wrapping_mul(134_775_813)
+            .wrapping_add(1);
+        *third = table[((*third ^ (*second >> 24)) & 0xff) as usize] ^ (*third >> 8);
+    }
+
+    fn decrypt(&mut self, byte: u8) -> u8 {
+        let mixed = (self.0[2] | 2) as u16;
+        let plain = byte ^ (mixed.wrapping_mul(mixed ^ 1) >> 8) as u8;
+        self.update(plain);
+        plain
+    }
+}
+
+/// What the header of an entry says about its AES encryption: the length of the key, and
+/// how the content is packed.
+fn aes_stated(extra: &[u8]) -> Option<(usize, u16)> {
+    let mut at = 0;
+    while let (Some(id), Some(size)) = (u16_at(extra, at), u16_at(extra, at + 2)) {
+        let record = extra.get(at + 4..at + 4 + size)?;
+        if id == 0x9901 && record.len() >= 7 {
+            let strength = record[4] as usize;
+            let method = u16::from_le_bytes([record[5], record[6]]);
+            return (1..=3)
+                .contains(&strength)
+                .then_some((8 + 8 * strength, method));
+        }
+        at += 4 + size;
+    }
+    None
+}
+
+/// Unpacks the content of an entry, and checks it against the checksum if there is one.
+fn unpacked(packed: &[u8], method: u16, limit: usize, wanted: Option<u32>) -> Option<Vec<u8>> {
+    let content = match method {
+        0 => packed.to_vec(),
+        8 => filters::inflate(packed, limit, false)?,
+        _ => return None,
+    };
+    (content.len() <= limit && wanted.is_none_or(|wanted| checksum(&content) == wanted))
+        .then_some(content)
+}
+
+/// Reads one entry that is protected with a password, with the first of `passwords` that
+/// opens it. Gives back the content and that password.
+pub fn read_protected(
+    data: &[u8],
+    entry: &Entry,
+    limit: usize,
+    passwords: &[String],
+) -> Result<(Vec<u8>, String), String> {
+    let failed = |why: &str| format!("{} was not read: {why}", entry.name);
+    let header = data
+        .get(entry.at..)
+        .filter(|header| header.starts_with(b"PK\x03\x04"))
+        .ok_or_else(|| failed("its header is missing"))?;
+    let cut_short = || failed("its header is cut short");
+    let name_length = u16_at(header, 26).ok_or_else(cut_short)?;
+    let extra_length = u16_at(header, 28).ok_or_else(cut_short)?;
+    let start = 30 + name_length + extra_length;
+    let extra = header.get(30 + name_length..start).ok_or_else(cut_short)?;
+    let packed = header
+        .get(start..)
+        .map(|packed| &packed[..entry.packed.min(packed.len())])
+        .ok_or_else(|| failed("its data is missing"))?;
+    // The checksum is in the header, or after the data if the third flag says so. An entry
+    // with the newer AES encryption has none
+    let wanted = Some(entry.checksum).filter(|checksum| *checksum != 0);
+
+    if entry.method == 99 {
+        let (key_length, method) =
+            aes_stated(extra).ok_or_else(|| failed("its encryption is not known"))?;
+        let salt_length = key_length / 2;
+        if packed.len() < salt_length + 12 {
+            return Err(failed("its data is cut short"));
+        }
+        let (salt, rest) = packed.split_at(salt_length);
+        let (check, rest) = rest.split_at(2);
+        let (encrypted, code) = rest.split_at(rest.len() - 10);
+        for password in passwords.iter().take(MOST_TRIED) {
+            // The two bytes that tell a wrong password are in the last block of the key: that
+            // block is made first, and the others only if it fits
+            let hmac = crypt::HmacSha1::new(password.as_bytes());
+            let last =
+                crypt::pbkdf2_sha1_block(&hmac, salt, 1000, (2 * key_length / 20 + 1) as u32);
+            if last[2 * key_length % 20..][..2] != *check {
+                continue;
+            }
+            let keys = crypt::pbkdf2_sha1(password.as_bytes(), salt, 1000, 2 * key_length + 2);
+            let (key, rest) = keys.split_at(key_length);
+            let (signing, check_wanted) = rest.split_at(key_length);
+            if check != check_wanted
+                || crypt::HmacSha1::new(signing).of(&[encrypted])[..10] != *code
+            {
+                continue;
+            }
+            let mut content = encrypted.to_vec();
+            crypt::Aes::new(key)
+                .ok_or_else(|| failed("its key is not known"))?
+                .apply_counted(&mut content);
+            return unpacked(&content, method, limit, wanted)
+                .map(|content| (content, password.clone()))
+                .ok_or_else(|| failed("its data is damaged or too large"));
+        }
+        return Err(failed(
+            "it is encrypted, and no password that is known opens it",
+        ));
+    }
+    if !matches!(entry.method, 0 | 8) {
+        return Err(failed(&format!(
+            "packing method {} is not read",
+            entry.method
+        )));
+    }
+    if packed.len() < 12 {
+        return Err(failed("its data is cut short"));
+    }
+    // The last of twelve bytes before the content is the high byte of the checksum, or of
+    // the time. That fits one wrong password in 256, so the content is checked as well
+    let checks = [(entry.checksum >> 24) as u8, (entry.time >> 8) as u8];
+    for password in passwords {
+        let mut keys = Keys::new(password.as_bytes());
+        let mut last = 0;
+        for byte in &packed[..12] {
+            last = keys.decrypt(*byte);
+        }
+        if !checks.contains(&last) {
+            continue;
+        }
+        let content: Vec<u8> = packed[12..]
+            .iter()
+            .map(|byte| keys.decrypt(*byte))
+            .collect();
+        // Without a checksum, content that is packed tells by unpacking whether the key fits
+        if wanted.is_none() && entry.method == 0 {
+            continue;
+        }
+        if let Some(content) = unpacked(&content, entry.method, limit, wanted) {
+            return Ok((content, password.clone()));
+        }
+    }
+    Err(failed(
+        "it is encrypted, and no password that is known opens it",
+    ))
 }
 
 /// Reads one entry. `limit` is the most bytes it may have.
@@ -302,5 +508,61 @@ mod tests {
             .position(|bytes| bytes == b"PK\x01\x02")
             .unwrap()..];
         assert_eq!(entries(cut), []);
+    }
+
+    const PASSWORD: &str = "Sesame42!";
+    const NOTE: &[u8] = b"A harmless file for the tests of maldocscan.\n";
+
+    #[test]
+    fn the_checksum_gives_the_known_result() {
+        assert_eq!(checksum(b"123456789"), 0xcbf4_3926);
+        assert_eq!(checksum(b""), 0);
+    }
+
+    #[test]
+    fn entries_that_another_program_protected_are_opened() {
+        // Written by Info-ZIP (the old encryption) and by pyzipper (AES)
+        let files: [&[u8]; 3] = [
+            include_bytes!("../tests/data/protected_zipcrypto.zip"),
+            include_bytes!("../tests/data/protected_aes_128.zip"),
+            include_bytes!("../tests/data/protected_aes_256.zip"),
+        ];
+        for data in files {
+            let listed = entries(data);
+            assert_eq!(listed.len(), 1);
+            assert!(listed[0].encrypted);
+            assert!(read(data, &listed[0], 1 << 20).is_err());
+            let tried = [
+                "wrong".to_string(),
+                "Sesame42".to_string(),
+                PASSWORD.to_string(),
+            ];
+            let (content, password) = read_protected(data, &listed[0], 1 << 20, &tried).unwrap();
+            assert_eq!((content.as_slice(), password.as_str()), (NOTE, PASSWORD));
+            assert!(read_protected(data, &listed[0], 1 << 20, &tried[..2]).is_err());
+            assert!(read_protected(data, &listed[0], 1 << 20, &[]).is_err());
+        }
+    }
+
+    #[test]
+    fn a_wrong_password_that_passes_the_first_check_opens_nothing() {
+        // One wrong password in 256 fits the byte that the old encryption checks first: the
+        // checksum of the content tells them apart
+        let data: &[u8] = include_bytes!("../tests/data/protected_zipcrypto.zip");
+        let listed = entries(data);
+        let wrong: Vec<String> = (0..5000).map(|number| format!("wrong{number}")).collect();
+        assert!(read_protected(data, &listed[0], 1 << 20, &wrong).is_err());
+        // Cut short, it does no harm
+        for length in [0, 10, 60, 100, data.len() - 30] {
+            let cut = &data[..length];
+            for entry in entries(cut) {
+                let _ = read_protected(cut, &entry, 1 << 20, &[PASSWORD.to_string()]);
+            }
+        }
+        let cut_entry = Entry {
+            packed: 5,
+            ..listed[0].clone()
+        };
+        assert!(read_protected(data, &cut_entry, 1 << 20, &[PASSWORD.to_string()]).is_err());
     }
 }

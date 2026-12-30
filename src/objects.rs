@@ -494,6 +494,9 @@ pub struct Findings {
     /// The JavaScript of the file: the number of the object that names each script, and its
     /// text.
     pub scripts: Vec<(i64, String)>,
+    /// Text that a script takes from elsewhere in the file and runs: what it is, and the
+    /// text. Scripts keep their code in annotations and in the properties of the file.
+    pub script_texts: Vec<(String, String)>,
     /// The links that lie over a picture or over much of their page.
     pub click_targets: Vec<crate::links::ClickTarget>,
     /// The file with everything decrypted, if it was encrypted and could be opened.
@@ -566,6 +569,125 @@ fn scripts_of(bytes: &[u8], stream: &dyn Fn(u64) -> Option<Vec<u8>>) -> Vec<Stri
     }
     found.retain(|script| !script.trim().is_empty());
     found
+}
+
+/// The streams that hold the form that is named under `/XFA` in the bytes of an object: one
+/// stream, or a list of names and streams.
+fn form_streams(bytes: &[u8]) -> Vec<u64> {
+    let mut from = 0;
+    let at = loop {
+        let Some(at) = find(bytes, from, bytes.len(), b"/XFA") else {
+            return Vec::new();
+        };
+        from = at + 4;
+        // Not a longer name
+        if !bytes
+            .get(from)
+            .is_some_and(|&byte| class_of(byte) == Class::Regular)
+        {
+            break at;
+        }
+    };
+    let rest = &bytes[at + 4..];
+    let start = rest
+        .iter()
+        .take_while(|byte| byte.is_ascii_whitespace())
+        .count();
+    let value = match rest.get(start) {
+        Some(b'[') => {
+            let end = rest
+                .iter()
+                .position(|byte| *byte == b']')
+                .unwrap_or(rest.len());
+            &rest[start + 1..end]
+        }
+        _ => &rest[start..rest.len().min(start + 40)],
+    };
+    let tokens = tokens_of(value);
+    let mut streams: Vec<u64> = references(value, &tokens)
+        .into_iter()
+        .map(|(number, _)| number)
+        .collect();
+    if rest.get(start) != Some(&b'[') {
+        streams.truncate(1);
+    }
+    streams
+}
+
+/// The scripts in the XML of a form, with the characters that are written by name put back.
+fn form_scripts(xml: &str) -> Vec<String> {
+    static SCRIPT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let script = SCRIPT.get_or_init(|| {
+        regex::Regex::new(r"(?is)<(?:\w+:)?script\b[^>]*>(.*?)</(?:\w+:)?script\s*>")
+            .expect("a fixed pattern")
+    });
+    script
+        .captures_iter(xml)
+        .map(|found| {
+            let text = found[1].trim();
+            let text = text
+                .strip_prefix("<![CDATA[")
+                .and_then(|text| text.strip_suffix("]]>"))
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    text.replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&quot;", "\"")
+                        .replace("&apos;", "'")
+                        .replace("&amp;", "&")
+                });
+            text.chars().take(LARGEST_SCRIPT).collect::<String>()
+        })
+        .filter(|text| !text.trim().is_empty())
+        .collect()
+}
+
+fn key_name(key: &[u8]) -> String {
+    String::from_utf8_lossy(&key[1..]).into_owned()
+}
+
+/// The text under a key in the bytes of an object: a text string in place, or one that is
+/// referred to, as an object or as a stream.
+fn text_under(
+    bytes: &[u8],
+    key: &[u8],
+    dictionaries: &BTreeMap<u64, &[u8]>,
+    stream: &dyn Fn(u64) -> Option<Vec<u8>>,
+) -> Option<String> {
+    let mut from = 0;
+    while let Some(at) = find(bytes, from, bytes.len(), key) {
+        from = at + key.len();
+        if bytes
+            .get(from)
+            .is_some_and(|&byte| class_of(byte) == Class::Regular)
+        {
+            continue; // a longer name
+        }
+        let value = from
+            + bytes[from..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_whitespace())
+                .count();
+        match bytes.get(value) {
+            Some(b'(' | b'<') => return text_string_of(bytes, value, LARGEST_SCRIPT),
+            Some(byte) if byte.is_ascii_digit() => {
+                let end = (value + 40).min(bytes.len());
+                let tokens = tokens_of(&bytes[value..end]);
+                if tokens.len() >= 3 && tokens[2].is(Class::Regular, &bytes[value..end], b"R") {
+                    let number = tokens[0].number(&bytes[value..end])?;
+                    if let Some(mut text) = stream(number) {
+                        text.truncate(LARGEST_SCRIPT);
+                        return Some(script_text(&text));
+                    }
+                    let held = dictionaries.get(&number)?;
+                    let start = held.iter().position(|byte| matches!(byte, b'(' | b'<'))?;
+                    return text_string_of(held, start, LARGEST_SCRIPT);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A file that is embedded in a PDF.
@@ -1151,6 +1273,81 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
                 }
             }
         }
+        // The scripts of a form (XFA), which are in the XML of the form
+        let mut forms = BTreeSet::new();
+        for bytes in dictionaries.values() {
+            forms.extend(form_streams(bytes));
+        }
+        for number in forms {
+            let Some(mut xml) = stream_of(number) else {
+                continue;
+            };
+            xml.truncate(LARGEST_SCRIPT);
+            let xml = script_text(&xml);
+            findings.decoded_text.push_str(&xml);
+            findings.decoded_text.push('\n');
+            for script in form_scripts(&xml) {
+                if findings.scripts.len() < MOST_SCRIPTS
+                    && !findings.scripts.iter().any(|(_, known)| *known == script)
+                {
+                    findings.scripts.push((number as i64, script));
+                }
+            }
+        }
+
+        // Text that a script takes from an annotation or from the properties of the file and
+        // runs: the code is kept there so that it is not found where scripts are looked for
+        static TAKES: std::sync::OnceLock<[regex::Regex; 3]> = std::sync::OnceLock::new();
+        let [annotation, property, runs] = TAKES.get_or_init(|| {
+            [
+                r"(?i)\bgetannots?\b|\bsyncannotscan\b",
+                r"(?i)\binfo\s*\.\s*([a-z]\w*)",
+                r"(?i)\beval\b|\bunescape\b|fromcharcode|new\s+function\b",
+            ]
+            .map(|pattern| regex::Regex::new(pattern).expect("a fixed pattern"))
+        });
+        let running: Vec<&str> = findings
+            .scripts
+            .iter()
+            .map(|(_, script)| script.as_str())
+            .filter(|script| runs.is_match(script))
+            .collect();
+        let mut taken: Vec<(String, String)> = Vec::new();
+        if running.iter().any(|script| annotation.is_match(script)) {
+            for (number, bytes) in &dictionaries {
+                if find(bytes, 0, bytes.len(), b"/Annot").is_none() {
+                    continue;
+                }
+                for key in [&b"/Subj"[..], b"/Contents"] {
+                    if let Some(text) = text_under(bytes, key, &dictionaries, &stream_of) {
+                        taken.push((format!("text of the annotation in object {number}"), text));
+                    }
+                }
+            }
+        }
+        let mut properties = BTreeSet::new();
+        for script in &running {
+            for found in property.captures_iter(script) {
+                properties.insert(found[1].to_ascii_lowercase());
+            }
+        }
+        for name in properties {
+            // The name as the file writes it: /Title for title
+            let mut key = b"/".to_vec();
+            key.extend(name[..1].to_ascii_uppercase().bytes());
+            key.extend(name[1..].bytes());
+            let text = dictionaries
+                .values()
+                .find_map(|bytes| text_under(bytes, &key, &dictionaries, &stream_of));
+            if let Some(text) = text {
+                taken.push((format!("property {} of the file", key_name(&key)), text));
+            }
+        }
+        // A title or a note of a few words is no code
+        taken.retain(|(_, text)| text.trim().len() >= 24);
+        taken.truncate(MOST_SCRIPTS);
+        findings.script_texts = taken;
+
         findings.click_targets = crate::links::click_targets(&crate::links::Parts {
             dictionaries: &dictionaries,
             stream: &stream_of,
@@ -1671,5 +1868,101 @@ mod tests {
         assert_eq!(plain_name(b"/A#42C"), "/ABC");
         assert_eq!(plain_name(b"/A#4"), "/A#4");
         assert_eq!(plain_name(b"/A#zz"), "/A#zz");
+    }
+
+    #[test]
+    fn the_scripts_of_a_form_are_taken_out_of_its_xml() {
+        let config = stream(
+            "",
+            b"<config xmlns=\"http://www.xfa.org/schema/xci/1.0/\"/>",
+        );
+        let template = stream(
+            "",
+            b"<template><subform><event activity=\"initialize\"><script contentType=\"application/x-javascript\">var u = &quot;http://example.test/form&quot;; if (1 &lt; 2) app.launchURL(u);</script></event><xfa:script><![CDATA[eval(a < b);]]></xfa:script><script> </script></subform></template>",
+        );
+        let file = pdf(
+            &[
+                (1, b"<< /Type /Catalog /AcroForm 4 0 R >>"),
+                (
+                    4,
+                    b"<< /Fields [] /XFA [(config) 5 0 R (template) 6 0 R] >>",
+                ),
+                (5, &config),
+                (6, &template),
+            ],
+            "",
+        );
+        let found = examine(&file);
+        assert_eq!(
+            found.scripts,
+            [
+                (
+                    6,
+                    "var u = \"http://example.test/form\"; if (1 < 2) app.launchURL(u);"
+                        .to_string()
+                ),
+                (6, "eval(a < b);".to_string()),
+            ]
+        );
+        assert!(found.decoded_text.contains("xfa.org/schema/xci"));
+        // The form as one stream
+        let file = pdf(
+            &[
+                (1, b"<< /AcroForm << /XFA 6 0 R /Other 5 0 R >> >>"),
+                (5, &config),
+                (6, &template),
+            ],
+            "",
+        );
+        assert_eq!(examine(&file).scripts.len(), 2);
+        assert_eq!(
+            form_streams(b"<< /XFA [(a) 5 0 R (b) 6 0 R] /Next 7 0 R >>"),
+            [5, 6]
+        );
+        assert_eq!(form_streams(b"<< /XFA 6 0 R /Next 7 0 R >>"), [6]);
+        assert!(form_streams(b"<< /XFAX 6 0 R >> /XFA").is_empty());
+    }
+
+    #[test]
+    fn text_that_a_script_takes_from_elsewhere_is_found() {
+        let code = stream(
+            "",
+            b"app.launchURL('http://example.test/from-an-annotation');",
+        );
+        let file = pdf(
+            &[
+                (1, CATALOG),
+                (3, b"<< /Type /Page /Annots [4 0 R 7 0 R] >>"),
+                (4, b"<< /Type /Annot /Subtype /Text /Subj 6 0 R /Contents (short) >>"),
+                (5, b"<< /S /JavaScript /JS (var a = this.getAnnots\\(0\\); eval\\(unescape\\(a[0].subject\\)\\); eval\\(this.info.Title + info.author\\);) >>"),
+                (6, &code),
+                (7, b"<< /Type /Annot /Subtype /Text /Subject (not what is meant here, however long) >>"),
+                (8, b"<< /Title (app.alert\\('kept in the title of the file'\\);) /Author (A. Writer) >>"),
+            ],
+            "/Info 8 0 R ",
+        );
+        assert_eq!(
+            examine(&file).script_texts,
+            [
+                (
+                    "text of the annotation in object 4".to_string(),
+                    "app.launchURL('http://example.test/from-an-annotation');".to_string()
+                ),
+                (
+                    "property Title of the file".to_string(),
+                    "app.alert('kept in the title of the file');".to_string()
+                ),
+            ]
+        );
+        // A script that reads the title to show it takes nothing that it runs
+        let file = pdf(
+            &[
+                (1, CATALOG),
+                (5, b"<< /S /JavaScript /JS (app.alert\\(this.info.Title\\); var n = this.getAnnots\\(0\\).length;) >>"),
+                (8, b"<< /Title (The yearly report of the example company for readers) >>"),
+            ],
+            "",
+        );
+        assert!(examine(&file).script_texts.is_empty());
     }
 }

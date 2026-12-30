@@ -154,9 +154,42 @@ impl DocumentFeatures {
         self.indicators.iter().any(|indicator| indicator.id == id)
     }
 
+    /// Notes the command of a Windows settings shortcut (`.SettingContent-ms`), if the bytes
+    /// are one. Windows runs the command when the file is opened, and such a file can be
+    /// embedded in a document. `true` if they are one.
+    pub fn setting_content(&mut self, name: &str, bytes: &[u8]) -> bool {
+        let start = &bytes[..bytes.len().min(64 << 10)];
+        let text = String::from_utf8_lossy(start);
+        let lower = text.to_ascii_lowercase();
+        let (Some(_), Some(open)) = (lower.find("<pcsettings"), lower.find("<deeplink")) else {
+            return false;
+        };
+        let after = &text[open..];
+        let from = after.find('>').map_or(after.len(), |at| at + 1);
+        let to = lower[open..]
+            .find("</deeplink")
+            .unwrap_or(after.len())
+            .max(from);
+        let command: String = after[from..to]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.found(
+            "setting_content_command",
+            "A Windows settings shortcut (SettingContent-ms) names a command, which Windows runs when the file is opened",
+            6,
+            &format!("{name}: {command}"),
+        );
+        self.text.push_str(&command);
+        self.text.push('\n');
+        crate::script::checks(self, name, &command);
+        true
+    }
+
     /// Notes an embedded file, and what kind of file makes it a risk.
     pub fn embed(&mut self, name: &str, bytes: &[u8]) {
         let kind = kind_of(bytes);
+        self.setting_content(name, bytes);
         match kind {
             "Windows program" | "Linux program" => {
                 self.found("embedded_program", "A program is embedded", 6, name)

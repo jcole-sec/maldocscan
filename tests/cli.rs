@@ -976,3 +976,80 @@ fn an_encrypted_pdf_is_opened_without_a_password_or_with_a_given_one() {
         "JavaScript in object 8"
     );
 }
+
+#[test]
+fn what_is_kept_out_of_sight_is_brought_out() {
+    let folder = folder("out_of_sight");
+    let report_of = |name: &str, data: &[u8], password: Option<&str>| {
+        let file = folder.join(name);
+        fs::write(&file, data).unwrap();
+        let reports = folder.join(format!("{name}_reports"));
+        let mut command = analyzer();
+        command.arg(&file).arg("-o").arg(&reports);
+        if let Some(password) = password {
+            command.arg("--password").arg(password);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        json(&saved(&reports, ".json")[0])
+    };
+    let ids = |report: &Value| -> Vec<String> {
+        report["document"]["indicators"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|indicator| indicator["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // An archive that another program protected, alone and with its password
+    let archive = include_bytes!("data/protected_aes_256.zip");
+    let closed = report_of("closed.zip", archive, None);
+    assert_eq!(ids(&closed), ["encrypted_archive"]);
+    let opened = report_of("opened.zip", archive, Some("Sesame42!"));
+    assert_eq!(ids(&opened), ["decrypted"]);
+    assert_eq!(opened["document"]["embedded"][0]["name"], "note.txt");
+
+    // A script in the encoded form of the Windows Script Host, as the Script Encoder of
+    // Microsoft wrote it
+    let encoded = report_of(
+        "note.vbe",
+        b"#@~^JQAAAA==@#@&K4b/,k/,L!dY,/G:\x7fPdO!wk9~Y\x7f/Y@#@&FQsAAA==^#~@",
+        None,
+    );
+    assert_eq!(encoded["file_type"], "script");
+    assert_eq!(ids(&encoded), ["encoded_script", "packed_text"]);
+    assert_eq!(encoded["document"]["decoded"][0]["chain"], "encoded script");
+    assert_eq!(
+        encoded["document"]["decoded"][0]["text"],
+        "\r\nThis is just some stupid test\r\n"
+    );
+
+    // A PDF whose script runs what an annotation holds
+    let mut objects = vec![(1, "<< /Type /Catalog /Pages 2 0 R /OpenAction 5 0 R >>")];
+    objects.extend(PAGES);
+    objects.push((
+        4,
+        "<< /Type /Annot /Subtype /Text /Subj (app.launchURL\\('http://198.51.100.7/kept-in-a-note'\\);) >>",
+    ));
+    objects.push((
+        5,
+        "<< /S /JavaScript /JS (var a = this.getAnnots\\(0\\); eval\\(a[0].subject\\);) >>",
+    ));
+    let note = report_of("note.pdf", &pdf(&objects), None);
+    assert!(ids(&note).contains(&"pdf_script_takes_text".to_string()));
+    assert_eq!(
+        note["document"]["urls"],
+        serde_json::json!(["http://198.51.100.7/kept-in-a-note"])
+    );
+    assert_eq!(note["triage"]["severity"], "high");
+
+    // A settings shortcut of Windows
+    let shortcut = report_of(
+        "open.SettingContent-ms",
+        b"<?xml version=\"1.0\"?><PCSettings><SearchableContent><ApplicationInformation><DeepLink>powershell -w hidden -c calc</DeepLink></ApplicationInformation></SearchableContent></PCSettings>",
+        None,
+    );
+    assert_eq!(shortcut["file_type"], "script");
+    assert_eq!(ids(&shortcut)[0], "setting_content_command");
+}
