@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 mod archive;
+mod attack;
 mod cells;
 mod cfb;
 mod crypt;
@@ -30,6 +31,7 @@ mod onenote;
 mod ooxml;
 mod pdfcrypt;
 mod rtf;
+mod rules;
 mod script;
 mod shellcode;
 mod vba;
@@ -170,6 +172,9 @@ struct Features {
     /// The JavaScript of the file. It is reported under `document`.
     #[serde(skip)]
     scripts: Vec<(i64, String)>,
+    /// What the file says about itself: its author, the program that wrote it and the like.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    properties: BTreeMap<String, String>,
     /// Text that a script takes from elsewhere in the file. It is reported under `document`.
     #[serde(skip)]
     script_texts: Vec<(String, String)>,
@@ -180,7 +185,13 @@ struct Triage {
     score: i64,
     severity: String,
     reasons: Vec<String>,
+    /// The techniques of MITRE ATT&CK that the indicators of the file stand for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attack: Vec<attack::Technique>,
 }
+
+/// Whether what is taken out of a file is saved next to the reports.
+static EXTRACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Report {
@@ -290,6 +301,9 @@ impl Report {
             for module in &document.macros {
                 rows.push(("macro_sha256", module.sha256.clone(), module.name.clone()));
             }
+            for (name, value) in &document.properties {
+                rows.push(("property", value.clone(), name.clone()));
+            }
             for indicator in &document.indicators {
                 rows.push((
                     "indicator",
@@ -297,6 +311,14 @@ impl Report {
                     indicator.evidence.join(" | "),
                 ));
             }
+        }
+        if let Some(features) = &self.features {
+            for (name, value) in &features.properties {
+                rows.push(("property", value.clone(), name.clone()));
+            }
+        }
+        for technique in &self.triage.attack {
+            rows.push(("attack", technique.id.clone(), technique.name.clone()));
         }
         for reason in &self.triage.reasons {
             rows.push(("reason", reason.clone(), String::new()));
@@ -558,6 +580,11 @@ struct Cli {
     /// Excel tries by itself. Can be given more than once
     #[arg(long, value_name = "TEXT")]
     password: Vec<String>,
+
+    /// Rules in a part of the YARA language, to match against the file and what is taken out
+    /// of it: a file, or a folder of .yar and .yara files
+    #[arg(long, value_name = "PATH")]
+    rules: Option<String>,
 
     /// End with exit code 3 if a file is of this severity or above: low, medium or high
     #[arg(long, value_name = "SEVERITY", value_parser = ["low", "medium", "high"])]
@@ -1101,10 +1128,35 @@ fn score_risk(features: &Features) -> Triage {
         score,
         severity: severity.to_string(),
         reasons,
+        attack: Vec::new(),
     }
 }
 
 // ---- Report Writing ----
+
+/// Adds the techniques of ATT&CK and the properties of the file to a text report.
+fn attack_and_properties(
+    lines: &mut Vec<String>,
+    report: &Report,
+    properties: &BTreeMap<String, String>,
+) {
+    if !report.triage.attack.is_empty() {
+        lines.push("MITRE ATT&CK Techniques".into());
+        lines.push("-----------------------".into());
+        for technique in &report.triage.attack {
+            lines.push(format!("{} {}", technique.id, technique.name));
+        }
+        lines.push(String::new());
+    }
+    if !properties.is_empty() {
+        lines.push("Properties (as the file states them)".into());
+        lines.push("------------------------------------".into());
+        for (name, value) in properties {
+            lines.push(format!("{name}: {value}"));
+        }
+        lines.push(String::new());
+    }
+}
 
 fn write_text_report(path: &Path, report: &Report) {
     let Some(features) = &report.features else {
@@ -1135,6 +1187,7 @@ fn write_text_report(path: &Path, report: &Report) {
         }
     }
     lines.push(String::new());
+    attack_and_properties(&mut lines, report, &features.properties);
 
     lines.push("Indicators".into());
     lines.push("----------".into());
@@ -1379,6 +1432,7 @@ fn write_document_text_report(path: &Path, report: &Report) {
         }
     }
     lines.push(String::new());
+    attack_and_properties(&mut lines, report, &document.properties);
 
     lines.push("Indicators".into());
     lines.push("----------".into());
@@ -1528,6 +1582,7 @@ fn score_document(document: &document::DocumentFeatures) -> Triage {
         score,
         severity: severity_of(score).to_string(),
         reasons,
+        attack: Vec::new(),
     }
 }
 
@@ -1601,7 +1656,7 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
     }
     let metadata = file_metadata(pdf_path, &data);
 
-    let (file_type, features, document, triage) = match file_kind(pdf_path, &data) {
+    let (file_type, features, mut document, mut triage) = match file_kind(pdf_path, &data) {
         FileKind::Pdf => {
             let features = pdf_features(&data);
             let mut triage = score_risk(&features);
@@ -1689,9 +1744,54 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "unknown".into());
+    // The rules of the user, matched against the file and what was taken out of it
+    if let Some(rules) = rules::LOADED.get() {
+        let found = rule_matches(rules, &data, document.as_ref());
+        if !found.is_empty() {
+            let document = document.get_or_insert_with(|| document::DocumentFeatures {
+                description: "Rule matches".to_string(),
+                ..document::DocumentFeatures::default()
+            });
+            for (matched, evidence) in found {
+                let id = format!("rule_{}", matched.rule);
+                let mut description = format!("The rule {} matches", matched.rule);
+                if !matched.tags.is_empty() {
+                    description += &format!(" ({})", matched.tags.join(", "));
+                }
+                if !matched.description.is_empty() {
+                    description += &format!(": {}", matched.description);
+                }
+                if !document.has(&id) && matched.weight > 0 {
+                    triage.score += matched.weight;
+                    triage.reasons.push(description.clone());
+                }
+                document.found(&id, &description, matched.weight, &evidence);
+            }
+            triage.reasons.sort();
+            triage.reasons.dedup();
+            triage.severity = severity_of(triage.score).to_string();
+        }
+    }
+    // The techniques that the indicators stand for
+    let mut techniques: BTreeSet<attack::Technique> = document
+        .iter()
+        .flat_map(|document| &document.indicators)
+        .flat_map(|indicator| indicator.attack.iter().cloned())
+        .collect();
+    let has_script = features.as_ref().is_some_and(|features| {
+        !features.scripts.is_empty()
+            || ["/JS", "/JavaScript"]
+                .iter()
+                .any(|name| features.pdfid_counts.get(*name).copied().unwrap_or(0) > 0)
+    });
+    if has_script {
+        techniques.extend(attack::technique("T1059.007"));
+    }
+    triage.attack = techniques.into_iter().collect();
+
     let ts = Utc::now().format("%Y%m%d_%H%M%SZ").to_string();
     let extracted_to = match &document {
-        Some(document) if document::KEEP_BYTES.load(std::sync::atomic::Ordering::Relaxed) => {
+        Some(document) if EXTRACT.load(std::sync::atomic::Ordering::Relaxed) => {
             extract(document, &out_dir.join(format!("{stem}_extracted_{ts}")))?
         }
         _ => None,
@@ -1715,6 +1815,39 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
     write_text_report(&txt_path, &report);
 
     Ok((report, json_path, txt_path))
+}
+
+/// Matches the rules against the file as it is and against what was taken out of it. With
+/// each match is where it was found.
+fn rule_matches(
+    rules: &[rules::Rule],
+    data: &[u8],
+    document: Option<&document::DocumentFeatures>,
+) -> Vec<(rules::Match, String)> {
+    let mut found = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut scan = |place: String, bytes: &[u8]| {
+        if bytes.is_empty() || !seen.insert(sha256_digest(bytes)) {
+            return;
+        }
+        for matched in rules::matches(rules, bytes) {
+            let evidence = format!("{place}: {}", matched.strings.join(", "));
+            found.push((matched, evidence.trim_end_matches([':', ' ']).to_string()));
+        }
+    };
+    scan("the file".to_string(), data);
+    if let Some(document) = document {
+        for embedded in &document.embedded {
+            scan(format!("embedded file {}", embedded.name), &embedded.bytes);
+        }
+        for module in &document.macros {
+            scan(format!("source of {}", module.name), &module.bytes);
+        }
+        for decoded in &document.decoded {
+            scan(format!("unpacked text ({})", decoded.chain), &decoded.bytes);
+        }
+    }
+    found
 }
 
 /// What is inside a PDF that is examined like a document of its own: the files that are
@@ -1933,6 +2066,7 @@ fn pdf_features(data: &[u8]) -> Features {
         attachments: found.attachments,
         scripts: found.scripts,
         script_texts: found.script_texts,
+        properties: found.properties,
     };
 
     features.exploit_signals = exploit_signal_summary(&features);
@@ -2009,7 +2143,23 @@ fn main() {
         std::process::exit(2);
     }
 
-    document::KEEP_BYTES.store(cli.extract, std::sync::atomic::Ordering::Relaxed);
+    if let Some(path) = &cli.rules {
+        match rules::load(Path::new(path)) {
+            Ok(loaded) => {
+                let _ = rules::LOADED.set(loaded);
+            }
+            Err(error) => {
+                eprintln!("error: the rules were not read: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
+    // What is taken out of a file is kept to be saved, or for the rules to be matched against
+    EXTRACT.store(cli.extract, std::sync::atomic::Ordering::Relaxed);
+    document::KEEP_BYTES.store(
+        cli.extract || cli.rules.is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let _ = crypt::GIVEN.set(cli.password.clone());
 
     if cli.timeout.is_some() {
@@ -2299,7 +2449,9 @@ mod tests {
 
         // The macros are saved when the bytes are kept
         document::KEEP_BYTES.store(true, std::sync::atomic::Ordering::Relaxed);
+        EXTRACT.store(true, std::sync::atomic::Ordering::Relaxed);
         let (report, _, _) = analyze_file(&file, &folder).unwrap();
+        EXTRACT.store(false, std::sync::atomic::Ordering::Relaxed);
         document::KEEP_BYTES.store(false, std::sync::atomic::Ordering::Relaxed);
         let extracted = PathBuf::from(report.extracted_to.unwrap());
         assert_eq!(

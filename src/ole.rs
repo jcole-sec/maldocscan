@@ -273,6 +273,75 @@ fn characters(data: &[u8], count: usize, has_flags: bool) -> String {
     }
 }
 
+/// The properties with the given numbers in a stream of properties, as [MS-OLEPS] has them.
+fn properties<'a>(stream: &[u8], names: &[(u32, &'a str)]) -> Vec<(&'a str, String)> {
+    let number = |at: usize| -> Option<usize> {
+        let bytes = stream.get(at..at.checked_add(4)?)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
+    };
+    let mut found = Vec::new();
+    let read = || -> Option<Vec<(usize, usize)>> {
+        // The first set of properties: where it is, and where each of its properties is
+        let set = number(44)?;
+        let count = number(set.checked_add(4)?)?.min(200);
+        (0..count)
+            .map(|at| {
+                let entry = set + 8 + at * 8;
+                Some((number(entry)?, set.checked_add(number(entry + 4)?)?))
+            })
+            .collect()
+    };
+    let Some(listed) = read() else {
+        return found;
+    };
+    let place = |id: usize| {
+        listed
+            .iter()
+            .find(|entry| entry.0 == id)
+            .map(|entry| entry.1)
+    };
+    // The code page in which the texts are written
+    let code_page = place(1)
+        .and_then(|at| number(at + 4))
+        .map_or(1252, |page| page & 0xffff);
+    for (id, name) in names {
+        let value = (|| {
+            let at = place(*id as usize)?;
+            match number(at)? & 0xffff {
+                // A text of one byte or more a character
+                30 => {
+                    let length = number(at + 4)?.min(4096);
+                    let bytes = stream.get(at + 8..(at + 8).checked_add(length)?)?;
+                    let bytes = bytes.split(|byte| *byte == 0).next()?;
+                    Some(match code_page {
+                        65001 => String::from_utf8_lossy(bytes).into_owned(),
+                        1200 => characters_wide(bytes),
+                        _ => characters(bytes, bytes.len(), false),
+                    })
+                }
+                // A text of two bytes a character
+                31 => {
+                    let length = number(at + 4)?.min(4096);
+                    let bytes = stream.get(at + 8..(at + 8).checked_add(length * 2)?)?;
+                    Some(characters_wide(bytes).trim_end_matches('\0').to_string())
+                }
+                // A time, in steps of 100 nanoseconds since 1601
+                64 => {
+                    let ticks = number(at + 4)? as u64 | (number(at + 8)? as u64) << 32;
+                    let seconds = (ticks / 10_000_000) as i64 - 11_644_473_600;
+                    let time = chrono::DateTime::from_timestamp(seconds, 0)?;
+                    (ticks > 0).then(|| time.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+                }
+                _ => None,
+            }
+        })();
+        if let Some(value) = value {
+            found.push((*name, value));
+        }
+    }
+    found
+}
+
 /// Text of two bytes a character.
 fn characters_wide(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes
@@ -743,6 +812,34 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
         ));
     }
     class(&mut features, "the file", &file.class);
+
+    // What the file says about itself, in its two streams of properties
+    for (stream, names) in [
+        (
+            "\u{5}SummaryInformation",
+            &[
+                (2, "title"),
+                (3, "subject"),
+                (4, "author"),
+                (7, "template"),
+                (8, "last_modified_by"),
+                (9, "revision"),
+                (12, "created"),
+                (13, "modified"),
+                (18, "application"),
+            ][..],
+        ),
+        (
+            "\u{5}DocumentSummaryInformation",
+            &[(14, "manager"), (15, "company")][..],
+        ),
+    ] {
+        if let Some(entry) = file.stream(stream) {
+            for (name, value) in properties(&file.read(entry, 1 << 20), names) {
+                features.property(name, &value);
+            }
+        }
+    }
 
     // An Outlook message often names the password of what is attached to it: the words of
     // its subject and its text are tried on the attachments
@@ -1493,5 +1590,78 @@ mod tests {
             ["scan.zip: the archive opens with Sesame42!"]
         );
         assert_eq!(ids(&examine(&message("Hello"))), ["encrypted_archive"]);
+    }
+
+    #[test]
+    fn the_properties_of_a_file_are_read() {
+        // A stream of properties with a code page, two texts and a time
+        let text = |value: &[u8]| {
+            let mut property = 30u32.to_le_bytes().to_vec();
+            let padded = value.len().div_ceil(4) * 4;
+            property.extend((value.len() as u32).to_le_bytes());
+            property.extend(value);
+            property.resize(8 + padded, 0);
+            property
+        };
+        let mut time = 64u32.to_le_bytes().to_vec();
+        // The second of January 2024, at 03:04:05
+        time.extend(((1_704_164_645u64 + 11_644_473_600) * 10_000_000).to_le_bytes());
+        let mut wide_text = 31u32.to_le_bytes().to_vec();
+        wide_text.extend(5u32.to_le_bytes());
+        wide_text.extend(wide("Some\0"));
+        let mut page = 2u32.to_le_bytes().to_vec();
+        page.extend(1252u32.to_le_bytes());
+        let values = [
+            (1u32, page),
+            (4, text(b"A. Writ\xe9r\0")),
+            (8, wide_text),
+            (12, time),
+            (18, text(b"Microsoft Office Word\0")),
+        ];
+        let mut set = Vec::new();
+        let mut data: Vec<u8> = Vec::new();
+        for (id, value) in &values {
+            set.extend(id.to_le_bytes());
+            set.extend((8 + values.len() as u32 * 8 + data.len() as u32).to_le_bytes());
+            data.extend(value);
+        }
+        let mut stream = vec![0xfe, 0xff, 0, 0];
+        stream.resize(24, 0);
+        stream.extend(1u32.to_le_bytes());
+        stream.extend([0u8; 16]);
+        stream.extend(48u32.to_le_bytes());
+        stream.extend((8 + set.len() as u32 + data.len() as u32).to_le_bytes());
+        stream.extend((values.len() as u32).to_le_bytes());
+        stream.extend(set);
+        stream.extend(data);
+
+        let features = examine(&ole(&[
+            ("\u{5}SummaryInformation", &stream),
+            ("WordDocument", &[0u8; 64]),
+        ]));
+        let said: Vec<(&str, &str)> = features
+            .properties
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("application", "Microsoft Office Word"),
+                ("author", "A. Writ\u{e9}r"),
+                ("created", "2024-01-02T03:04:05Z"),
+                ("last_modified_by", "Some"),
+            ]
+        );
+        // Cut short anywhere, the stream does no harm
+        for length in 0..stream.len() {
+            properties(
+                &stream[..length],
+                &[(4, "author"), (12, "created"), (8, "x")],
+            );
+        }
+        let mut broken = stream.clone();
+        broken[44..48].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(properties(&broken, &[(4, "author")]).is_empty());
     }
 }
