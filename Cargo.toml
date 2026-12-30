@@ -3,7 +3,7 @@ name = "maldocscan"
 version = "0.6.0"
 edition = "2021"
 description = "Fast static triage tool for malicious documents (PDF, RTF, Office, OneNote) that needs no other tools"
-license = "MIT"
+license = "MIT AND GPL-3.0-or-later"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

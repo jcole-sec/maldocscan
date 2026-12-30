@@ -1055,6 +1055,68 @@ fn what_is_kept_out_of_sight_is_brought_out() {
 }
 
 #[test]
+fn the_compiled_form_of_macros_is_listed_when_asked_for() {
+    let folder = folder("pcode");
+    // A project that Excel compiled, inside a workbook
+    let project =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/pcode_project.bin"))
+            .unwrap();
+    let workbook = folder.join("book.xlsm");
+    fs::write(
+        &workbook,
+        zip(&[
+            ("[Content_Types].xml", b"<Types/>".as_slice()),
+            ("xl/workbook.xml", b"<workbook/>".as_slice()),
+            ("xl/vbaProject.bin", project.as_slice()),
+        ]),
+    )
+    .unwrap();
+    let run = |name: &str, more: &[&str]| {
+        let reports = folder.join(name);
+        let output = analyzer()
+            .arg(&workbook)
+            .arg("-o")
+            .arg(&reports)
+            .args(more)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        json(&saved(&reports, ".json")[0])
+    };
+
+    // The source and the compiled form say the same: the compiled form is left out
+    let plain = run("plain", &[]);
+    let module = &plain["document"]["macros"][0];
+    assert!(module["source"].as_str().unwrap().contains("Sub Macro1()"));
+    assert!(module.get("pcode").is_none());
+    let ids: Vec<&str> = plain["document"]["indicators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|indicator| indicator["id"].as_str().unwrap())
+        .collect();
+    assert!(!ids.contains(&"vba_stomping"), "{ids:?}");
+
+    // It is listed and saved when it is asked for
+    let asked = run("asked", &["--pcode", "--extract"]);
+    let listing = asked["document"]["macros"][0]["pcode"].as_str().unwrap();
+    assert!(
+        listing.contains("Line #6:\n\tLd a \n\tLitStr 0x0003 \"abc\"\n\tConcat \n\tSt myFunc \n")
+    );
+    assert_eq!(asked["triage"]["score"], plain["triage"]["score"]);
+    let extracted = PathBuf::from(asked["extracted_to"].as_str().unwrap());
+    let index = fs::read_to_string(extracted.join("index.txt")).unwrap();
+    assert!(
+        index.contains("pcode_01_xl_vbaProject_bin__Module1.txt\tcompiled form of the macro"),
+        "{index}"
+    );
+    assert_eq!(
+        fs::read_to_string(extracted.join("pcode_01_xl_vbaProject_bin__Module1.txt")).unwrap(),
+        listing
+    );
+}
+
+#[test]
 fn rules_are_matched_and_techniques_are_named() {
     let folder = folder("rules");
     let script = folder.join("get.vbs");

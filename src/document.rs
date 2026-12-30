@@ -61,6 +61,10 @@ pub struct Macro {
     /// The whole source, if files are to be saved. It is not part of the report.
     #[serde(skip)]
     pub bytes: Vec<u8>,
+    /// The compiled form of the module (p-code), taken apart into its instructions: if it
+    /// does something that the source does not show, or if it was asked for.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pcode: String,
 }
 
 /// What was found in one document.

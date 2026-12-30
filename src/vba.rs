@@ -9,6 +9,9 @@ use crate::cfb;
 use crate::document::{DocumentFeatures, Macro};
 use regex::Regex;
 
+/// Whether the compiled form of every module is put into the report.
+pub static SHOW_PCODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The largest source of one module that is unpacked.
 const LARGEST_SOURCE: usize = 8 << 20;
 /// How many characters of the source of one module are put into the report.
@@ -150,6 +153,155 @@ fn listed(dir: &[u8]) -> Vec<Listed> {
     }
     modules.extend(module);
     modules
+}
+
+/// Whether an unpacked `dir` stream says that the project is one of 64-bit Office.
+fn is_64bit(dir: &[u8]) -> bool {
+    let mut at = 0;
+    while at + 6 <= dir.len() {
+        let id = u16::from_le_bytes([dir[at], dir[at + 1]]);
+        let size = match id {
+            0x0009 => 6,
+            _ => u32::from_le_bytes([dir[at + 2], dir[at + 3], dir[at + 4], dir[at + 5]]) as usize,
+        };
+        at += 6;
+        let Some(data) = dir.get(at..at.saturating_add(size)) else {
+            break;
+        };
+        if id == 0x0001 {
+            return data.first() == Some(&3);
+        }
+        at += size;
+    }
+    false
+}
+
+/// The compiled form of each module of a project, taken apart: the name of the module and
+/// what its instructions say. Empty if the compiled form of any module cannot be read to
+/// its end, or if there is none: then nothing can be said from it.
+fn compiled_modules(file: &cfb::File, storage: &str) -> Vec<(String, crate::pcode::Module)> {
+    let path = |name: &str| match storage.is_empty() {
+        true => name.to_string(),
+        false => format!("{storage}/{name}"),
+    };
+    let read = |name: &str| {
+        file.stream(&path(name))
+            .map(|entry| file.read(entry, LARGEST_SOURCE))
+    };
+    let (Some(project), Some(dir)) = (
+        read("_VBA_PROJECT"),
+        read("dir").and_then(|dir| decompress(&dir, LARGEST_SOURCE)),
+    ) else {
+        return Vec::new();
+    };
+    let names = crate::pcode::identifiers(&project);
+    let wide = is_64bit(&dir);
+    let mut modules = Vec::new();
+    for module in listed(&dir) {
+        let Some(stream) = read(&module.stream) else {
+            return Vec::new();
+        };
+        let taken = crate::pcode::disassemble(&stream, &project, &names, wide);
+        if !taken.complete {
+            return Vec::new();
+        }
+        modules.push((module.name, taken));
+    }
+    match modules
+        .iter()
+        .any(|(_, module)| module.lines.iter().any(|line| !line.is_empty()))
+    {
+        true => modules,
+        false => Vec::new(),
+    }
+}
+
+/// Whether a source does nothing: it has only empty lines, attributes, options and comments.
+fn has_no_statement(source: &str) -> bool {
+    source.lines().all(|line| {
+        let line = line.trim().to_ascii_lowercase();
+        line.is_empty()
+            || line.starts_with('\'')
+            || ["attribute ", "option ", "rem "]
+                .iter()
+                .any(|start| line.starts_with(start))
+    })
+}
+
+/// What the compiled form of a module has that its source does not: texts in quote marks,
+/// which are whole in the compiled form, and, if the source has no statement at all, the
+/// names that the instructions use. Names are not compared with a source that has
+/// statements: the place of a name in the list of the project changes with the version of
+/// Office, and a name that is read from the wrong place would be said to be missing.
+fn only_in_pcode(module: &crate::pcode::Module, source: &str) -> Vec<String> {
+    let source = source.to_ascii_lowercase();
+    let is_word = |byte: Option<&u8>| {
+        byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte >= 0x80)
+    };
+    let has_word = |word: &str| {
+        let word = word.to_ascii_lowercase();
+        source.match_indices(&word).any(|(at, _)| {
+            !is_word(
+                at.checked_sub(1)
+                    .and_then(|before| source.as_bytes().get(before)),
+            ) && !is_word(source.as_bytes().get(at + word.len()))
+        })
+    };
+    let mut missing = Vec::new();
+    // A source with nothing in it, and a compiled form that calls procedures or makes
+    // objects: the source was emptied. The names say what is called
+    let does = |instruction: &String| {
+        [
+            "ArgsCall",
+            "ArgsMemCall",
+            "ArgsLd",
+            "ArgsMemLd",
+            "New",
+            "FuncDefn",
+        ]
+        .iter()
+        .any(|start| instruction.starts_with(start))
+    };
+    if has_no_statement(&source)
+        && module
+            .lines
+            .iter()
+            .flatten()
+            .filter(|line| does(line))
+            .count()
+            >= 2
+    {
+        for name in &module.names {
+            let is_name = name
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_alphabetic() || first == '_')
+                && !name.starts_with("id_");
+            if is_name && !has_word(name) {
+                missing.push(name.clone());
+            }
+        }
+    }
+    // A name that only a macro that does harm needs, and that an instruction uses: such a
+    // name is not read from the wrong place by chance
+    for name in &module.names {
+        let known = COMPILED_WORDS
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case(name));
+        if known && !has_word(name) && !missing.contains(name) {
+            missing.push(name.clone());
+        }
+    }
+    for text in &module.texts {
+        let written = text.replace('"', "\"\"").to_ascii_lowercase();
+        if text.trim().len() >= 3 && !source.contains(&written) {
+            let shown = format!("\"{}\"", text.chars().take(60).collect::<String>());
+            if !missing.contains(&shown) {
+                missing.push(shown);
+            }
+        }
+    }
+    missing
 }
 
 /// The modules of the VBA project in the storage `storage`: the name and the source of each.
@@ -344,6 +496,16 @@ const SEARCHED: &[(&str, &str, i64, &str)] = &[
     ),
 ];
 
+fn patterns() -> &'static Vec<Regex> {
+    static PATTERNS: std::sync::OnceLock<Vec<Regex>> = std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| {
+        SEARCHED
+            .iter()
+            .map(|searched| Regex::new(searched.3).expect("a fixed pattern"))
+            .collect()
+    })
+}
+
 /// Reads the VBA project in the storage `storage` and notes what its macros do. `within`
 /// says where the project is, for the report.
 pub fn examine(features: &mut DocumentFeatures, within: &str, file: &cfb::File, storage: &str) {
@@ -366,8 +528,69 @@ pub fn examine(features: &mut DocumentFeatures, within: &str, file: &cfb::File, 
         .map(|(_, source)| source.as_str())
         .collect::<Vec<_>>()
         .join("\n");
+    // The compiled form is taken apart where it can be. Then what its instructions use is
+    // compared with the source of each module, which is exact. Where it cannot be read, the
+    // words in it are compared, which also finds names that were only deleted
+    let taken = compiled_modules(file, storage);
+    let mut differing: Vec<(String, Vec<String>)> = Vec::new();
+    for (name, module) in &taken {
+        let source = found
+            .iter()
+            .find(|(known, _)| known == name)
+            .map_or("", |(_, source)| source.as_str());
+        let missing = only_in_pcode(module, source);
+        if !missing.is_empty() {
+            differing.push((name.clone(), missing));
+        }
+    }
     let compiled = compiled(file, storage);
-    let stomped = only_compiled(&compiled, &sources);
+    let stomped = match taken.is_empty() {
+        true => only_compiled(&compiled, &sources),
+        false => Vec::new(),
+    };
+    if !differing.is_empty() {
+        let description = "The compiled form of the macros, which is what Office runs, has texts and calls that their source does not have: the source was replaced, changed or emptied to mislead (VBA stomping)";
+        for (name, missing) in &differing {
+            let shown: Vec<&str> = missing.iter().take(8).map(String::as_str).collect();
+            features.found(
+                "vba_stomping",
+                description,
+                7,
+                &placed(format!(
+                    "{name}: only in the compiled form: {}",
+                    shown.join(", ")
+                )),
+            );
+        }
+        features.search(&compiled);
+        // What the compiled form does is searched like a source: the lines that name a
+        // procedure, the names that are used and the texts
+        for (name, module) in &taken {
+            let mut shown = String::new();
+            for instruction in module.lines.iter().flatten() {
+                if let Some(procedure) = instruction.strip_prefix("FuncDefn (") {
+                    shown += procedure.strip_suffix(')').unwrap_or(procedure);
+                    shown.push('\n');
+                }
+            }
+            shown += &module.names.join(" ");
+            shown.push('\n');
+            shown += &module.texts.join("\n");
+            for (searched, pattern) in SEARCHED.iter().zip(patterns()) {
+                for captured in pattern.captures_iter(&shown) {
+                    let what = captured.get(1).map_or("", |group| group.as_str());
+                    features.found(
+                        searched.0,
+                        searched.1,
+                        searched.2,
+                        &format!("{name} (compiled form): {what}"),
+                    );
+                }
+            }
+            features.text.push_str(&shown);
+            features.text.push('\n');
+        }
+    }
     if !stomped.is_empty() {
         features.found(
             "vba_stomping",
@@ -378,6 +601,7 @@ pub fn examine(features: &mut DocumentFeatures, within: &str, file: &cfb::File, 
         // What the source does not show: the URLs in the compiled form
         features.search(&compiled);
     }
+    let stomped_or_differing = !stomped.is_empty() || !differing.is_empty();
     if found.is_empty() {
         features.found("vba_macros", "The file holds VBA macros", 5, storage);
         features.analysis_notes.push(placed(
@@ -385,7 +609,7 @@ pub fn examine(features: &mut DocumentFeatures, within: &str, file: &cfb::File, 
         ));
         return;
     }
-    if found.iter().all(|(_, source)| is_empty(source)) && stomped.is_empty() {
+    if found.iter().all(|(_, source)| is_empty(source)) && !stomped_or_differing {
         features.found(
             "empty_vba_project",
             "The file has a VBA project without a line of macro in it",
@@ -395,19 +619,30 @@ pub fn examine(features: &mut DocumentFeatures, within: &str, file: &cfb::File, 
         return;
     }
     features.found("vba_macros", "The file holds VBA macros", 5, storage);
-    let patterns: Vec<Regex> = SEARCHED
-        .iter()
-        .map(|searched| Regex::new(searched.3).expect("a fixed pattern"))
-        .collect();
+    let patterns = patterns();
     let hidden = Regex::new(r"(?i)\b(?:chrw?|chrb)\$?[ \t]*\(").expect("a fixed pattern");
     let reversed = Regex::new(r"(?i)\b(strreverse|callbyname)\b").expect("a fixed pattern");
     let packed = Regex::new(r"[A-Za-z0-9+/=]{300,}").expect("a fixed pattern");
 
     for (name, source) in found {
-        if is_empty(&source) {
+        let listing = taken
+            .iter()
+            .find(|(known, _)| *known == name)
+            .filter(|_| {
+                !differing.is_empty() || SHOW_PCODE.load(std::sync::atomic::Ordering::Relaxed)
+            })
+            .map(|(_, module)| {
+                module
+                    .listing()
+                    .chars()
+                    .take(MOST_SOURCE_REPORTED)
+                    .collect::<String>()
+            })
+            .unwrap_or_default();
+        if is_empty(&source) && listing.is_empty() {
             continue;
         }
-        for (searched, pattern) in SEARCHED.iter().zip(&patterns) {
+        for (searched, pattern) in SEARCHED.iter().zip(patterns) {
             for captured in pattern.captures_iter(&source) {
                 let what = captured.get(1).map_or("", |group| group.as_str());
                 let what = what.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -458,6 +693,7 @@ pub fn examine(features: &mut DocumentFeatures, within: &str, file: &cfb::File, 
                 true => bytes,
                 false => Vec::new(),
             },
+            pcode: listing,
         });
     }
 }
@@ -666,6 +902,119 @@ End Sub
         // Words inside other words are not taken for them
         let harmless = "Attribute VB_Name = \"M\"\r\nSub Reshell()\r\n  x = Shell32Count + AutoOpenCount\r\n  ' cmdline for output\r\nEnd Sub\r\n";
         assert_eq!(ids(&examined(&[("M", harmless)])), ["macro_writes_file"]);
+    }
+
+    /// A project that Excel compiled, from the test files of Apache POI, and the same project
+    /// with another source put in the place of the source of `Module1`.
+    const COMPILED: &[u8] = include_bytes!("../tests/data/pcode_project.bin");
+
+    fn with_source(source: &str) -> Vec<u8> {
+        let file = cfb::File::open(COMPILED).unwrap();
+        let mut streams: Vec<(String, Vec<u8>)> = file
+            .entries
+            .iter()
+            .filter(|entry| entry.is_stream)
+            .map(|entry| (entry.path.clone(), file.read(entry, 1 << 20)))
+            .collect();
+        let dir = decompress(
+            &streams
+                .iter()
+                .find(|(path, _)| path == "VBA/dir")
+                .unwrap()
+                .1,
+            1 << 20,
+        )
+        .unwrap();
+        let module = listed(&dir)
+            .into_iter()
+            .find(|module| module.name == "Module1")
+            .unwrap();
+        let stream = &mut streams
+            .iter_mut()
+            .find(|(path, _)| *path == "VBA/Module1")
+            .unwrap()
+            .1;
+        stream.truncate(module.offset);
+        stream.extend(compress(source.as_bytes()));
+        let streams: Vec<(&str, &[u8])> = streams
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        crate::cfb::samples::ole(&streams)
+    }
+
+    fn examined_file(data: &[u8]) -> DocumentFeatures {
+        let file = cfb::File::open(data).unwrap();
+        let mut features = DocumentFeatures::default();
+        examine(&mut features, "", &file, "VBA");
+        features
+    }
+
+    #[test]
+    fn the_compiled_form_is_compared_with_the_source() {
+        // As Excel wrote it: the two forms say the same
+        let features = examined_file(COMPILED);
+        assert_eq!(ids(&features), ["vba_macros"]);
+        assert!(features.macros.iter().all(|module| module.pcode.is_empty()));
+
+        // The same source written again: nothing is found
+        let source = features.macros[0].source.clone();
+        assert!(source.contains("myFunc2 = a & \"abc2\""));
+        assert_eq!(ids(&examined_file(&with_source(&source))), ["vba_macros"]);
+
+        // Another source that looks harmless: the texts of the compiled form are not in it
+        let other = "Attribute VB_Name = \"Module1\"\r\nSub Macro1()\r\n  x = 1\r\nEnd Sub\r\n";
+        let features = examined_file(&with_source(other));
+        assert_eq!(ids(&features), ["vba_stomping", "vba_macros"]);
+        assert_eq!(features.indicators[0].weight, 7);
+        assert_eq!(
+            features.indicators[0].evidence,
+            ["Module1: only in the compiled form: \"abc\", \"abc2\""]
+        );
+        // What runs is in the report and is searched
+        let listing = &features.macros[0].pcode;
+        assert!(listing.starts_with("Line #0:\n\tFuncDefn (Sub Macro1())\nLine #1:\n\tLitStr 0x0001 \"w\"\n\tLd ActiveCell \n\tMemSt FormulaR1C1 \n"));
+        assert!(listing.contains("\tFuncDefn (Function myFunc2(a As String))\n"));
+        assert!(features.text.contains("Function myFunc2(a As String)"));
+        assert!(features.text.contains("abc2"));
+
+        // A source that was emptied: the names that the instructions use are given
+        let emptied = "Attribute VB_Name = \"Module1\"\r\n";
+        let features = examined_file(&with_source(emptied));
+        assert_eq!(ids(&features), ["vba_stomping", "vba_macros"]);
+        let evidence = &features.indicators[0].evidence[0];
+        assert!(
+            evidence.contains("ActiveCell") && evidence.contains("myFunc2"),
+            "{evidence}"
+        );
+        assert_eq!(features.macros.len(), 1);
+        assert!(features.macros[0].source.trim().ends_with("\"Module1\""));
+
+        // Bytes that are cut off or changed do no harm
+        for length in (0..COMPILED.len()).step_by(97) {
+            if let Some(file) = cfb::File::open(&COMPILED[..length]) {
+                examine(&mut DocumentFeatures::default(), "", &file, "VBA");
+            }
+        }
+        let mut changed = COMPILED.to_vec();
+        for at in (0..changed.len()).step_by(7) {
+            let before = changed[at];
+            changed[at] = before.wrapping_mul(31).wrapping_add(at as u8);
+            if let Some(file) = cfb::File::open(&changed) {
+                examine(&mut DocumentFeatures::default(), "", &file, "VBA");
+            }
+            if at % 3 != 0 {
+                changed[at] = before;
+            }
+        }
+    }
+
+    #[test]
+    fn the_kind_of_office_is_read() {
+        assert!(!is_64bit(&[1, 0, 4, 0, 0, 0, 1, 0, 0, 0]));
+        assert!(is_64bit(&[1, 0, 4, 0, 0, 0, 3, 0, 0, 0]));
+        assert!(!is_64bit(&[1, 0, 0xff, 0xff, 0xff, 0xff, 3]));
+        assert!(!is_64bit(&[]));
     }
 
     /// A project file whose compiled form has the given bytes in its list of names.
