@@ -446,7 +446,7 @@ pub fn groups(files: &[(String, Vec<Fingerprint>)]) -> Vec<Group> {
     }
 
     let mut groups: BTreeMap<usize, Group> = BTreeMap::new();
-    for number in 0..files.len() {
+    for (number, (name, _)) in files.iter().enumerate() {
         let set = sets.of(number);
         groups
             .entry(set)
@@ -455,7 +455,7 @@ pub fn groups(files: &[(String, Vec<Fingerprint>)]) -> Vec<Group> {
                 shared: Vec::new(),
             })
             .files
-            .push(files[number].0.clone());
+            .push(name.clone());
     }
     for (member, what) in shared {
         let set = sets.of(member);

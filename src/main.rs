@@ -18,6 +18,7 @@ mod cfb;
 mod crypt;
 mod decode;
 mod document;
+mod emulate;
 mod filters;
 mod fold;
 mod html;

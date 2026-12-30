@@ -20,6 +20,12 @@ const MOST_SEARCHED: usize = 8 << 20;
 const LONG: usize = 8;
 /// The text at the start of every Windows program.
 const PROGRAM_TEXT: &[u8] = b"This program cannot be run in DOS mode";
+/// How many steps the shellcode machine may take from one start.
+const MOST_STEPS: u64 = 2_000_000;
+/// How many starts are tried, the most telling first.
+const MOST_STARTS: usize = 6;
+/// How many of the calls of Windows functions are put in the evidence.
+const SHOWN_CALLS: usize = 12;
 
 /// The patterns: what each is, and its bytes. The byte `0x58` in a pattern with `pop` stands
 /// for each of the eight registers.
@@ -381,6 +387,92 @@ pub fn xored(data: &[u8], key: u8) -> Vec<u8> {
 
 /// Notes what the bytes show: shellcode, or a program that is hidden with a key. `place`
 /// says where the bytes are. `true` if something was noted.
+/// What running the shellcode showed, if it did anything that is worth reporting: the calls
+/// of Windows functions and the texts among their arguments, with the key under which the
+/// code was read. `None` if nothing ran far enough to call a function or find the libraries.
+pub struct Ran {
+    pub key: u8,
+    pub calls: Vec<String>,
+    pub texts: Vec<String>,
+    pub found_libraries: bool,
+    pub steps: u64,
+    /// How many instructions ran from bytes that the code wrote itself: a decoder stub.
+    pub decoded_itself: bool,
+    /// The bytes as they are after the run, so that what a decoder stub laid bare is read.
+    pub image: Vec<u8>,
+}
+
+/// Runs the bytes as shellcode from the places that the patterns mark, under the key of each,
+/// and keeps the run that did the most. A run counts only if it called a Windows function or
+/// looked for the libraries: that tells shellcode from bytes that merely start like it.
+pub fn emulated(data: &[u8], hits: &[Hit]) -> Option<Ran> {
+    let mut starts: Vec<(usize, u8)> = Vec::new();
+    for hit in hits {
+        if !starts
+            .iter()
+            .any(|(at, key)| *at == hit.at && *key == hit.key)
+        {
+            starts.push((hit.at, hit.key));
+        }
+    }
+    // The very start under each key that a pattern was found with, in case the marks are
+    // inside a decoder that is entered from the top
+    let mut keys: Vec<u8> = hits.iter().map(|hit| hit.key).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    for key in keys {
+        if !starts.iter().any(|(at, other)| *at == 0 && *other == key) {
+            starts.push((0, key));
+        }
+    }
+    starts.truncate(MOST_STARTS);
+
+    let mut best: Option<Ran> = None;
+    for (at, key) in starts {
+        let plain = match key {
+            0 => data.to_vec(),
+            key => xored(data, key),
+        };
+        let run = crate::emulate::run(&plain, at, MOST_STEPS);
+        let found =
+            run.read_libraries || run.read_names || !run.calls.is_empty() || run.image_writes >= 16;
+        if !found {
+            continue;
+        }
+        let ran = Ran {
+            key,
+            calls: run.calls,
+            texts: run.texts,
+            found_libraries: run.read_libraries || run.read_names,
+            steps: run.steps,
+            decoded_itself: run.image_writes >= 16 || run.ran_written > 0,
+            image: run.image,
+        };
+        // The run that called the most functions says the most; among equal ones, the one
+        // that read as it is
+        let better = match &best {
+            None => true,
+            Some(best) => {
+                (
+                    ran.calls.len(),
+                    ran.found_libraries,
+                    ran.decoded_itself,
+                    best.key != 0,
+                ) > (
+                    best.calls.len(),
+                    best.found_libraries,
+                    best.decoded_itself,
+                    ran.key != 0,
+                )
+            }
+        };
+        if better {
+            best = Some(ran);
+        }
+    }
+    best
+}
+
 pub fn note(features: &mut DocumentFeatures, place: &str, bytes: &[u8]) -> bool {
     let mut noted = false;
     let hits = scan(bytes);
@@ -407,6 +499,38 @@ pub fn note(features: &mut DocumentFeatures, place: &str, bytes: &[u8]) -> bool 
             &format!("{place}: {}", shown.join(", ")),
         );
         noted = true;
+
+        // The shellcode is run in a machine of its own to see what it does
+        if let Some(ran) = emulated(bytes, &hits) {
+            let under = match ran.key {
+                0 => String::new(),
+                key => format!(" (read under XOR key 0x{key:02x})"),
+            };
+            if !ran.calls.is_empty() {
+                let shown: Vec<String> = ran.calls.iter().take(SHOWN_CALLS).cloned().collect();
+                features.found(
+                    "shellcode_behavior",
+                    "Running the shellcode in a machine of its own showed what it does: it calls these functions of Windows",
+                    7,
+                    &format!("{place}{under}: {}", shown.join("; ")),
+                );
+            } else if ran.found_libraries {
+                features.found(
+                    "shellcode_behavior",
+                    "Running the shellcode in a machine of its own showed that it looks for the libraries of Windows to find functions by the sums of their names",
+                    4,
+                    &format!("{place}{under}: looked for the loaded libraries over {} steps", ran.steps),
+                );
+            }
+            // The texts the code used (addresses, commands, file names) are searched for URLs
+            for text in &ran.texts {
+                features.search(text.as_bytes());
+            }
+            // What a decoder stub laid bare in the bytes themselves is searched too
+            if ran.decoded_itself {
+                features.search(&ran.image);
+            }
+        }
     }
     if let Some(key) = hidden_program(bytes) {
         features.found(
@@ -595,5 +719,79 @@ mod tests {
         assert_eq!(from_program_start(&program[0x40..]), None);
         // A header that is cut off before the newer header counts if that would be in reach
         assert!(from_program_start(&program[..0x7c]).is_some());
+    }
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len() / 2)
+            .map(|at| u8::from_str_radix(&text[at * 2..at * 2 + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Shellcode that walks the process environment block to kernel32, reads the export table
+    /// and calls WinExec("calc.exe", 1) by the ordinal of WinExec. Assembled with keystone.
+    const CALLS_WINEXEC: &str = "648b1d300000008b5b0c8b5b148b1b8b1b8b5b108b433c01d88b407801d88b781c01df8b875c01000001d889c56a00682e6578656863616c6389e16a0151ffd56a00ffd5c3";
+
+    /// A GetEIP (call, pop) stub that decodes a trailing blob in place with a one-byte XOR
+    /// key, laying bare the address "http://evil.example.test/x.bin".
+    const DECODER: &str = "e8000000005e83c610b91f00000080365546e2fac33d2121256f7a7a30233c397b302d34382539307b213026217a2d7b373c3b55";
+
+    #[test]
+    fn running_the_shellcode_shows_the_functions_it_calls() {
+        let code = hex(CALLS_WINEXEC);
+        let ran = emulated(&code, &scan(&code)).expect("it calls a function");
+        assert_eq!(ran.key, 0);
+        assert!(ran.found_libraries);
+        assert!(
+            ran.calls
+                .iter()
+                .any(|call| call == "WinExec(\"calc.exe\", 1)"),
+            "{:?}",
+            ran.calls
+        );
+        assert!(ran.texts.iter().any(|text| text == "calc.exe"));
+
+        let mut features = DocumentFeatures::default();
+        assert!(note(&mut features, "object 1", &code));
+        let behavior = features
+            .indicators
+            .iter()
+            .find(|indicator| indicator.id == "shellcode_behavior")
+            .expect("the behaviour is noted");
+        assert_eq!(behavior.weight, 7);
+        assert!(
+            behavior.evidence[0].contains("WinExec(\"calc.exe\", 1)"),
+            "{:?}",
+            behavior.evidence
+        );
+        assert!(features.text.contains("calc.exe"));
+    }
+
+    #[test]
+    fn a_decoder_stub_is_run_and_what_it_lays_bare_is_read() {
+        let code = hex(DECODER);
+        let ran = emulated(&code, &scan(&code)).expect("the stub runs");
+        assert!(ran.decoded_itself);
+        let bare = String::from_utf8_lossy(&ran.image);
+        assert!(bare.contains("http://evil.example.test/x.bin"), "{bare:?}");
+
+        let mut features = DocumentFeatures::default();
+        assert!(note(&mut features, "the data after the end", &code));
+        assert!(features.has("shellcode"));
+        // The decoded address is in the text that URLs are searched in
+        assert!(features.text.contains("http://evil.example.test/x.bin"));
+    }
+
+    #[test]
+    fn bytes_that_only_start_like_shellcode_do_not_run_into_a_behavior() {
+        // A GetEIP pattern followed by bytes that do nothing of note: it is still flagged as
+        // shellcode, but running it finds no function and no library
+        let mut code = vec![0xe8, 0, 0, 0, 0, 0x5e];
+        code.extend([0x90; 8]);
+        code.push(0xc3);
+        let ran = emulated(&code, &scan(&code));
+        assert!(ran.is_none(), "nothing worth reporting should run");
+        let mut features = DocumentFeatures::default();
+        note(&mut features, "object 1", &code);
+        assert!(features.has("shellcode"));
+        assert!(!features.has("shellcode_behavior"));
     }
 }
