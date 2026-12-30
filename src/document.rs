@@ -235,6 +235,7 @@ impl DocumentFeatures {
             "unknown" => {
                 crate::shellcode::note(self, name, bytes);
             }
+            "picture" => crate::qr::note_picture(self, name, bytes),
             _ => {}
         }
         self.embedded.push(Embedded {

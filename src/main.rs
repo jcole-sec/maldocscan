@@ -32,6 +32,7 @@ mod onenote;
 mod ooxml;
 mod pcode;
 mod pdfcrypt;
+mod qr;
 mod rtf;
 mod rules;
 mod script;
@@ -181,6 +182,9 @@ struct Features {
     /// Text that a script takes from elsewhere in the file. It is reported under `document`.
     #[serde(skip)]
     script_texts: Vec<(String, String)>,
+    /// What the QR codes in the pictures of the file say. It is reported under `document`.
+    #[serde(skip)]
+    qr_codes: Vec<(i64, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1990,12 +1994,25 @@ fn rule_matches(
 /// What is inside a PDF that is examined like a document of its own: the files that are
 /// embedded in it, and its JavaScript. `None` if it has neither.
 fn pdf_contents(features: &Features, depth: usize) -> Option<document::DocumentFeatures> {
-    if features.attachments.is_empty() && features.scripts.is_empty() {
+    if features.attachments.is_empty()
+        && features.scripts.is_empty()
+        && features.qr_codes.is_empty()
+    {
         return None;
     }
     let mut document = ole::pdf_attachments(&features.attachments, depth);
     if !features.scripts.is_empty() {
         document.description = "JavaScript and files inside the PDF".to_string();
+    }
+    if features.attachments.is_empty() && features.scripts.is_empty() {
+        document.description = "QR codes in the pictures of the PDF".to_string();
+    }
+    for (number, content) in &features.qr_codes {
+        qr::note(
+            &mut document,
+            &format!("picture in object {number}"),
+            std::slice::from_ref(content),
+        );
     }
     for (number, source) in &features.scripts {
         let name = format!("JavaScript in object {number}");
@@ -2211,6 +2228,7 @@ fn pdf_features(data: &[u8]) -> Features {
         analysis_notes,
         click_targets: found.click_targets,
         attachments: found.attachments,
+        qr_codes: found.qr_codes,
         scripts: found.scripts,
         script_texts: found.script_texts,
         properties: found.properties,

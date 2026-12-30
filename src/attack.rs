@@ -32,6 +32,7 @@ const NAMES: &[(&str, &str)] = &[
     ("T1112", "Modify Registry"),
     ("T1187", "Forced Authentication"),
     ("T1203", "Exploitation for Client Execution"),
+    ("T1204.001", "Malicious Link"),
     ("T1204.002", "Malicious File"),
     ("T1204.004", "Malicious Copy and Paste"),
     ("T1218.005", "Mshta"),
@@ -46,6 +47,7 @@ const NAMES: &[(&str, &str)] = &[
     ("T1564.003", "Hidden Window"),
     ("T1564.007", "VBA Stomping"),
     ("T1566.001", "Spearphishing Attachment"),
+    ("T1566.002", "Spearphishing Link"),
     ("T1598.002", "Spearphishing Attachment"),
     ("T1684.002", "Email Spoofing"),
 ];
@@ -107,6 +109,7 @@ const OF: &[(&str, &[&str])] = &[
     ("pdf_script_takes_text", &["T1059.007", "T1027"]),
     ("ppt_runs_macro", &["T1059.005"]),
     ("ppt_runs_program", &["T1204.002"]),
+    ("qr_code_url", &["T1566.002", "T1204.001"]),
     ("remote_template", &["T1221"]),
     ("ribbon_auto_start", &["T1204.002"]),
     ("risky_attachment", &["T1566.001"]),

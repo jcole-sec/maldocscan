@@ -1214,6 +1214,58 @@ fn files_of_a_folder_that_are_alike_are_grouped() {
 }
 
 #[test]
+fn a_qr_code_in_a_picture_of_a_pdf_is_read() {
+    let folder = folder("qr");
+    let picture =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/qr_code.jpg")).unwrap();
+    let digits: String = picture.iter().map(|byte| format!("{byte:02x}")).collect();
+    let stream = format!(
+        "<< /Type /XObject /Subtype /Image /Width 148 /Height 148 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/ASCIIHexDecode /DCTDecode] /Length {} >>\nstream\n{digits}>\nendstream",
+        digits.len() + 1
+    );
+    let file = folder.join("notice.pdf");
+    fs::write(
+        &file,
+        pdf(&[
+            (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+            (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+            (3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Q 4 0 R >> >> >>"),
+            (4, &stream),
+        ]),
+    )
+    .unwrap();
+    let reports = folder.join("reports");
+    let output = analyzer()
+        .arg(&file)
+        .arg("-o")
+        .arg(&reports)
+        .arg("--iocs")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let report = json(&saved(&reports, ".json")[0]);
+    let address = "https://login.example.test/verify?id=7391";
+    let indicator = &report["document"]["indicators"][0];
+    assert_eq!(indicator["id"], "qr_code_url");
+    assert_eq!(
+        indicator["evidence"],
+        serde_json::json!([format!("picture in object 4: {address}")])
+    );
+    assert_eq!(
+        indicator["attack"],
+        serde_json::json!([
+            {"id": "T1566.002", "name": "Spearphishing Link"},
+            {"id": "T1204.001", "name": "Malicious Link"}
+        ])
+    );
+    // The address is among the URLs of the file, though it is nowhere in it as text
+    assert_eq!(report["document"]["urls"], serde_json::json!([address]));
+    assert!(report["triage"]["score"].as_i64().unwrap() >= 2);
+    let listed = fs::read_to_string(&saved(&reports, ".csv")[0]).unwrap();
+    assert!(listed.contains(&format!(",url,{address},")), "{listed}");
+}
+
+#[test]
 fn rules_are_matched_and_techniques_are_named() {
     let folder = folder("rules");
     let script = folder.join("get.vbs");

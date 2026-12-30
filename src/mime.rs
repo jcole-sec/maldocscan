@@ -527,7 +527,9 @@ fn read(
         return;
     }
     if file_kind == "picture" && !is_attached {
-        return; // the pictures of the text
+        // The pictures of the text are not listed, but a QR code in one is read
+        crate::qr::note_picture(features, &shown, &bytes);
+        return;
     }
 
     features.embed(&shown, &bytes);
@@ -1113,5 +1115,37 @@ mod tests {
         ));
         assert_eq!(features.description, "MHTML document");
         assert_eq!(ids(&features), Vec::<&str>::new());
+    }
+    #[test]
+    fn a_qr_code_in_a_picture_of_the_text_or_in_an_attached_picture_is_read() {
+        use crate::qr::samples::{ADDRESS, JPEG, PNG};
+        let part = |kind: &str, how: &str, name: &str, bytes: &[u8]| {
+            format!(
+                "--outer\r\nContent-Type: {kind}; name=\"{name}\"\r\nContent-Disposition: {how}; filename=\"{name}\"\r\nContent-ID: <{name}>\r\nContent-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+                to_base64(bytes)
+            )
+        };
+        // In the text of the message, where the reader sees it at once
+        let features = examine(&message(&part("image/jpeg", "inline", "code.jpg", JPEG)));
+        let found = features
+            .indicators
+            .iter()
+            .find(|indicator| indicator.id == "qr_code_url")
+            .expect("the code is read");
+        assert_eq!(found.evidence, [format!("code.jpg: {ADDRESS}")]);
+        assert!(features.text.contains(ADDRESS));
+        assert!(features.embedded.is_empty());
+        // As an attachment
+        let features = examine(&message(&part("image/png", "attachment", "scan.png", PNG)));
+        assert!(features.has("qr_code_url"));
+        assert_eq!(features.embedded.len(), 1);
+        // A picture without a code
+        let plain = examine(&message(&part(
+            "image/png",
+            "inline",
+            "logo.png",
+            b"\x89PNG\r\n\x1a\n",
+        )));
+        assert!(!plain.has("qr_code_url") && !plain.has("qr_code"));
     }
 }

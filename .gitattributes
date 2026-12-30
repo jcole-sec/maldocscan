@@ -1,3 +1,6 @@
 tests/data/*.pdf binary
 tests/data/*.zip binary
 tests/data/*.bin binary
+tests/data/*.png binary
+tests/data/*.jpg binary
+tests/data/*.gif binary

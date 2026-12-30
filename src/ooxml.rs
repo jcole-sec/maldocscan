@@ -12,6 +12,9 @@ use regex::Regex;
 use std::sync::OnceLock;
 
 /// The most bytes that one part may have.
+/// The most pictures of one file in which QR codes are looked for, and the largest of them.
+const MOST_PICTURES: usize = 40;
+const LARGEST_PICTURE: usize = 8 << 20;
 const LARGEST_PART: usize = 32 << 20;
 /// The most bytes of all parts that are read together.
 const LARGEST_TOTAL: usize = 128 << 20;
@@ -377,6 +380,7 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
         std::collections::HashMap::new();
     // The cells of the sheets of a workbook, to work out what its macros build
     let mut book = crate::cells::Book::default();
+    let mut pictures = 0;
     for entry in &entries {
         let name = entry.name.as_str();
         let lower = name.to_ascii_lowercase();
@@ -404,7 +408,16 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
                 "rtf" | "htm" | "html" | "mht" | "exe" | "dll" | "js" | "vbs" | "hta"
             )
         {
-            continue; // pictures, fonts and the like
+            // Pictures, fonts and the like are not read, but a QR code in a picture is
+            let is_picture = matches!(ending, "png" | "jpg" | "jpeg" | "gif" | "bmp");
+            if is_picture && pictures < MOST_PICTURES && read_total < LARGEST_TOTAL {
+                if let Ok(bytes) = zip::read(data, entry, LARGEST_PICTURE) {
+                    pictures += 1;
+                    read_total += bytes.len();
+                    crate::qr::note_picture(&mut features, name, &bytes);
+                }
+            }
+            continue;
         }
         if read_total >= LARGEST_TOTAL {
             features
@@ -1167,5 +1180,26 @@ mod tests {
         );
         // They are no indicators
         assert_eq!(ids(&features), Vec::<&str>::new());
+    }
+    #[test]
+    fn a_qr_code_in_a_picture_of_the_document_is_read() {
+        use crate::qr::samples::{ADDRESS, GIF, PNG};
+        let features = examine(&word(
+            "<w:p><w:r><w:t>Scan the code to see the document</w:t></w:r></w:p>",
+            &[
+                ("word/media/image1.png", PNG),
+                ("word/media/image2.gif", GIF),
+                ("word/media/image3.png", b"\x89PNG and nothing more"),
+                ("word/fonts/font1.odttf", PNG),
+            ],
+        ));
+        assert_eq!(ids(&features), ["qr_code_url", "qr_code"]);
+        assert_eq!(
+            features.indicators[0].evidence,
+            [format!("word/media/image1.png: {ADDRESS}")]
+        );
+        assert!(features.text.contains(ADDRESS));
+        // The pictures are not listed as embedded files
+        assert!(features.embedded.is_empty());
     }
 }
