@@ -531,6 +531,25 @@ fn constants(
 
     let mut telling: Vec<String> = Vec::new();
     let mut plain: Vec<String> = Vec::new();
+    // The name of the command that runs a text, put together so that it is not in the script
+    static RUNS: OnceLock<Regex> = OnceLock::new();
+    let runs = pattern(&RUNS, r"(?i)\b(iex|invoke-expression)\b");
+    let spelled = results.iter().find(|result| {
+        let word = result.trim();
+        word.eq_ignore_ascii_case("iex") || word.eq_ignore_ascii_case("invoke-expression")
+    });
+    if let (Some(word), false) = (spelled, runs.is_match(&seen)) {
+        features.found(
+            "script_obfuscation",
+            "A script unpacks or puts together what it then runs",
+            2,
+            &format!(
+                "{}: the name `{}`, which runs a text as a script, is put together from pieces",
+                step(chain, "resolved text"),
+                word.trim().to_ascii_lowercase()
+            ),
+        );
+    }
     for result in results {
         if host.find_iter(&result).any(|found| is_new(found.as_str()))
             || packed

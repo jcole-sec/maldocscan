@@ -217,6 +217,15 @@ impl Parser<'_> {
     fn operator(&mut self, least: u8, left: &Value) -> Option<Option<Value>> {
         use Language::*;
         let language = self.state.language;
+        if least == 0
+            && language == PowerShell
+            && self.peek() == Some('|')
+            && self.text.get(self.at + 1) != Some(&'|')
+        {
+            self.at += 1;
+            self.blanks();
+            return self.for_each(left);
+        }
         if least <= 1
             && (language == Basic && self.word("xor")
                 || language == PowerShell && self.word("-bxor")
@@ -332,6 +341,74 @@ impl Parser<'_> {
             })());
         }
         None
+    }
+
+    /// `| % { ... }` and `| ForEach-Object { ... }` of PowerShell: what the block gives for
+    /// each item, which the block calls `$_`. `None` if another command follows the bar.
+    fn for_each(&mut self, left: &Value) -> Option<Option<Value>> {
+        if !self.take('%') && !self.word("foreach-object") && !self.word("foreach") {
+            return None;
+        }
+        self.blanks();
+        if self.peek() != Some('{') {
+            return None;
+        }
+        let start = self.at + 1;
+        let end = block_end(self.text, self.at)?;
+        self.at = end + 1;
+        let items = match left {
+            Value::List(items) => items.clone(),
+            other => vec![other.clone()],
+        };
+        let body = &self.text[start..end];
+        let (it, item) = ("$_".to_string(), "$psitem".to_string());
+        let before = (self.state.names.remove(&it), self.state.names.remove(&item));
+        let mut made = Vec::with_capacity(items.len().min(1 << 16));
+        let mut whole = true;
+        let mut size = 0;
+        for value in items {
+            if self.spend(4).is_none() {
+                whole = false;
+                break;
+            }
+            self.state.names.insert(it.clone(), value.clone());
+            self.state.names.insert(item.clone(), value);
+            let mut parser = Parser {
+                text: body,
+                at: 0,
+                state: self.state,
+                depth: self.depth,
+                worked: 0,
+            };
+            let value = parser.expression(0);
+            parser.blanks();
+            // A bar inside the block, or more than one statement, is not followed
+            let rest = parser.text[parser.at..]
+                .iter()
+                .all(|c| c.is_whitespace() || *c == ';');
+            match value.filter(|_| rest) {
+                Some(value) => {
+                    size += value_size(&value);
+                    if size > LONGEST {
+                        whole = false;
+                        break;
+                    }
+                    made.push(value);
+                }
+                None => {
+                    whole = false;
+                    break;
+                }
+            }
+        }
+        for (name, value) in [(it, before.0), (item, before.1)] {
+            match value {
+                Some(value) => self.state.names.insert(name, value),
+                None => self.state.names.remove(&name),
+            };
+        }
+        self.worked += 1;
+        Some(whole.then_some(Value::List(made)))
     }
 
     fn unary(&mut self) -> Option<Value> {
@@ -537,11 +614,63 @@ impl Parser<'_> {
         if self.text.get(self.at) == Some(&':') && self.text.get(self.at + 1) == Some(&':') {
             self.at += 2;
             let method = self.plain_name().to_ascii_lowercase();
+            // [Text.Encoding]::ASCII.GetString(bytes)
+            if name.ends_with("encoding") && self.take('.') {
+                if !self.word("getstring") || !self.take('(') {
+                    return None;
+                }
+                let given = self.items(')')?;
+                let bytes = bytes_of(given.first()?)?;
+                self.spend(bytes.len() / 4)?;
+                let text = match method.as_str() {
+                    "unicode" => {
+                        let units: Vec<u16> = bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|pair| u16::from_le_bytes(*pair))
+                            .collect();
+                        String::from_utf16_lossy(&units)
+                    }
+                    "bigendianunicode" => {
+                        let units: Vec<u16> = bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|pair| u16::from_be_bytes(*pair))
+                            .collect();
+                        String::from_utf16_lossy(&units)
+                    }
+                    "utf8" => String::from_utf8_lossy(&bytes).into_owned(),
+                    "ascii" | "default" | "utf7" => {
+                        bytes.iter().map(|byte| *byte as char).collect()
+                    }
+                    _ => return None,
+                };
+                let value = self.made(text)?;
+                return self.after(value);
+            }
             if !self.take('(') {
                 return None;
             }
             let given = self.items(')')?;
             let value = match (name.as_str(), method.as_str()) {
+                ("convert", "frombase64string") => {
+                    let text = given.first()?.text();
+                    // Longer texts are unpacked as Base64 where packed text is looked for
+                    if text.len() > 1 << 18 {
+                        return None;
+                    }
+                    let bytes = from_base64(&text)?;
+                    self.spend(bytes.len())?;
+                    self.worked += 1;
+                    Value::List(
+                        bytes
+                            .into_iter()
+                            .map(|byte| Value::Number(byte as i64))
+                            .collect(),
+                    )
+                }
                 ("string", "join") => {
                     let items: Vec<String> = match &given[..] {
                         [_, Value::List(items)] => items.iter().map(Value::text).collect(),
@@ -631,6 +760,22 @@ impl Parser<'_> {
             }
             // $env:name and the like ask the system
             if self.peek() == Some(':') {
+                self.at += 1;
+                name.push(':');
+                name += &self.plain_name();
+            }
+            if language == Language::PowerShell {
+                let lower = name.to_ascii_lowercase();
+                let always = ALWAYS.iter().find(|known| known.0 == lower);
+                if let (Some((_, value)), false) = (
+                    always,
+                    self.state.names.contains_key(&self.state.key(&name)),
+                ) {
+                    self.worked += 1;
+                    return Some(Value::Text(value.to_string()));
+                }
+            }
+            if name.contains(':') {
                 return None;
             }
         } else {
@@ -916,6 +1061,97 @@ impl Parser<'_> {
     }
 }
 
+/// Where the block that opens at `open` closes. Brackets in quote marks do not count.
+fn block_end(text: &[char], open: usize) -> Option<usize> {
+    let (opens, closes) = match text.get(open)? {
+        '{' => ('{', '}'),
+        '(' => ('(', ')'),
+        _ => return None,
+    };
+    let mut depth = 0;
+    let mut quote: Option<char> = None;
+    let mut at = open;
+    while at < text.len() {
+        let c = text[at];
+        match quote {
+            Some(mark) => {
+                if c == '`' && mark == '"' {
+                    at += 1;
+                } else if c == mark {
+                    quote = None;
+                }
+            }
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == opens => depth += 1,
+            None if c == closes => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at);
+                }
+            }
+            None => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The bytes that a text in Base64 stands for.
+fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut bits, mut count) = (0u32, 0);
+    for c in text.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => return None,
+        };
+        bits = (bits << 6) | value as u32;
+        count += 1;
+        if count == 4 {
+            bytes.extend([(bits >> 16) as u8, (bits >> 8) as u8, bits as u8]);
+            (bits, count) = (0, 0);
+        }
+    }
+    match count {
+        2 => bytes.push((bits >> 4) as u8),
+        3 => bytes.extend([(bits >> 10) as u8, (bits >> 2) as u8]),
+        1 => return None,
+        _ => {}
+    }
+    Some(bytes)
+}
+
+/// The bytes that a list of numbers stands for.
+fn bytes_of(value: &Value) -> Option<Vec<u8>> {
+    value
+        .list()
+        .iter()
+        .map(|item| match item {
+            Value::Text(text) if text.chars().count() == 1 => {
+                u8::try_from(text.chars().next()? as u32).ok()
+            }
+            other => u8::try_from(other.number()?).ok(),
+        })
+        .collect()
+}
+
+/// What the system says of itself in the same words on every computer, or nearly: scripts
+/// take single letters from these to spell `iex` without writing it.
+const ALWAYS: &[(&str, &str)] = &[
+    ("$shellid", "Microsoft.PowerShell"),
+    ("$pshome", "C:\\Windows\\System32\\WindowsPowerShell\\v1.0"),
+    ("$env:comspec", "C:\\WINDOWS\\system32\\cmd.exe"),
+    ("$env:public", "C:\\Users\\Public"),
+    ("$verbosepreference", "SilentlyContinue"),
+    ("$env:windir", "C:\\WINDOWS"),
+    ("$env:systemroot", "C:\\WINDOWS"),
+];
+
 fn value_size(value: &Value) -> usize {
     match value {
         Value::Text(text) => text.len(),
@@ -1094,6 +1330,11 @@ fn assignment(statement: &[char], language: Language) -> Option<(String, bool, u
     Some((found, added, at + 1))
 }
 
+/// How often the loops of one script go round in all.
+const MOST_ROUNDS: usize = 200_000;
+/// How deep loops may be inside each other.
+const DEEPEST_LOOPS: usize = 6;
+
 /// Works out the constants of a script in one language.
 fn resolved(text: &str, language: Language) -> Vec<String> {
     let mut state = State {
@@ -1102,17 +1343,255 @@ fn resolved(text: &str, language: Language) -> Vec<String> {
         steps: MOST_STEPS,
     };
     let mut results: Vec<String> = Vec::new();
+    match language {
+        Language::PowerShell => {
+            let text: Vec<char> = text.chars().collect();
+            let mut rounds = MOST_ROUNDS;
+            block(&text, &mut state, &mut results, &mut rounds, 0);
+        }
+        _ => plain(text, &mut state, &mut results),
+    }
+    results
+}
+
+/// What a question of a loop says: two values with `-lt`, `-le`, `-gt`, `-ge`, `-eq` or
+/// `-ne` between them. The two numbers that a question of a loop compares, and whether it holds.
+fn sides(question: &[char], state: &mut State) -> Option<(i64, i64, bool)> {
+    let mut parser = Parser {
+        text: question,
+        at: 0,
+        state,
+        depth: 0,
+        worked: 0,
+    };
+    let left = parser.expression(1)?.number()?;
+    parser.blanks();
+    let signs = ["-lt", "-le", "-gt", "-ge", "-eq", "-ne"];
+    let sign = signs.into_iter().find(|sign| parser.word(sign))?;
+    let right = parser.expression(1)?.number()?;
+    parser.blanks();
+    if parser.at < question.len() {
+        return None;
+    }
+    let holds = match sign {
+        "-lt" => left < right,
+        "-le" => left <= right,
+        "-gt" => left > right,
+        "-ge" => left >= right,
+        "-eq" => left == right,
+        _ => left != right,
+    };
+    Some((left, right, holds))
+}
+
+/// A part of a PowerShell script: its statements in their order, and its `for`, `foreach`
+/// and `while` loops gone round as often as they say. A loop whose question cannot be
+/// worked out is gone through once.
+fn block(
+    text: &[char],
+    state: &mut State,
+    results: &mut Vec<String>,
+    rounds: &mut usize,
+    depth: usize,
+) {
+    let mut from = 0;
+    let mut at = 0;
+    let mut quote: Option<char> = None;
+    while at < text.len() {
+        let c = text[at];
+        if let Some(mark) = quote {
+            if c == '`' && mark == '"' {
+                at += 1;
+            } else if c == mark || c == '\n' {
+                quote = None;
+            }
+            at += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            at += 1;
+            continue;
+        }
+        let starts_word = !text[..at].last().is_some_and(|before| {
+            before.is_alphanumeric() || matches!(before, '-' | '$' | '.' | '_' | '|' | '%')
+        });
+        let word = ["foreach", "for", "while"].into_iter().find(|word| {
+            starts_word
+                && text[at..].len() > word.len()
+                && text[at..at + word.len()]
+                    .iter()
+                    .zip(word.chars())
+                    .all(|(c, w)| c.to_ascii_lowercase() == w)
+        });
+        let Some(word) = word.filter(|_| depth < DEEPEST_LOOPS) else {
+            at += 1;
+            continue;
+        };
+        // The head in round brackets, then the body in curly ones
+        let mut open = at + word.len();
+        while text.get(open).is_some_and(|c| c.is_whitespace()) {
+            open += 1;
+        }
+        let head_end = match text.get(open) {
+            Some('(') => block_end(text, open),
+            _ => None,
+        };
+        let body = head_end.and_then(|head_end| {
+            let mut open = head_end + 1;
+            while text.get(open).is_some_and(|c| c.is_whitespace()) {
+                open += 1;
+            }
+            Some((
+                open + 1,
+                block_end(text, open).filter(|_| text[open] == '{')?,
+            ))
+        });
+        let (Some(head_end), Some((body_start, body_end))) = (head_end, body) else {
+            at += 1;
+            continue;
+        };
+        let before: String = text[from..at].iter().collect();
+        plain(&before, state, results);
+        let head = &text[open + 1..head_end];
+        let body = &text[body_start..body_end];
+        let mut went = false;
+        match word {
+            "for" => {
+                let parts: Vec<&[char]> = head.split(|c| *c == ';').collect();
+                if let [start, question, step] = parts[..] {
+                    plain(&start.iter().collect::<String>(), state, results);
+                    let step: String = step.iter().collect();
+                    let step = step.trim();
+                    let mut before = None;
+                    while *rounds > 0 && state.steps >= 64 {
+                        let Some((left, right, true)) = sides(question, state) else {
+                            break;
+                        };
+                        if before == Some((left, right)) {
+                            break;
+                        }
+                        before = Some((left, right));
+                        *rounds -= 1;
+                        state.steps -= 8;
+                        went = true;
+                        block(body, state, results, rounds, depth + 1);
+                        // `$i++` and `$i--`, or a statement
+                        let counted = step
+                            .strip_suffix("++")
+                            .map(|name| (name, 1))
+                            .or(step.strip_suffix("--").map(|name| (name, -1)));
+                        match counted {
+                            Some((name, by)) => {
+                                let key = state.key(name.trim());
+                                match state.names.get(&key).and_then(Value::number) {
+                                    Some(now) => state.names.insert(key, Value::Number(now + by)),
+                                    None => break,
+                                };
+                            }
+                            None => plain(step, state, &mut Vec::new()),
+                        }
+                    }
+                }
+            }
+            "while" => {
+                while *rounds > 0 && state.steps >= 64 {
+                    let Some((left, right, true)) = sides(head, state) else {
+                        break;
+                    };
+                    *rounds -= 1;
+                    state.steps -= 8;
+                    went = true;
+                    block(body, state, results, rounds, depth + 1);
+                    // A loop that changes nothing of what it asks would never end
+                    if sides(head, state).is_some_and(|now| (now.0, now.1) == (left, right)) {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                // foreach ($item in list)
+                let mut parser = Parser {
+                    text: head,
+                    at: 0,
+                    state,
+                    depth: 0,
+                    worked: 0,
+                };
+                parser.blanks();
+                let start = parser.at;
+                parser.at += (parser.peek() == Some('$')) as usize;
+                parser.plain_name();
+                let name: String = head[start..parser.at].iter().collect();
+                let items = match parser.word("in") && name.len() > 1 {
+                    true => parser.expression(0).map(|value| value.list()),
+                    false => None,
+                };
+                if let Some(items) = items {
+                    let key = state.key(&name);
+                    went = true;
+                    for item in items {
+                        if *rounds == 0 || state.steps < 64 {
+                            break;
+                        }
+                        *rounds -= 1;
+                        state.steps -= 8;
+                        state.names.insert(key.clone(), item);
+                        block(body, state, results, rounds, depth + 1);
+                    }
+                }
+            }
+        }
+        if !went {
+            block(body, state, results, rounds, depth + 1);
+        }
+        at = body_end + 1;
+        from = at;
+    }
+    let rest: String = text[from..].iter().collect();
+    plain(&rest, state, results);
+}
+
+/// The statements of a script in their order, without its loops.
+fn plain(text: &str, state: &mut State, results: &mut Vec<String>) {
+    let language = state.language;
+    let counted = |statement: &[char], state: &mut State| -> bool {
+        let text: String = statement.iter().collect();
+        let text = text.trim();
+        let (name, by) = match (text.strip_suffix("++"), text.strip_suffix("--")) {
+            (Some(name), _) => (name, 1),
+            (_, Some(name)) => (name, -1),
+            _ => return false,
+        };
+        let name = name.trim();
+        let is_name = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$'));
+        if !is_name || language == Language::Basic {
+            return false;
+        }
+        let key = state.key(name);
+        match state.names.get(&key).and_then(Value::number) {
+            Some(now) => state.names.insert(key, Value::Number(now.wrapping_add(by))),
+            None => state.names.remove(&key),
+        };
+        true
+    };
     for statement in statements(text, language) {
         if state.steps < 64 || results.len() >= MOST_RESULTS {
             break;
         }
         let mut at = 0;
+        if counted(&statement, state) {
+            continue;
+        }
         if let Some((name, added, start)) = assignment(&statement, language) {
             let key = state.key(&name);
             let mut parser = Parser {
                 text: &statement,
                 at: start,
-                state: &mut state,
+                state,
                 depth: 0,
                 worked: 0,
             };
@@ -1159,7 +1638,7 @@ fn resolved(text: &str, language: Language) -> Vec<String> {
             let mut parser = Parser {
                 text: &statement,
                 at,
-                state: &mut state,
+                state,
                 depth: 0,
                 worked: 0,
             };
@@ -1192,7 +1671,66 @@ fn resolved(text: &str, language: Language) -> Vec<String> {
             }
         }
     }
-    results
+}
+
+/// The texts in quote marks of a PowerShell script that are themselves scripts which build
+/// text, as a script holds them to run them later.
+fn quoted_scripts(text: &str) -> Vec<String> {
+    let characters: Vec<char> = text.chars().collect();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < characters.len() && found.len() < 20 {
+        let mark = characters[at];
+        at += 1;
+        if mark != '"' && mark != '\'' {
+            continue;
+        }
+        let mut inner = String::new();
+        let mut closed = false;
+        while at < characters.len() {
+            let c = characters[at];
+            at += 1;
+            if c == '`' && mark == '"' {
+                inner.extend(characters.get(at));
+                at += 1;
+            } else if c == mark && characters.get(at) == Some(&mark) {
+                inner.push(mark);
+                at += 1;
+            } else if c == mark {
+                closed = true;
+                break;
+            } else if c == '\n' && inner.len() > 1 << 16 {
+                break;
+            } else {
+                inner.push(c);
+            }
+        }
+        if closed && inner.len() >= 24 && looks_built(&inner) {
+            found.push(inner);
+        }
+    }
+    found
+}
+
+/// Whether a text that was worked out has the marks of a PowerShell script that builds text.
+fn looks_built(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    text.len() <= LARGEST_TEXT / 8
+        && text.contains(['\'', '"'])
+        && [
+            "-f ",
+            "-f'",
+            "-f\"",
+            "-join",
+            "-replace",
+            "[char]",
+            "-bxor",
+            "frombase64string",
+            "'+'",
+            "\"+\"",
+        ]
+        .iter()
+        .any(|mark| lower.contains(mark))
 }
 
 /// The lines of a PowerShell script in which a backtick stands before letters outside quote
@@ -1403,6 +1941,25 @@ pub fn constants(text: &str) -> Vec<String> {
         // Without its mark no variable of PowerShell is there, and no other language has any
         results.extend(resolved(text, language));
     }
+    // A text that was worked out can itself be a script that builds a text, as what is
+    // given to `Invoke-Expression` is. A few such layers are worked out as well
+    let mut layer: Vec<String> = results.clone();
+    layer.extend(quoted_scripts(text));
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for inner in layer.iter().filter(|inner| looks_built(inner)).take(20) {
+            for found in resolved(inner, Language::PowerShell) {
+                if !results.contains(&found) && results.len() < MOST_RESULTS {
+                    results.push(found.clone());
+                    next.push(found);
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        layer = next;
+    }
     results.extend(without_backticks(text));
     results.retain(|result| result.trim().len() >= 3);
     results.sort();
@@ -1530,6 +2087,80 @@ mod tests {
             "$x = [string]::Join('', @('inv','oke-exp','ression'))",
             "invoke-expression",
         );
+    }
+
+    #[test]
+    fn powershell_loops_bars_bytes_and_layers_are_worked_out() {
+        gives("$u = -join ('123,103,103,99,41,60,60,124,125,118,61,118,107,114,126,99,127,118,61,103,118,96,103,60,114,61,113,122,125'.split(',') | ForEach-Object { [char]($_ -bxor 0x13) })", ADDRESS);
+        gives("$u = -join ('68 74 74 70 3a 2f 2f 6f 6e 65 2e 65 78 61 6d 70 6c 65 2e 74 65 73 74 2f 61 2e 62 69 6e'.Split(' ') | % {[char][convert]::toint16($_,16)})", ADDRESS);
+        gives("$u = [Text.Encoding]::ASCII.GetString(@(104,116,116,112,58,47,47,111,110,101,46,101,120,97,109,112,108,101,46,116,101,115,116,47,97,46,98,105,110))", ADDRESS);
+        gives("$u = [Text.Encoding]::ASCII.GetString((@(123,103,103,99,41,60,60,124,125,118,61,118,107,114,126,99,127,118,61,103,118,96,103,60,114,61,113,122,125) | % { $_ -bxor 19 }))", ADDRESS);
+        gives("$e = 'aHR0cDovL29u' + 'ZS5leGFtcGxlLnRlc3QvYS5iaW4='; $u = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($e))", ADDRESS);
+        gives("$e = 'aAB0AHQAcAA6AC8ALwBv'; $e += 'AG4AZQAuAGUAeABhAG0AcABsAGUALgB0AGUAcwB0AC8AYQAuAGIAaQBuAA=='; $u = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($e))", ADDRESS);
+        gives("$b=@(123,103,103,99,41,60,60,124,125,118,61,118,107,114,126,99,127,118,61,103,118,96,103,60,114,61,113,122,125); $u=''; for($i=0;$i -lt $b.Length;$i++){ $u += [char]($b[$i] -bxor 19) }", ADDRESS);
+        gives("$b=@(123,103,103,99,41,60,60,124,125,118,61,118,107,114,126,99,127,118,61,103,118,96,103,60,114,61,113,122,125); $u=''; $i=0; while($i -lt $b.Count){ $u += [char]($b[$i] -bxor 0x13); $i++ }", ADDRESS);
+        gives("$u=''; foreach($c in @(104,116,116,112,58,47,47,111,110,101,46,101,120,97,109,112,108,101,46,116,101,115,116,47,97,46,98,105,110)){ $u += [char]$c }", ADDRESS);
+        gives("$s='hxtxtxpx:x/x/xoxnxex.xexxxaxmxpxlxex.xtxexsxtx/xax.xbxixn'; $u=''; for($i=0; $i -lt $s.Length; $i+=2){ $u += $s[$i] }", ADDRESS);
+        gives("$u = -join ('iuuq;00pof/fybnqmf/uftu0b/cjo'.ToCharArray() | % { [char]([int]$_ - 1) })", ADDRESS);
+        gives(
+            "IEX ('$u = '+\"'{0}{1}' -f 'http://one.exam','ple.test/a.bin'\")",
+            ADDRESS,
+        );
+        gives(
+            "$x = 'I'+'EX'; & $x (\"`$u = '{0}{1}' -f 'http://one.exam','ple.test/a.bin'\")",
+            ADDRESS,
+        );
+        // The letters of what every system says of itself spell the command
+        gives("$a = $env:comspec[4,24,25]-join''", "Iex");
+        gives("$b = $ShellId[1]+$ShellId[13]+'x'", "iex");
+        gives("$c = $PSHome[4]+$PSHome[30]+'x'", "iex");
+        gives("$d = $env:Public[13]+$env:Public[5]+'x'", "iex");
+        gives("$v = $VerbosePreference.ToString()[1,3]+'x'-join''", "iex");
+        // A name that the script gave another value has that value
+        silent(
+            "$ShellId = 'abcdefghijklmnop'; $b = $ShellId[1]+$ShellId[13]+'x'",
+            "iex",
+        );
+        // What a block cannot say for every item is no result, and other commands after a
+        // bar are not guessed
+        silent(
+            "$u = -join ('104,116,116,112'.split(',') | % { [char](Get-Random) })",
+            "http",
+        );
+        silent(
+            "$u = -join ('104,116,116,112'.split(',') | Sort-Object)",
+            "http",
+        );
+        silent(
+            "$u = [Text.Encoding]::ASCII.GetString(@(104,116,116,999))",
+            "htt",
+        );
+    }
+
+    #[test]
+    fn powershell_loops_without_an_end_do_no_harm() {
+        let started = std::time::Instant::now();
+        for script in [
+            "$i=0; while($i -lt 5){ $u += 'ab' }",
+            "$i=0; $u=''; while(1 -lt 2){ $u += 'ab'; $i++ }",
+            "for($i=0;$i -lt 9;$i=$i){ $u = 'a' + 'b' }",
+            "for($i=0;$i -ge 0;$i++){ $u = 'a' + 'b' }",
+            "$u='a'; for($i=0;$i -lt 99999999;$i++){ $u += $u }",
+            "foreach($a in 1..100000){ foreach($b in 1..100000){ $u = 'a'+'b' } }",
+            "$x = (1..1000000 | % { $_ | % { $_ | % { 'a'+'b' } } })",
+            "for(;;){}; while(){}; foreach(){}; foreach($x in){}; for($i=0;$i -lt",
+        ] {
+            let results = constants(script);
+            assert!(results.len() <= MOST_RESULTS * 2, "{script}");
+            assert!(
+                results.iter().all(|result| result.len() <= LONGEST),
+                "{script}"
+            );
+        }
+        constants(&"for($i=0;$i -lt 3;$i++){".repeat(5_000));
+        constants(&"$x = 1 | % { ".repeat(5_000));
+        constants(&format!("$u = \"{}\"", "`$a = 'x'+'y' -f ".repeat(20_000)));
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
     }
 
     #[test]
