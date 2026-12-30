@@ -28,6 +28,9 @@ pub struct Indicator {
     pub count: i64,
     /// Where or as what it was found, for the first few times.
     pub evidence: Vec<String>,
+    /// The techniques of MITRE ATT&CK that it stands for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attack: Vec<crate::attack::Technique>,
 }
 
 /// A file or object that is embedded in a document.
@@ -80,6 +83,11 @@ pub struct DocumentFeatures {
     pub urls: Vec<String>,
     pub domains: Vec<String>,
     pub url_risks: BTreeMap<String, Vec<String>>,
+    /// What the file says about itself: its author, who saved it last, the program that
+    /// wrote it, and the like. Whoever made the file wrote these, so they say nothing on
+    /// its risk and add nothing to the score, but files that were made together share them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub properties: BTreeMap<String, String>,
     /// What of the file could not be read, and why.
     pub analysis_notes: Vec<String>,
     /// The text in which URLs are searched. It is not part of the report.
@@ -104,6 +112,7 @@ impl DocumentFeatures {
                     weight,
                     count: 0,
                     evidence: Vec::new(),
+                    attack: crate::attack::of(id),
                 });
                 self.indicators.len() - 1
             }
@@ -147,6 +156,21 @@ impl DocumentFeatures {
         }
         self.text.push_str(instruction);
         self.text.push('\n');
+    }
+
+    /// Notes a property of the file. Of two values for a name the first stays.
+    pub fn property(&mut self, name: &str, value: &str) {
+        let value: String = value
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(LONGEST_EVIDENCE)
+            .collect();
+        if !value.is_empty() && self.properties.len() < 40 {
+            self.properties.entry(name.to_string()).or_insert(value);
+        }
     }
 
     /// Whether an indicator was found.

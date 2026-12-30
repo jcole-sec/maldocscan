@@ -282,6 +282,30 @@ fn content(features: &mut DocumentFeatures, name: &str, xml: &str) {
         }
     }
 
+    // What the document says about itself
+    let named: &[(&str, &str)] = match lower_name.as_str() {
+        "docprops/core.xml" => &[
+            ("creator", "author"),
+            ("lastModifiedBy", "last_modified_by"),
+            ("created", "created"),
+            ("modified", "modified"),
+            ("title", "title"),
+            ("subject", "subject"),
+            ("revision", "revision"),
+        ],
+        "docprops/app.xml" => &[
+            ("Application", "application"),
+            ("AppVersion", "application_version"),
+            ("Company", "company"),
+            ("Manager", "manager"),
+            ("Template", "template"),
+        ],
+        _ => &[],
+    };
+    for (tag, property) in named {
+        features.property(property, &text_of(xml, tag));
+    }
+
     // The text in which URLs are searched: without the names of the XML vocabularies, which are
     // written as addresses in every part
     let without_names = Regex::new(r#"\sxmlns(:\w+)?\s*=\s*("[^"]*"|'[^']*')"#)
@@ -1112,5 +1136,36 @@ mod tests {
         let mut other = DocumentFeatures::default();
         assert!(!other.setting_content("x", b"<PCSettings></PCSettings>"));
         assert!(other.setting_content("x", b"<PCSettings><DeepLink>"));
+    }
+
+    #[test]
+    fn what_a_document_says_about_itself_is_noted() {
+        let core = br#"<cp:coreProperties><dc:title>Invoice</dc:title><dc:creator>A. Writer</dc:creator><cp:lastModifiedBy>  Some
+            One </cp:lastModifiedBy><cp:revision>3</cp:revision><dcterms:created xsi:type="dcterms:W3CDTF">2024-01-02T03:04:05Z</dcterms:created></cp:coreProperties>"#;
+        let app = br#"<Properties><Template>Normal.dotm</Template><Application>Microsoft Office Word</Application><Company></Company><AppVersion>16.0000</AppVersion></Properties>"#;
+        let features = examine(&word(
+            "",
+            &[("docProps/core.xml", core), ("docProps/app.xml", app)],
+        ));
+        let said: Vec<(&str, &str)> = features
+            .properties
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("application", "Microsoft Office Word"),
+                ("application_version", "16.0000"),
+                ("author", "A. Writer"),
+                ("created", "2024-01-02T03:04:05Z"),
+                ("last_modified_by", "Some One"),
+                ("revision", "3"),
+                ("template", "Normal.dotm"),
+                ("title", "Invoice"),
+            ]
+        );
+        // They are no indicators
+        assert_eq!(ids(&features), Vec::<&str>::new());
     }
 }
