@@ -504,6 +504,9 @@ pub struct Findings {
     /// What the QR codes in the pictures of the file say, with the number of the object
     /// of each picture.
     pub qr_codes: Vec<(i64, String)>,
+    /// What the QR codes say that pages draw with boxes, with the number of the object of
+    /// each page.
+    pub qr_drawn: Vec<(i64, String)>,
     /// The file with everything decrypted, if it was encrypted and could be opened.
     pub plain: Option<Vec<u8>>,
     /// What could not be read, and why.
@@ -1600,6 +1603,13 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
             dictionaries: &dictionaries,
             stream: &stream_of,
         });
+        findings.qr_drawn = crate::links::drawn_codes(&crate::links::Parts {
+            dictionaries: &dictionaries,
+            stream: &stream_of,
+        })
+        .into_iter()
+        .map(|(number, content)| (number as i64, content))
+        .collect();
     } else if document
         .objects
         .iter()

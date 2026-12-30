@@ -320,6 +320,19 @@ A QR code leads the reader to an address that is nowhere in the file as text. It
 |---|---|
 | `qr_code_url` | A QR code leads to an address. The evidence names the picture and the address. Weight 2: tickets, invoices and adverts have QR codes as well, so the address counts for more than the code, and the checks for URLs are applied to it |
 | `qr_code` | A QR code says something that is no address. No weight |
+| `qr_code_drawn` | A QR code is not a picture but is drawn (see below). Weight 3, added to that of the address: a ticket or an invoice has its code as a picture, and a code that is drawn is made to pass a search for pictures |
+
+#### Codes that are drawn
+
+Senders that know that pictures are searched for codes draw the code without a picture. Three ways of this are read:
+
+| How the code is drawn | Where it is read |
+|---|---|
+| With block characters in text: `█` for a dark cell, or the half blocks `▀` and `▄` for two rows in one line, also written as `&#9608;` and the like | The plain text and the pages of messages, pages that are attached, HTML files |
+| With the cells of a table, each cell with a dark or a light ground (`bgcolor`, `background-color`, `background`, as `#000`, `#1a1a1a`, `black` or `rgb(...)`) | The same pages |
+| With boxes that a page of a PDF fills: `x y w h re f` for each dark cell or run of cells, or a path of four corners, in black, grey, colour or ink | The pages and forms (`/Subtype /Form`) of a PDF |
+
+The cells are put together, drawn as a picture and read like one. A table or a board of boxes that is no code gives nothing.
 
 A code is read if it is dark on light or light on dark, straight or turned, alone or somewhere in a larger picture. The pictures are decoded with the `image` crate and the codes are read with the `rqrr` crate.
 
@@ -520,7 +533,7 @@ Where this differs from YARA: `filesize` is the size of what the rule is matched
 - The compiled form of a macro is taken apart into instructions, not turned back into source, and it is not run. A stomped file is found if its compiled form has a text, or a call of a function of the list, that the source does not have. A source that was replaced with one that has all the same texts and calls is not found. For some versions of Office the names in the instructions are wrong, the texts are not. Forms and the cache that Office keeps for running (`__SRP_` streams) are not read
 - A program that is hidden under a key is found if the key is added to every byte or is an XOR key of up to 16 bytes that is used over and over. A key that changes from byte to byte, or one that leaves some bytes as they are, is not found
 - The machine that runs the shellcode reads 32-bit x86 only, not 64-bit, and knows the common instructions, not those for numbers with a point beyond what shellcode uses to find its place, nor those of later sets (SSE and the like). It knows a set list of the functions of Windows; a call to a function that is not in the list is written down by the name the code asks for but answered with a number only. It does not read or write files, reach the network or keep what a call changed on the computer, so code that goes on only if a real file or a real answer is there stops early. A run is bounded in its steps, so a decoder that needs very many rounds may not finish
-- QR codes are read from pictures only. A code that is drawn with lines and boxes in the page of a PDF, built from the cells of an HTML table or from block characters in text, is not read, and neither is a picture in a PDF that is packed as fax data (CCITT), JBIG2 or JPEG 2000, nor a WebP, TIFF, EMF or SVG picture. A picture with a side of more than 6,000 points is not read, and of a PDF the first 60 pictures and of an Office file the first 40. Other codes than QR codes (Aztec, Data Matrix) are not read
+- QR codes are read from pictures, and from the three ways of drawing them that are listed. Not read is a code that a page draws with coloured `div` or `span` boxes or with styles that are named by a class, one that is light boxes on one dark box, one that a PDF draws with curves, with a pattern or under a transform of its own for each box, a code in an SVG picture, and a picture in a PDF that is packed as fax data (CCITT), JBIG2 or JPEG 2000, or a WebP, TIFF or EMF picture. A picture with a side of more than 6,000 points is not read, and of a PDF the first 60 pictures and of an Office file the first 40. Other codes than QR codes (Aztec, Data Matrix) are not read
 - Of a form in a PDF the scripts are read. What the form shows, and pictures that are packed into it, are not
 - A file that is protected with a password that is not known is reported as such and not read. Decrypted are the new Office files, the workbook stream of the older Excel files, PDFs and the files of ZIP archives; the older Word and PowerPoint files and other archives are not
 - Excel 4.0 macros are not run. They are followed through `GOTO`, `RUN`, `IF` and loops from where they start, with the answers of an ordinary computer to what they ask about the system. A value that the macro works with and that the file does not give (the day of the month as a key, the content of a file, a number that the user types) is not guessed: a text that is decoded with it stays unseen, as SYMBEXCEL-style solving for such values is not done. `FOR.CELL` loops, macros that are run by a name given as text, and functions that are not in the list are passed over, and of an area that is written to only the first cell is noted. What depends on the notes of cells (`GET.NOTE`) stays unseen. In `.xlsb` files the formulas of macro sheets are read, and of other sheets the values that the cells held when the file was saved

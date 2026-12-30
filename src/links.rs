@@ -314,6 +314,264 @@ fn shared(first: &Box4, second: &Box4) -> f64 {
     }
 }
 
+/// The commands that draw a page, from the streams that its `/Contents` names.
+fn content_of(parts: &Parts, bytes: &[u8]) -> Vec<u8> {
+    let mut content = Vec::new();
+    if let Some(at) = value_at(bytes, b"/Contents") {
+        let rest = &bytes[at..];
+        let named = match rest.first() {
+            Some(b'[') => references(
+                &rest[..rest
+                    .iter()
+                    .position(|&byte| byte == b']')
+                    .unwrap_or(rest.len())],
+            ),
+            _ => references(&rest[..rest.len().min(40)])
+                .into_iter()
+                .take(1)
+                .collect(),
+        };
+        for number in named {
+            match (parts.stream)(number) {
+                Some(stream) => content.extend(stream),
+                // The object may be a list of the streams
+                None => {
+                    for number in parts
+                        .dictionaries
+                        .get(&number)
+                        .map_or(Vec::new(), |list| references(list))
+                    {
+                        content.extend((parts.stream)(number).unwrap_or_default());
+                        content.push(b'\n');
+                    }
+                }
+            }
+            content.push(b'\n');
+            if content.len() >= LARGEST_CONTENT {
+                break;
+            }
+        }
+    }
+    content
+}
+
+/// The most boxes of one page that are looked at.
+const MOST_BOXES: usize = 60_000;
+
+/// The dark boxes that drawing commands fill: `x y w h re` and paths of four corners, with
+/// `f`, `F`, `f*`, `B` and their kin, in a colour that is dark.
+fn dark_boxes(content: &[u8]) -> Vec<Box4> {
+    let mut boxes: Vec<Box4> = Vec::new();
+    let mut numbers: Vec<f64> = Vec::new();
+    let mut waiting: Vec<Box4> = Vec::new();
+    let mut corners: Vec<(f64, f64)> = Vec::new();
+    let mut dark = true;
+    let close = |corners: &mut Vec<(f64, f64)>, waiting: &mut Vec<Box4>| {
+        if corners.len() == 4 || corners.len() == 5 {
+            let xs: Vec<f64> = corners.iter().map(|corner| corner.0).collect();
+            let ys: Vec<f64> = corners.iter().map(|corner| corner.1).collect();
+            let (left, right) = (
+                xs.iter().cloned().fold(f64::MAX, f64::min),
+                xs.iter().cloned().fold(f64::MIN, f64::max),
+            );
+            let (low, high) = (
+                ys.iter().cloned().fold(f64::MAX, f64::min),
+                ys.iter().cloned().fold(f64::MIN, f64::max),
+            );
+            // Four corners of a box that lies straight
+            let straight = corners
+                .iter()
+                .all(|(x, y)| (*x == left || *x == right) && (*y == low || *y == high));
+            if straight && right > left && high > low {
+                waiting.push((left, low, right, high));
+            }
+        }
+        corners.clear();
+    };
+    for word in content
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|word| !word.is_empty())
+    {
+        if boxes.len() + waiting.len() >= MOST_BOXES {
+            break;
+        }
+        if let Some(number) = std::str::from_utf8(word)
+            .ok()
+            .and_then(|word| word.parse::<f64>().ok())
+        {
+            if numbers.len() < 8 {
+                numbers.push(number);
+            } else {
+                numbers.remove(0);
+                numbers.push(number);
+            }
+            continue;
+        }
+        let count = numbers.len();
+        match word {
+            b"re" if count >= 4 => {
+                let (x, y, w, h) = (
+                    numbers[count - 4],
+                    numbers[count - 3],
+                    numbers[count - 2],
+                    numbers[count - 1],
+                );
+                let (left, right) = (x.min(x + w), x.max(x + w));
+                let (low, high) = (y.min(y + h), y.max(y + h));
+                if right > left && high > low {
+                    waiting.push((left, low, right, high));
+                }
+            }
+            b"m" if count >= 2 => {
+                close(&mut corners, &mut waiting);
+                corners.push((numbers[count - 2], numbers[count - 1]));
+            }
+            b"l" if count >= 2 => corners.push((numbers[count - 2], numbers[count - 1])),
+            b"h" => close(&mut corners, &mut waiting),
+            b"f" | b"F" | b"f*" | b"B" | b"B*" | b"b" | b"b*" => {
+                close(&mut corners, &mut waiting);
+                if dark {
+                    boxes.append(&mut waiting);
+                }
+                waiting.clear();
+            }
+            // A path that is not filled
+            b"n" | b"S" | b"s" => {
+                corners.clear();
+                waiting.clear();
+            }
+            b"g" if count >= 1 => dark = numbers[count - 1] < 0.5,
+            b"rg" if count >= 3 => {
+                dark = numbers[count - 3] * 0.299
+                    + numbers[count - 2] * 0.587
+                    + numbers[count - 1] * 0.114
+                    < 0.5
+            }
+            b"k" if count >= 4 => {
+                dark = numbers[count - 4]
+                    .max(numbers[count - 3])
+                    .max(numbers[count - 2])
+                    + numbers[count - 1]
+                    > 1.2
+                    || numbers[count - 1] > 0.5
+            }
+            b"sc" | b"scn" => match count {
+                1 => dark = numbers[0] < 0.5,
+                3 => dark = numbers[0] * 0.299 + numbers[1] * 0.587 + numbers[2] * 0.114 < 0.5,
+                _ => {}
+            },
+            _ => {}
+        }
+        numbers.clear();
+    }
+    boxes
+}
+
+/// The cells of a code that is drawn with boxes: the boxes that are as high or as wide as
+/// the smallest of them, or a whole number of times that, laid on a grid of that size.
+fn cells_of(boxes: &[Box4]) -> Option<Vec<Vec<bool>>> {
+    if boxes.len() < 60 {
+        return None;
+    }
+    // The size of one cell: the most common smaller side
+    let mut sides: Vec<i64> = boxes
+        .iter()
+        .map(|(left, low, right, high)| (((right - left).min(high - low)) * 1000.0).round() as i64)
+        .filter(|side| *side > 0)
+        .collect();
+    sides.sort_unstable();
+    let mut cell = 0;
+    let (mut most, mut at) = (0, 0);
+    while at < sides.len() {
+        let same = sides[at..]
+            .iter()
+            .take_while(|side| **side == sides[at])
+            .count();
+        if same > most {
+            (most, cell) = (same, sides[at]);
+        }
+        at += same;
+    }
+    let cell = cell as f64 / 1000.0;
+    if most < 40 || cell <= 0.0 {
+        return None;
+    }
+    let fits = |length: f64| {
+        let times = length / cell;
+        times >= 0.9 && (times - times.round()).abs() < 0.15
+    };
+    let of_code: Vec<&Box4> = boxes
+        .iter()
+        .filter(|(left, low, right, high)| fits(right - left) && fits(high - low))
+        .collect();
+    let left = of_code.iter().map(|one| one.0).fold(f64::MAX, f64::min);
+    let low = of_code.iter().map(|one| one.1).fold(f64::MAX, f64::min);
+    let right = of_code.iter().map(|one| one.2).fold(f64::MIN, f64::max);
+    let high = of_code.iter().map(|one| one.3).fold(f64::MIN, f64::max);
+    let columns = ((right - left) / cell).round() as usize;
+    let rows = ((high - low) / cell).round() as usize;
+    if !(21..=200).contains(&columns) || !(21..=200).contains(&rows) {
+        return None;
+    }
+    let mut cells = vec![vec![false; columns]; rows];
+    for one in of_code {
+        let from_x = ((one.0 - left) / cell).round() as usize;
+        let to_x = ((one.2 - left) / cell).round() as usize;
+        // The page counts upwards, the rows of the code go down
+        let from_y = ((high - one.3) / cell).round() as usize;
+        let to_y = ((high - one.1) / cell).round() as usize;
+        for row in cells.iter_mut().take(to_y.min(rows)).skip(from_y) {
+            for cell in row.iter_mut().take(to_x.min(columns)).skip(from_x) {
+                *cell = true;
+            }
+        }
+    }
+    Some(cells)
+}
+
+/// What the QR codes say that the pages and forms of a file draw with boxes, with the
+/// number of the object of each page or form.
+pub fn drawn_codes(parts: &Parts) -> Vec<(u64, String)> {
+    static PAGE: OnceLock<Regex> = OnceLock::new();
+    static FORM: OnceLock<Regex> = OnceLock::new();
+    let mut found: Vec<(u64, String)> = Vec::new();
+    let mut looked = 0;
+    for (&number, &bytes) in parts.dictionaries.iter() {
+        if looked >= MOST_PAGES || found.len() >= MOST_REPORTED {
+            break;
+        }
+        let content = if is(bytes, &PAGE, r"(?-u)/Type\s*/Page\b") {
+            content_of(parts, bytes)
+        } else if is(bytes, &FORM, r"(?-u)/Subtype\s*/Form\b") {
+            (parts.stream)(number).unwrap_or_default()
+        } else {
+            continue;
+        };
+        looked += 1;
+        // A code has hundreds of boxes: a page without many is not looked at further
+        let content = &content[..content.len().min(LARGEST_CONTENT)];
+        if content
+            .windows(3)
+            .filter(|window| {
+                window == b"re\n" || window == b"re " || window == b" h\n" || window == b" h "
+            })
+            .take(60)
+            .count()
+            < 60
+        {
+            continue;
+        }
+        if let Some(cells) = cells_of(&dark_boxes(content)) {
+            for content in crate::qr::in_cells(&cells) {
+                if !found.iter().any(|(_, known)| *known == content) {
+                    found.push((number, content));
+                }
+            }
+        }
+    }
+    found
+}
+
 /// The links of a file that lie over a picture or over much of their page.
 pub fn click_targets(parts: &Parts) -> Vec<ClickTarget> {
     static PAGE: OnceLock<Regex> = OnceLock::new();
@@ -358,42 +616,7 @@ pub fn click_targets(parts: &Parts) -> Vec<ClickTarget> {
 
         // The pictures of the page, from the commands that draw it
         let texts = resources(parts, bytes);
-        let mut content = Vec::new();
-        if let Some(at) = value_at(bytes, b"/Contents") {
-            let rest = &bytes[at..];
-            let named = match rest.first() {
-                Some(b'[') => references(
-                    &rest[..rest
-                        .iter()
-                        .position(|&byte| byte == b']')
-                        .unwrap_or(rest.len())],
-                ),
-                _ => references(&rest[..rest.len().min(40)])
-                    .into_iter()
-                    .take(1)
-                    .collect(),
-            };
-            for number in named {
-                match (parts.stream)(number) {
-                    Some(stream) => content.extend(stream),
-                    // The object may be a list of the streams
-                    None => {
-                        for number in parts
-                            .dictionaries
-                            .get(&number)
-                            .map_or(Vec::new(), |list| references(list))
-                        {
-                            content.extend((parts.stream)(number).unwrap_or_default());
-                            content.push(b'\n');
-                        }
-                    }
-                }
-                content.push(b'\n');
-                if content.len() >= LARGEST_CONTENT {
-                    break;
-                }
-            }
-        }
+        let content = content_of(parts, bytes);
         let mut drawn = Vec::new();
         pictures(
             parts,
@@ -514,5 +737,65 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].url, "https://example.test/half");
         assert!(found[0].why.ends_with("% of the page"), "{found:?}");
+    }
+    #[test]
+    fn a_code_that_a_page_draws_with_boxes_is_read() {
+        use crate::qr::samples::{cells, ADDRESS};
+        let cells = cells();
+        let boxes = |as_paths: bool, colour: &str| {
+            let mut content = format!("q {colour}\n0 0 500 2 re f\n");
+            for (row, line) in cells.iter().enumerate() {
+                for (column, _) in line.iter().enumerate().filter(|(_, dark)| **dark) {
+                    let (x, y) = (100.0 + column as f64 * 3.5, 600.0 - row as f64 * 3.5);
+                    content += &match as_paths {
+                        true => format!(
+                            "{x} {y} m {} {y} l {} {} l {x} {} l h f\n",
+                            x + 3.5,
+                            x + 3.5,
+                            y + 3.5,
+                            y + 3.5
+                        ),
+                        false => format!("{x} {y} 3.5 3.5 re f\n"),
+                    };
+                }
+            }
+            content + "Q\n"
+        };
+        let read = |content: &str| {
+            let data = pdf(
+                &[
+                    (1, &b"<< /Type /Catalog /Pages 2 0 R >>"[..]),
+                    (2, &b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"[..]),
+                    (
+                        3,
+                        &b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>"
+                            [..],
+                    ),
+                    (4, &stream("", content.as_bytes())),
+                ],
+                "",
+            );
+            crate::objects::examine(&data).qr_drawn
+        };
+        assert_eq!(read(&boxes(false, "0 g")), [(3, ADDRESS.to_string())]);
+        assert_eq!(
+            read(&boxes(true, "0.05 0.1 0.4 rg")),
+            [(3, ADDRESS.to_string())]
+        );
+        assert_eq!(read(&boxes(false, "0 0 0 1 k")), [(3, ADDRESS.to_string())]);
+        // Boxes in a light colour, boxes that are not filled, and a board of boxes
+        assert!(read(&boxes(false, "1 g")).is_empty());
+        assert!(read(&boxes(false, "0 g").replace(" re f", " re n")).is_empty());
+        let board: String = (0..900)
+            .filter(|at| (at % 30 + at / 30) % 2 == 1)
+            .map(|at| format!("{} {} 5 5 re f\n", 100 + at % 30 * 5, 500 - at / 30 * 5))
+            .collect();
+        assert!(read(&board).is_empty());
+        // Numbers that are no numbers, and very many boxes
+        let started = std::time::Instant::now();
+        read(&"1e308 -1e308 nan inf re f\n".repeat(50_000));
+        read(&"0 0 0.0001 0.0001 re f\n".repeat(100_000));
+        read(&"0 0 1 1 re f 0 0 1000000 1 re f\n".repeat(50_000));
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
     }
 }

@@ -135,6 +135,283 @@ pub fn note(features: &mut DocumentFeatures, place: &str, contents: &[String]) {
     }
 }
 
+/// The most rows and columns of a code that is put together from cells.
+const MOST_CELLS: usize = 400;
+/// The points that one cell is drawn with.
+const POINTS_A_CELL: usize = 5;
+
+/// What the QR codes say that are given as cells, `true` for a dark cell: the cells are
+/// drawn as a picture with a light edge, and the picture is read.
+pub fn in_cells(rows: &[Vec<bool>]) -> Vec<String> {
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if rows.len() < 21 || width < 21 || rows.len() > MOST_CELLS || width > MOST_CELLS {
+        return Vec::new();
+    }
+    let edge = 4;
+    let (wide, high) = (
+        (width + 2 * edge) * POINTS_A_CELL,
+        (rows.len() + 2 * edge) * POINTS_A_CELL,
+    );
+    let mut grey = vec![255u8; wide * high];
+    for (y, row) in rows.iter().enumerate() {
+        for (x, _) in row.iter().enumerate().filter(|(_, dark)| **dark) {
+            for dy in 0..POINTS_A_CELL {
+                let start = ((y + edge) * POINTS_A_CELL + dy) * wide + (x + edge) * POINTS_A_CELL;
+                grey[start..start + POINTS_A_CELL].fill(0);
+            }
+        }
+    }
+    in_points(wide as u32, high as u32, &grey)
+}
+
+/// The codes that are drawn in a text with block characters, as cells. Each character is
+/// one cell wide and two cells high: `\u{2588}` is dark, `\u{2580}` dark above, `\u{2584}`
+/// dark below. Given are the cells of each run of ten lines or more, and for a run without
+/// half blocks also the cells with one cell a character.
+fn block_cells(text: &str) -> Vec<Vec<Vec<bool>>> {
+    let halves = |c: char| match c {
+        '\u{2588}' | '\u{2593}' => Some((true, true)),
+        '\u{2580}' => Some((true, false)),
+        '\u{2584}' => Some((false, true)),
+        ' ' | '\u{a0}' | '\u{2591}' | '\u{3000}' => Some((false, false)),
+        _ => None,
+    };
+    let mut found = Vec::new();
+    let mut run: Vec<Vec<(bool, bool)>> = Vec::new();
+    let mut close = |run: &mut Vec<Vec<(bool, bool)>>| {
+        if run.len() >= 10 && found.len() < 4 {
+            let whole = run.iter().flatten().all(|(top, bottom)| top == bottom);
+            let mut tall = Vec::new();
+            for line in run.iter() {
+                tall.push(line.iter().map(|half| half.0).collect());
+                tall.push(line.iter().map(|half| half.1).collect());
+            }
+            found.push(tall);
+            if whole {
+                found.push(
+                    run.iter()
+                        .map(|line| line.iter().map(|half| half.0).collect())
+                        .collect(),
+                );
+            }
+        }
+        run.clear();
+    };
+    for line in text.lines().take(100_000) {
+        let line = line.trim_end_matches(['\r', ' ', '\u{a0}']);
+        let cells: Vec<Option<(bool, bool)>> =
+            line.chars().take(MOST_CELLS + 1).map(halves).collect();
+        let blocks = cells
+            .iter()
+            .flatten()
+            .filter(|half| half.0 || half.1)
+            .count();
+        let known = cells.iter().flatten().count();
+        // A line of a code is made of these characters, but for a mark or two at its sides
+        let fits = cells.len() >= 11
+            && cells.len() <= MOST_CELLS
+            && blocks >= 3
+            && known + 2 >= cells.len();
+        match fits {
+            true => run.push(
+                cells
+                    .into_iter()
+                    .map(|half| half.unwrap_or((false, false)))
+                    .collect(),
+            ),
+            false => close(&mut run),
+        }
+    }
+    close(&mut run);
+    found
+}
+
+/// How dark a colour is that a page names: `#000`, `#1a1a1a`, `black`, `rgb(0,0,0)`.
+fn is_dark(colour: &str) -> Option<bool> {
+    let colour = colour.trim();
+    let parts: Vec<u32> = if let Some(digits) = colour.strip_prefix('#') {
+        let value = |text: &str| u32::from_str_radix(text, 16).ok();
+        match digits.len() {
+            3 => digits
+                .chars()
+                .map(|digit| value(&digit.to_string()).map(|number| number * 17))
+                .collect::<Option<Vec<_>>>()?,
+            6 | 8 if digits.is_ascii() => (0..3)
+                .map(|at| value(&digits[at * 2..at * 2 + 2]))
+                .collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        }
+    } else if let Some(inner) = colour.strip_prefix("rgb") {
+        inner
+            .trim_start_matches('a')
+            .trim_matches(['(', ')', ' '])
+            .split([',', ' ', '/'])
+            .filter(|part| !part.is_empty())
+            .take(3)
+            .map(|part| part.trim().parse::<f64>().ok().map(|number| number as u32))
+            .collect::<Option<Vec<_>>>()?
+    } else {
+        return match colour {
+            "black" | "navy" | "darkblue" | "midnightblue" | "maroon" | "darkred" | "darkgreen"
+            | "indigo" | "dimgray" | "dimgrey" | "darkslategray" => Some(true),
+            "white" | "transparent" | "snow" | "ivory" | "whitesmoke" | "ghostwhite" | "none" => {
+                Some(false)
+            }
+            _ => None,
+        };
+    };
+    match parts[..] {
+        [red, green, blue] => Some(red * 299 + green * 587 + blue * 114 < 128_000),
+        _ => None,
+    }
+}
+
+/// The codes that a page draws with the cells of a table, each cell with a dark or a light
+/// ground. `page` is the page in small letters.
+fn table_cells(page: &str) -> Vec<Vec<Vec<bool>>> {
+    let colour_of = |cell: &str| -> Option<bool> {
+        for mark in ["bgcolor", "background-color", "background"] {
+            let mut from = 0;
+            while let Some(at) = cell[from..].find(mark) {
+                let rest = cell[from + at + mark.len()..].trim_start();
+                from += at + mark.len();
+                let Some(rest) = rest.strip_prefix(['=', ':']) else {
+                    continue;
+                };
+                let rest = rest.trim_start().trim_start_matches(['"', '\'']);
+                let end = match rest.starts_with("rgb") {
+                    true => rest.find(')').map_or(rest.len(), |end| end + 1),
+                    false => rest
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '#'))
+                        .unwrap_or(rest.len()),
+                };
+                if let Some(dark) = is_dark(&rest[..end]) {
+                    return Some(dark);
+                }
+            }
+        }
+        None
+    };
+    let mut found = Vec::new();
+    for table in page.split("<table").skip(1).take(50) {
+        let mut rows: Vec<Vec<bool>> = Vec::new();
+        let mut coloured = 0;
+        for row in table.split("<tr").skip(1).take(MOST_CELLS + 1) {
+            let mut cells = Vec::new();
+            for cell in row.split("<td").skip(1).take(MOST_CELLS + 1) {
+                // The colour of the cell, or of what is the first thing in it
+                let end = cell.find("</td").unwrap_or(cell.len()).min(400);
+                let mut end = end;
+                while !cell.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let dark = colour_of(&cell[..end]);
+                coloured += dark.is_some() as usize;
+                cells.push(dark.unwrap_or(false));
+            }
+            if !cells.is_empty() {
+                rows.push(cells);
+            }
+        }
+        let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+        if rows.len() >= 21 && width >= 21 && coloured * 4 >= rows.len() * width && found.len() < 4
+        {
+            found.push(rows);
+        }
+    }
+    found
+}
+
+/// The text of a page as its reader sees the lines: without tags, a new line where the
+/// page starts one, and the block characters that are written as numbers as themselves.
+fn lines_of(page: &str) -> String {
+    let mut text = String::with_capacity(page.len());
+    let mut rest = page;
+    while let Some(at) = rest.find('<') {
+        text.push_str(&rest[..at]);
+        let tag = &rest[at..];
+        let end = tag.find('>').map_or(tag.len(), |end| end + 1);
+        let name = tag[1..end].trim_start_matches('/').to_ascii_lowercase();
+        if ["br", "div", "p", "tr", "pre", "li"]
+            .iter()
+            .any(|line| name.starts_with(line))
+        {
+            text.push('\n');
+        }
+        rest = &tag[end..];
+    }
+    text.push_str(rest);
+    for (written, character) in [
+        ("&#9608;", "\u{2588}"),
+        ("&#x2588;", "\u{2588}"),
+        ("&block;", "\u{2588}"),
+        ("&#9600;", "\u{2580}"),
+        ("&#x2580;", "\u{2580}"),
+        ("&uhblk;", "\u{2580}"),
+        ("&#9604;", "\u{2584}"),
+        ("&#x2584;", "\u{2584}"),
+        ("&lhblk;", "\u{2584}"),
+        ("&nbsp;", " "),
+        ("&#160;", " "),
+    ] {
+        if text.contains(written) {
+            text = text.replace(written, character);
+        }
+    }
+    text
+}
+
+/// Reads the QR codes that a text draws with block characters, and that a page draws with
+/// the cells of a table, and notes what they say. Such a code is no picture, so that a
+/// search for codes in pictures does not find it.
+pub fn note_text(features: &mut DocumentFeatures, place: &str, text: &str, is_page: bool) {
+    if text.len() > 8 << 20 {
+        return;
+    }
+    let mut drawn: Vec<(&str, Vec<String>)> = Vec::new();
+    let has_blocks = |text: &str| text.contains(['\u{2588}', '\u{2580}', '\u{2584}']);
+    let lines = match is_page {
+        true if has_blocks(text)
+            || text.contains("&#")
+            || text.contains("blk;")
+            || text.contains("&block;") =>
+        {
+            Some(lines_of(text))
+        }
+        true => None,
+        false => Some(text.to_string()),
+    };
+    if let Some(lines) = lines.filter(|lines| has_blocks(lines)) {
+        for cells in block_cells(&lines) {
+            drawn.push(("block characters", in_cells(&cells)));
+        }
+    }
+    if is_page && text.len() <= 4 << 20 {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("<table") {
+            for cells in table_cells(&lower) {
+                drawn.push(("the cells of a table", in_cells(&cells)));
+            }
+        }
+    }
+    let mut seen: Vec<String> = Vec::new();
+    for (how, contents) in drawn {
+        for content in contents {
+            if seen.contains(&content) {
+                continue;
+            }
+            features.found(
+                "qr_code_drawn",
+                "A QR code is not a picture but is drawn with characters, with the cells of a table or with boxes, which keeps it from a search for codes in pictures",
+                3,
+                &format!("{place}: drawn with {how}"),
+            );
+            note(features, place, std::slice::from_ref(&content));
+            seen.push(content);
+        }
+    }
+}
+
 /// Reads the QR codes of a picture file and notes what they say.
 pub fn note_picture(features: &mut DocumentFeatures, place: &str, bytes: &[u8]) {
     let contents = in_picture(bytes);
@@ -156,6 +433,22 @@ pub mod samples {
     pub fn points() -> (u32, u32, Vec<u8>) {
         let grey = image::load_from_memory(PNG).unwrap().into_luma8();
         (grey.width(), grey.height(), grey.into_raw())
+    }
+
+    /// The cells of that code, `true` for a dark one, without the light edge.
+    pub fn cells() -> Vec<Vec<bool>> {
+        let (width, height, grey) = points();
+        // One cell is four points wide, and the edge is four cells
+        let side = |points: u32| (points / 4 - 8) as usize;
+        (0..side(height))
+            .map(|row| {
+                (0..side(width))
+                    .map(|column| {
+                        grey[((row + 4) * 4 + 2) * width as usize + (column + 4) * 4 + 2] < 128
+                    })
+                    .collect()
+            })
+            .collect()
     }
 }
 
@@ -210,6 +503,132 @@ mod tests {
         let mut large = PNG.to_vec();
         large[16..24].copy_from_slice(&[0, 0, 0xea, 0x60, 0, 0, 0xea, 0x60]);
         assert!(in_picture(&large).is_empty());
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn codes_that_are_drawn_with_characters_or_table_cells_are_read() {
+        let cells = cells();
+        assert_eq!(in_cells(&cells), [ADDRESS]);
+        assert!(in_cells(&cells[..10]).is_empty());
+        assert!(in_cells(&vec![vec![true; 500]; 500]).is_empty());
+
+        let found = |text: &str, is_page: bool| {
+            let mut features = DocumentFeatures::default();
+            note_text(&mut features, "the text", text, is_page);
+            let ids: Vec<String> = features
+                .indicators
+                .iter()
+                .flat_map(|indicator| indicator.evidence.clone())
+                .collect();
+            (ids, features.text.contains(ADDRESS))
+        };
+        // Two characters a cell, one a cell, and half blocks with two rows a line
+        let doubled: String = cells
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|dark| if *dark { "\u{2588}\u{2588}" } else { "  " })
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        let single: String = cells
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|dark| if *dark { '\u{2588}' } else { ' ' })
+                    .collect::<String>()
+                    + "\r\n"
+            })
+            .collect();
+        let halves: String = cells
+            .chunks(2)
+            .map(|pair| {
+                (0..pair[0].len())
+                    .map(
+                        |at| match (pair[0][at], pair.get(1).is_some_and(|below| below[at])) {
+                            (true, true) => '\u{2588}',
+                            (true, false) => '\u{2580}',
+                            (false, true) => '\u{2584}',
+                            (false, false) => '\u{a0}',
+                        },
+                    )
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        for drawn in [&doubled, &single, &halves] {
+            let (evidence, searched) = found(&format!("Scan this:\n\n{drawn}\nThank you"), false);
+            assert_eq!(
+                evidence,
+                [
+                    "the text: drawn with block characters".to_string(),
+                    format!("the text: {ADDRESS}")
+                ]
+            );
+            assert!(searched);
+        }
+        // In a page, with the characters written as numbers and the lines as tags
+        let page = format!(
+            "<html><body><pre>{}</pre></body></html>",
+            halves
+                .replace('\u{2588}', "&#9608;")
+                .replace('\u{2580}', "&#x2580;")
+                .replace('\n', "<br>")
+        );
+        assert_eq!(found(&page, true).0.len(), 2);
+
+        // The cells of a table, with the colour written in three ways
+        let table = |dark: &str, light: &str| {
+            let rows: String = cells
+                .iter()
+                .map(|row| {
+                    let cells: String = row
+                        .iter()
+                        .map(|is_dark| if *is_dark { dark } else { light })
+                        .collect();
+                    format!("<TR>{cells}</TR>")
+                })
+                .collect();
+            format!("<html><body><p>Scan</p><TABLE cellspacing=0>{rows}</TABLE></body></html>")
+        };
+        for (dark, light) in [
+            (
+                "<TD BGCOLOR=\"#000000\"></TD>",
+                "<TD BGCOLOR=\"#FFFFFF\"></TD>",
+            ),
+            (
+                "<td style=\"width:4px;background-color: rgb(10, 10, 30)\"></td>",
+                "<td style=\"width:4px;background-color:white\"></td>",
+            ),
+            ("<td style='background:#123'></td>", "<td></td>"),
+        ] {
+            let (evidence, searched) = found(&table(dark, light), true);
+            assert_eq!(evidence[0], "the text: drawn with the cells of a table");
+            assert!(searched);
+        }
+        // A table and a text that are no code
+        let board = table("<td bgcolor=#333>x</td>", "<td bgcolor=#333>x</td>");
+        assert!(found(&board, true).0.is_empty());
+        assert!(found(&"\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}\n".repeat(40), false).0.is_empty());
+        assert!(found("plain text\nwith lines\n", false).0.is_empty());
+        // Colours
+        assert_eq!(is_dark("#000"), Some(true));
+        assert_eq!(is_dark("#fefefe"), Some(false));
+        assert_eq!(is_dark("rgba(0, 0, 0, 0.9)"), Some(true));
+        assert_eq!(is_dark("rgb(255 255 255)"), Some(false));
+        assert_eq!(is_dark("black"), Some(true));
+        assert_eq!(is_dark("#zz"), None);
+        assert_eq!(is_dark("#\u{e9}\u{e9}\u{e9}"), None);
+        assert_eq!(is_dark("url"), None);
+        // Text and pages that are broken or very long
+        let started = std::time::Instant::now();
+        found(&"<table><tr><td bgcolor=".repeat(200_000), true);
+        found(&"<td style='background:rgb(".repeat(200_000), true);
+        found(&"\u{2588}".repeat(2_000_000), false);
+        found(&"\u{2588}\u{2580} \n".repeat(300_000), false);
+        found(&"&#9608;<br>".repeat(300_000), true);
         assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
     }
 

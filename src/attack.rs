@@ -109,6 +109,7 @@ const OF: &[(&str, &[&str])] = &[
     ("pdf_script_takes_text", &["T1059.007", "T1027"]),
     ("ppt_runs_macro", &["T1059.005"]),
     ("ppt_runs_program", &["T1204.002"]),
+    ("qr_code_drawn", &["T1027"]),
     ("qr_code_url", &["T1566.002", "T1204.001"]),
     ("remote_template", &["T1221"]),
     ("ribbon_auto_start", &["T1204.002"]),

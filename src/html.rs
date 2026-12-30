@@ -13,6 +13,7 @@ const MOST_PACKED: usize = 5;
 
 /// Notes what a page does that harmful pages do. `name` says which page it is.
 pub fn checks(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: usize) {
+    crate::qr::note_text(features, name, &String::from_utf8_lossy(bytes), true);
     let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
 

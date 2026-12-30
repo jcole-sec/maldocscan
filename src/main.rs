@@ -185,6 +185,9 @@ struct Features {
     /// What the QR codes in the pictures of the file say. It is reported under `document`.
     #[serde(skip)]
     qr_codes: Vec<(i64, String)>,
+    /// What the QR codes say that pages draw with boxes. It is reported under `document`.
+    #[serde(skip)]
+    qr_drawn: Vec<(i64, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1997,6 +2000,7 @@ fn pdf_contents(features: &Features, depth: usize) -> Option<document::DocumentF
     if features.attachments.is_empty()
         && features.scripts.is_empty()
         && features.qr_codes.is_empty()
+        && features.qr_drawn.is_empty()
     {
         return None;
     }
@@ -2006,6 +2010,16 @@ fn pdf_contents(features: &Features, depth: usize) -> Option<document::DocumentF
     }
     if features.attachments.is_empty() && features.scripts.is_empty() {
         document.description = "QR codes in the pictures of the PDF".to_string();
+    }
+    for (number, content) in &features.qr_drawn {
+        let place = format!("page or form in object {number}");
+        document.found(
+            "qr_code_drawn",
+            "A QR code is not a picture but is drawn with characters, with the cells of a table or with boxes, which keeps it from a search for codes in pictures",
+            3,
+            &format!("{place}: drawn with boxes"),
+        );
+        qr::note(&mut document, &place, std::slice::from_ref(content));
     }
     for (number, content) in &features.qr_codes {
         qr::note(
@@ -2229,6 +2243,7 @@ fn pdf_features(data: &[u8]) -> Features {
         click_targets: found.click_targets,
         attachments: found.attachments,
         qr_codes: found.qr_codes,
+        qr_drawn: found.qr_drawn,
         scripts: found.scripts,
         script_texts: found.script_texts,
         properties: found.properties,
