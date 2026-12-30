@@ -29,6 +29,7 @@ mod objects;
 mod ole;
 mod onenote;
 mod ooxml;
+mod pcode;
 mod pdfcrypt;
 mod rtf;
 mod rules;
@@ -580,6 +581,11 @@ struct Cli {
     /// Excel tries by itself. Can be given more than once
     #[arg(long, value_name = "TEXT")]
     password: Vec<String>,
+
+    /// Put the compiled form (p-code) of every VBA module into the report, taken apart into
+    /// its instructions. Without this it is there only where it differs from the source
+    #[arg(long, default_value_t = false)]
+    pcode: bool,
 
     /// Rules in a part of the YARA language, to match against the file and what is taken out
     /// of it: a file, or a folder of .yar and .yara files
@@ -1470,6 +1476,15 @@ fn write_document_text_report(path: &Path, report: &Report) {
             ));
         }
         lines.push("The source of the macros is in the JSON report.".into());
+        if document
+            .macros
+            .iter()
+            .any(|module| !module.pcode.is_empty())
+        {
+            lines.push(
+                "The compiled form of the macros (p-code) is in the JSON report as well.".into(),
+            );
+        }
         lines.push(String::new());
     }
 
@@ -1876,6 +1891,7 @@ fn pdf_contents(features: &Features, depth: usize) -> Option<document::DocumentF
                 true => bytes,
                 false => Vec::new(),
             },
+            pcode: String::new(),
         });
     }
     for (name, text) in &features.script_texts {
@@ -1915,6 +1931,15 @@ fn extract(document: &document::DocumentFeatures, folder: &Path) -> Result<Optio
             module.size, module.name
         ));
         files.push((name, &module.bytes));
+        if !module.pcode.is_empty() {
+            let name = format!("pcode_{:02}_{safe}.txt", number + 1);
+            index.push(format!(
+                "{name}\tcompiled form of the macro\t{} bytes\t{}",
+                module.pcode.len(),
+                module.name
+            ));
+            files.push((name, module.pcode.as_bytes()));
+        }
     }
     let mut saved = BTreeSet::new();
     for embedded in &document.embedded {
@@ -2161,6 +2186,7 @@ fn main() {
         std::sync::atomic::Ordering::Relaxed,
     );
     let _ = crypt::GIVEN.set(cli.password.clone());
+    vba::SHOW_PCODE.store(cli.pcode, std::sync::atomic::Ordering::Relaxed);
 
     if cli.timeout.is_some() {
         eprintln!("note: --timeout is no longer used, as the program runs no other programs");
