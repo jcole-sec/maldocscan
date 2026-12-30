@@ -273,6 +273,108 @@ pub fn hidden_program(data: &[u8]) -> Option<u8> {
         .filter(|key| *key != 0)
 }
 
+/// A program that was found under a key of more than one byte, or under a key that is
+/// added to every byte.
+pub struct Hidden {
+    /// The key, for the report: `XOR key 13 9a 55 c7` or `ADD key 0x37`.
+    pub how: String,
+    /// The data without the key: from the start of the program on, if that was found.
+    pub plain: Vec<u8>,
+}
+
+/// The longest XOR key that is looked for.
+const LONGEST_KEY: usize = 16;
+
+/// Where the pattern is in the data. `first` is the first byte of the pattern.
+fn place_of(data: &[u8], pattern: &[u8]) -> Option<usize> {
+    let first = *pattern.first()?;
+    (0..data.len().checked_sub(pattern.len())? + 1)
+        .find(|&at| data[at] == first && data[at..].starts_with(pattern))
+}
+
+/// The data from where its program starts: the `MZ` before the text that every program
+/// has, if the header there names a place for the newer header that is inside the data or
+/// would be, were the data whole. `None` if there is no such start.
+pub fn from_program_start(plain: &[u8]) -> Option<&[u8]> {
+    let text = place_of(plain, PROGRAM_TEXT)?;
+    (text.saturating_sub(0x400)..text).rev().find_map(|at| {
+        let program = &plain[at..];
+        let newer = u32::from_le_bytes(program.get(0x3c..0x40)?.try_into().ok()?) as usize;
+        let fits = match program.get(newer..newer + 4) {
+            Some(mark) => mark == b"PE\0\0",
+            None => newer < 0x1000,
+        };
+        (program.starts_with(b"MZ") && newer > text - at && fits).then_some(program)
+    })
+}
+
+/// Finds a Windows program that is hidden with a key that is added to every byte, or with
+/// an XOR key of 2 to 16 bytes that is used over and over. Two bytes that are as far apart
+/// as the key is long are under the same byte of it, so their difference is the same as
+/// before: the text that every program has is looked for in those differences.
+pub fn hidden_wide(data: &[u8]) -> Option<Hidden> {
+    let data = &data[..data.len().min(MOST_SEARCHED)];
+    if data.len() < PROGRAM_TEXT.len() {
+        return None;
+    }
+    let carved = |plain: Vec<u8>| match from_program_start(&plain) {
+        Some(program) => program.to_vec(),
+        None => plain,
+    };
+    // A key that is added: the differences of neighbours, taken by subtraction
+    let steps = |bytes: &[u8]| -> Vec<u8> {
+        bytes
+            .windows(2)
+            .map(|pair| pair[1].wrapping_sub(pair[0]))
+            .collect()
+    };
+    if let Some(at) = place_of(&steps(data), &steps(PROGRAM_TEXT)) {
+        let key = data[at].wrapping_sub(PROGRAM_TEXT[0]);
+        if key != 0 {
+            let plain: Vec<u8> = data.iter().map(|byte| byte.wrapping_sub(key)).collect();
+            return Some(Hidden {
+                how: format!("ADD key 0x{key:02x}"),
+                plain: carved(plain),
+            });
+        }
+    }
+    for length in 2..=LONGEST_KEY {
+        let apart = |bytes: &[u8]| -> Vec<u8> {
+            bytes
+                .iter()
+                .zip(&bytes[length..])
+                .map(|(a, b)| a ^ b)
+                .collect()
+        };
+        let Some(at) = place_of(&apart(data), &apart(PROGRAM_TEXT)) else {
+            continue;
+        };
+        let mut key = vec![0u8; length];
+        for (offset, wanted) in PROGRAM_TEXT.iter().take(length).enumerate() {
+            key[(at + offset) % length] = data[at + offset] ^ wanted;
+        }
+        // The same byte all over is a key of one byte, or none: those are found elsewhere
+        if key.iter().all(|byte| *byte == key[0]) {
+            return None;
+        }
+        let plain: Vec<u8> = data
+            .iter()
+            .enumerate()
+            .map(|(place, byte)| byte ^ key[place % length])
+            .collect();
+        // The rest of the text has to come out as well
+        if !plain[at..].starts_with(PROGRAM_TEXT) {
+            continue;
+        }
+        let shown: Vec<String> = key.iter().map(|byte| format!("{byte:02x}")).collect();
+        return Some(Hidden {
+            how: format!("XOR key {}", shown.join(" ")),
+            plain: carved(plain),
+        });
+    }
+    None
+}
+
 pub fn xored(data: &[u8], key: u8) -> Vec<u8> {
     data.iter().map(|byte| byte ^ key).collect()
 }
@@ -309,9 +411,17 @@ pub fn note(features: &mut DocumentFeatures, place: &str, bytes: &[u8]) -> bool 
     if let Some(key) = hidden_program(bytes) {
         features.found(
             "hidden_program",
-            "A Windows program is hidden with a one-byte XOR key",
+            "A Windows program is hidden under a key",
             6,
             &format!("{place}: XOR key 0x{key:02x}"),
+        );
+        noted = true;
+    } else if let Some(hidden) = hidden_wide(bytes) {
+        features.found(
+            "hidden_program",
+            "A Windows program is hidden under a key",
+            6,
+            &format!("{place}: {}", hidden.how),
         );
         noted = true;
     }
@@ -414,5 +524,76 @@ mod tests {
         assert!(note(&mut features, "the end", &xored(&program, 0x77)));
         assert_eq!(features.indicators[0].id, "hidden_program");
         assert_eq!(features.indicators[0].evidence, ["the end: XOR key 0x77"]);
+    }
+
+    fn program() -> Vec<u8> {
+        let mut program =
+            b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00\xb8".to_vec();
+        program.resize(0x3c, 0);
+        program.extend(0x80u32.to_le_bytes());
+        program.extend(b"\x0e\x1f\xba\x0e\x00\xb4\x09\xcd\x21\xb8\x01\x4c\xcd\x21");
+        program.extend(PROGRAM_TEXT);
+        program.extend(b".\r\r\n$");
+        program.resize(0x80, 0);
+        program.extend(b"PE\0\0");
+        program.extend((0..400u32).map(|number| (number * 7 + number / 3) as u8));
+        program
+    }
+
+    #[test]
+    fn a_program_under_an_added_key_or_a_key_of_several_bytes_is_found() {
+        let program = program();
+        for key in 1..=255u8 {
+            let mut hidden = b"junk before".to_vec();
+            hidden.extend(program.iter().map(|byte| byte.wrapping_add(key)));
+            // A key of 0x80 is the same added as XORed, and is found as a key of one byte
+            if key != 0x80 {
+                let found = hidden_wide(&hidden).unwrap_or_else(|| panic!("key 0x{key:02x}"));
+                assert_eq!(found.how, format!("ADD key 0x{key:02x}"));
+                assert_eq!(found.plain, program);
+            }
+        }
+        let keys: [&[u8]; 4] = [
+            &[0x13, 0x9a],
+            &[0x13, 0x9a, 0x55, 0xc7],
+            &[1, 2, 3, 4, 5, 6, 7],
+            &[
+                9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 0xff, 0xfe, 0xfd, 0xfc, 0xfb, 0xfa,
+            ],
+        ];
+        for key in keys {
+            let hidden: Vec<u8> = b"\x00\x01\x02"
+                .iter()
+                .chain(&program)
+                .enumerate()
+                .map(|(place, byte)| byte ^ key[place % key.len()])
+                .collect();
+            let found = hidden_wide(&hidden).unwrap_or_else(|| panic!("{key:?}"));
+            let shown: Vec<String> = key.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(found.how, format!("XOR key {}", shown.join(" ")));
+            assert_eq!(found.plain, program);
+        }
+        // A program in the open, one under a key of one byte, and other data are not meant
+        assert!(hidden_wide(&program).is_none());
+        assert!(hidden_wide(&xored(&program, 0x41)).is_none());
+        assert!(hidden_wide(&[0x41; 4096]).is_none());
+        assert!(hidden_wide(b"short").is_none());
+        let other: Vec<u8> = (0..100_000u32)
+            .map(|number| (number.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        assert!(hidden_wide(&other).is_none());
+    }
+
+    #[test]
+    fn a_program_is_taken_from_its_start() {
+        let program = program();
+        let mut data = b"MZ is not the start, and neither is this MZ".to_vec();
+        data.extend(&program);
+        assert_eq!(from_program_start(&data), Some(&program[..]));
+        // The text alone, without a header before it
+        assert_eq!(from_program_start(PROGRAM_TEXT), None);
+        assert_eq!(from_program_start(&program[0x40..]), None);
+        // A header that is cut off before the newer header counts if that would be in reach
+        assert!(from_program_start(&program[..0x7c]).is_some());
     }
 }

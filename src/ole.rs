@@ -273,21 +273,38 @@ fn characters(data: &[u8], count: usize, has_flags: bool) -> String {
     }
 }
 
+/// Text of two bytes a character.
+fn characters_wide(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
 /// Notes that a part of the file was decrypted, and with what.
 fn decrypted(features: &mut DocumentFeatures, path: &str, opened: &crypt::Opened) {
-    match opened.is_default() {
-        true => features.found(
+    if opened.is_default() {
+        features.found(
             "default_password",
             "The file is encrypted with the password that Excel tries by itself (VelvetSweatshop): it opens without asking, while scanners see encrypted bytes. It was decrypted and read",
             4,
             path,
-        ),
-        false => features.found(
+        );
+    } else if crypt::is_named(&opened.password) {
+        features.found(
+            "password_in_message",
+            "A protected file opens with a password that the message names. Files are sent this way, with the password next to them, to get past scanners. It was decrypted and read",
+            4,
+            &format!("{path} opens with {}", opened.password),
+        );
+    } else {
+        features.found(
             "decrypted",
             "The file is protected with a password that was given. It was decrypted and read. Files are sent this way to get past scanners",
             2,
             path,
-        ),
+        );
     }
 }
 
@@ -726,6 +743,31 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
         ));
     }
     class(&mut features, "the file", &file.class);
+
+    // An Outlook message often names the password of what is attached to it: the words of
+    // its subject and its text are tried on the attachments
+    let mut shown = String::new();
+    for (property, is_wide) in [
+        ("0037001F", true),
+        ("0037001E", false),
+        ("1000001F", true),
+        ("1000001E", false),
+        ("10130102", false),
+    ] {
+        if let Some(entry) = file.stream(&format!("__substg1.0_{property}")) {
+            let bytes = file.read(entry, 1 << 20);
+            shown.push_str(&match is_wide {
+                true => characters_wide(&bytes),
+                false => String::from_utf8_lossy(&bytes).into_owned(),
+            });
+            shown.push('\n');
+        }
+    }
+    let (near, all) = match shown.trim().is_empty() {
+        true => (Vec::new(), Vec::new()),
+        false => mime::password_words(&mime::without_tags(&shown)),
+    };
+    let _named = crypt::name(near, all);
 
     let mut read_total = 0;
     for entry in &file.entries {
@@ -1424,5 +1466,32 @@ mod tests {
             nested = ole(&[("Package", &nested)]);
         }
         assert_eq!(ids(&examine(&nested)), ["embedded_object"]);
+    }
+
+    #[test]
+    fn an_attachment_of_an_outlook_message_opens_with_the_password_it_names() {
+        let archive: &[u8] = include_bytes!("../tests/data/protected_aes_128.zip");
+        let message = |text: &str| {
+            ole(&[
+                ("__properties_version1.0", &[0u8; 32]),
+                ("__substg1.0_0037001F", &wide("Scan")),
+                ("__substg1.0_1000001F", &wide(text)),
+                (
+                    "__attach_version1.0_#00000000/__substg1.0_37010102",
+                    archive,
+                ),
+                (
+                    "__attach_version1.0_#00000000/__substg1.0_3707001F",
+                    &wide("scan.zip\0"),
+                ),
+            ])
+        };
+        let features = examine(&message("Hello, the passcode for the file is Sesame42!"));
+        assert_eq!(ids(&features), ["password_in_message"]);
+        assert_eq!(
+            evidence(&features, "password_in_message"),
+            ["scan.zip: the archive opens with Sesame42!"]
+        );
+        assert_eq!(ids(&examine(&message("Hello"))), ["encrypted_archive"]);
     }
 }
