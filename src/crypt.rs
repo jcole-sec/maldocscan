@@ -10,7 +10,8 @@
 //! workbook stream of the older Excel files (RC4 and RC4 CryptoAPI).
 
 use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, KeyInit};
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 /// The password that Excel tries by itself.
@@ -36,17 +37,94 @@ impl Opened {
     }
 }
 
-/// The passwords that were given, for other kinds of files as well.
+/// How many of the words that a message says near the word "password" are tried on files
+/// whose password takes long to try.
+const MOST_NAMED: usize = 16;
+
+thread_local! {
+    /// The words of the message that is being read which may be the password of what is
+    /// attached to it: those that it says near the word "password", and all of them.
+    static NAMED: RefCell<(Vec<String>, Vec<String>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
+
+/// Keeps the words of a message as passwords to try until it is dropped.
+pub(crate) struct Named {
+    before: (Vec<String>, Vec<String>),
+}
+
+impl Drop for Named {
+    fn drop(&mut self) {
+        NAMED.with(|named| *named.borrow_mut() = std::mem::take(&mut self.before));
+    }
+}
+
+/// Notes the words of a message that may be the password of its attachments: `near` are
+/// those it says near the word "password", `all` every word of it. They are tried as long
+/// as what is given back is kept, next to those of a message that this one is inside of.
+pub(crate) fn name(near: Vec<String>, all: Vec<String>) -> Named {
+    NAMED.with(|named| {
+        let mut named = named.borrow_mut();
+        let before = named.clone();
+        let (first, second) = &mut *named;
+        for (known, new) in [(first, near), (second, all)] {
+            for word in new {
+                if !known.contains(&word) {
+                    known.push(word);
+                }
+            }
+        }
+        Named { before }
+    })
+}
+
+/// Whether a password is one that the message names, and was not given.
+pub(crate) fn is_named(password: &str) -> bool {
+    let is_given = GIVEN
+        .get()
+        .is_some_and(|given| given.iter().any(|given| given == password));
+    !is_given
+        && password != DEFAULT_PASSWORD
+        && NAMED.with(|named| {
+            let named = named.borrow();
+            named.0.iter().chain(&named.1).any(|word| word == password)
+        })
+}
+
+/// The passwords that were given, for other kinds of files as well, and the words that the
+/// message says near the word "password".
 pub(crate) fn given() -> Vec<String> {
-    GIVEN.get().cloned().unwrap_or_default()
+    let mut all = GIVEN.get().cloned().unwrap_or_default();
+    NAMED.with(|named| {
+        for word in named.borrow().0.iter().take(MOST_NAMED) {
+            if !all.contains(word) {
+                all.push(word.clone());
+            }
+        }
+    });
+    all
+}
+
+/// The passwords to try where trying is fast: those that were given, and every word of the
+/// message, those near the word "password" first.
+pub(crate) fn candidates() -> Vec<String> {
+    let mut all = given();
+    NAMED.with(|named| {
+        let named = named.borrow();
+        for word in named.0.iter().chain(&named.1) {
+            if !all.contains(word) {
+                all.push(word.clone());
+            }
+        }
+    });
+    all
 }
 
 /// The passwords to try: the one of Excel first.
 fn passwords() -> Vec<String> {
     let mut all = vec![DEFAULT_PASSWORD.to_string()];
-    for given in GIVEN.get().map(Vec::as_slice).unwrap_or_default() {
-        if !all.contains(given) {
-            all.push(given.clone());
+    for given in given() {
+        if !all.contains(&given) {
+            all.push(given);
         }
     }
     all
@@ -134,6 +212,27 @@ impl Aes {
         }
     }
 
+    fn encrypt_block(&self, block: &mut [u8]) {
+        let block = GenericArray::from_mut_slice(block);
+        match self {
+            Aes::Small(cipher) => cipher.encrypt_block(block),
+            Aes::Middle(cipher) => cipher.encrypt_block(block),
+            Aes::Large(cipher) => cipher.encrypt_block(block),
+        }
+    }
+
+    /// Decrypts or encrypts data in counter mode, with a counter that starts at one and is
+    /// written low byte first, as the AES encryption of ZIP files has it.
+    pub(crate) fn apply_counted(&self, data: &mut [u8]) {
+        for (number, piece) in data.chunks_mut(16).enumerate() {
+            let mut block = (number as u128 + 1).to_le_bytes();
+            self.encrypt_block(&mut block);
+            for (byte, mask) in piece.iter_mut().zip(block) {
+                *byte ^= mask;
+            }
+        }
+    }
+
     /// Decrypts whole blocks, each for itself. What is left over of the data stays as it is.
     fn decrypt_each(&self, data: &mut [u8]) {
         for block in data.chunks_exact_mut(16) {
@@ -157,6 +256,66 @@ impl Aes {
             before = kept;
         }
     }
+}
+
+/// HMAC with SHA-1, for one key.
+pub(crate) struct HmacSha1 {
+    inner: sha1::Sha1,
+    outer: sha1::Sha1,
+}
+
+impl HmacSha1 {
+    pub(crate) fn new(key: &[u8]) -> HmacSha1 {
+        use sha2::Digest;
+        let mut block = [0u8; 64];
+        match key.len() > 64 {
+            true => block[..20].copy_from_slice(&Hash::Sha1.of(&[key])),
+            false => block[..key.len()].copy_from_slice(key),
+        }
+        let mut inner = sha1::Sha1::new();
+        inner.update(block.map(|byte| byte ^ 0x36));
+        let mut outer = sha1::Sha1::new();
+        outer.update(block.map(|byte| byte ^ 0x5c));
+        HmacSha1 { inner, outer }
+    }
+
+    pub(crate) fn of(&self, parts: &[&[u8]]) -> Vec<u8> {
+        use sha2::Digest;
+        let mut inner = self.inner.clone();
+        for part in parts {
+            inner.update(part);
+        }
+        let mut outer = self.outer.clone();
+        outer.update(inner.finalize());
+        outer.finalize().to_vec()
+    }
+}
+
+/// One block of twenty bytes of the key that PBKDF2 with HMAC-SHA-1 makes from a password.
+/// The blocks are numbered from one.
+pub(crate) fn pbkdf2_sha1_block(hmac: &HmacSha1, salt: &[u8], rounds: u32, number: u32) -> Vec<u8> {
+    let mut last = hmac.of(&[salt, &number.to_be_bytes()]);
+    let mut block = last.clone();
+    for _ in 1..rounds {
+        last = hmac.of(&[&last]);
+        for (byte, more) in block.iter_mut().zip(&last) {
+            *byte ^= more;
+        }
+    }
+    block
+}
+
+/// PBKDF2 with HMAC-SHA-1: `length` bytes of key from a password.
+pub(crate) fn pbkdf2_sha1(password: &[u8], salt: &[u8], rounds: u32, length: usize) -> Vec<u8> {
+    let hmac = HmacSha1::new(password);
+    let mut key = Vec::with_capacity(length + 20);
+    let mut number = 1u32;
+    while key.len() < length {
+        key.extend(pbkdf2_sha1_block(&hmac, salt, rounds, number));
+        number += 1;
+    }
+    key.truncate(length);
+    key
 }
 
 /// The RC4 cipher.
@@ -708,6 +867,63 @@ pub mod samples {
 mod tests {
     use super::samples::*;
     use super::*;
+
+    #[test]
+    fn keys_from_passwords_give_the_known_results() {
+        // RFC 2202 and RFC 6070
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(
+            hex(&HmacSha1::new(b"Jefe").of(&[b"what do ya want ", b"for nothing?"])),
+            "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+        );
+        assert_eq!(
+            hex(&HmacSha1::new(&[0xaa; 80])
+                .of(&[b"Test Using Larger Than Block-Size Key - Hash Key First"])),
+            "aa4ae5e15272d00e95705637ce8a3b55ed402112"
+        );
+        assert_eq!(
+            hex(&pbkdf2_sha1(b"password", b"salt", 2, 20)),
+            "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"
+        );
+        assert_eq!(
+            hex(&pbkdf2_sha1(
+                b"passwordPASSWORDpassword",
+                b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
+                4096,
+                25
+            )),
+            "3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038"
+        );
+        // NIST SP 800-38A, F.5.1, with its counter written as this mode writes it: the first
+        // block of the key stream is the encryption of the counter
+        let cipher = Aes::new(&[
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6, 0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf,
+            0x4f, 0x3c,
+        ])
+        .unwrap();
+        let mut block = *b"\x6b\xc1\xbe\xe2\x2e\x40\x9f\x96\xe9\x3d\x7e\x11\x73\x93\x17\x2a";
+        cipher.encrypt_block(&mut block);
+        assert_eq!(hex(&block), "3ad77bb40d7a3660a89ecaf32466ef97");
+        let mut data = vec![7u8; 40];
+        cipher.apply_counted(&mut data);
+        cipher.apply_counted(&mut data);
+        assert_eq!(data, vec![7u8; 40]);
+    }
+
+    #[test]
+    fn words_of_a_message_are_tried_while_it_is_read() {
+        assert!(!candidates().contains(&"Sesame42".to_string()));
+        {
+            let _outer = name(vec!["Sesame42".to_string()], vec!["open".to_string()]);
+            let _inner = name(vec![], vec!["other".to_string()]);
+            assert!(given().contains(&"Sesame42".to_string()));
+            assert!(!given().contains(&"open".to_string()));
+            let all = candidates();
+            assert!(all.contains(&"open".to_string()) && all.contains(&"other".to_string()));
+            assert!(is_named("Sesame42") && is_named("other") && !is_named("nothing"));
+        }
+        assert!(!candidates().contains(&"Sesame42".to_string()) && !is_named("Sesame42"));
+    }
 
     #[test]
     fn the_ciphers_and_hashes_give_the_known_results() {

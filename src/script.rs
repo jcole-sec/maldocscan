@@ -10,7 +10,18 @@ use std::sync::OnceLock;
 
 /// The endings of the names of script files.
 pub const ENDINGS: &[&str] = &[
-    "js", "jse", "vbs", "vbe", "wsf", "wsh", "ps1", "psm1", "bat", "cmd", "sct",
+    "js",
+    "jse",
+    "vbs",
+    "vbe",
+    "wsf",
+    "wsh",
+    "ps1",
+    "psm1",
+    "bat",
+    "cmd",
+    "sct",
+    "settingcontent-ms",
 ];
 
 /// What is searched in a script: the name of the indicator, what it says, its weight and
@@ -59,6 +70,101 @@ const SEARCHED: &[(&str, &str, i64, &str)] = &[
         r"(?i)((?:%u[0-9a-f]{4}){4,})",
     ),
 ];
+
+/// The characters that each character from the tab to the tilde stands for in an encoded
+/// script, in the three ways that the Script Encoder of Microsoft changes between.
+#[rustfmt::skip]
+const ENCODED: [[u8; 119]; 3] = [
+    [
+        0x57, 0x4a, 0x0b, 0x0c, 0x4a, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x2e, 0x47, 0x7a, 0x56, 0x42, 0x6a, 0x2f, 0x26, 0x49,
+        0x41, 0x34, 0x32, 0x5b, 0x76, 0x72, 0x43, 0x38, 0x39, 0x70, 0x45, 0x68, 0x71, 0x4f, 0x09, 0x62,
+        0x44, 0x23, 0x75, 0x4a, 0x7e, 0x4a, 0x5e, 0x40, 0x77, 0x4a, 0x61, 0x5d, 0x22, 0x4b, 0x6f, 0x4e,
+        0x3b, 0x4c, 0x50, 0x67, 0x2a, 0x7d, 0x74, 0x54, 0x2b, 0x2d, 0x2c, 0x30, 0x6e, 0x6b, 0x66, 0x35,
+        0x25, 0x21, 0x64, 0x4d, 0x52, 0x63, 0x3f, 0x7b, 0x78, 0x29, 0x28, 0x73, 0x59, 0x33, 0x7f, 0x6d,
+        0x55, 0x53, 0x7c, 0x3a, 0x5f, 0x65, 0x46, 0x58, 0x31, 0x69, 0x6c, 0x5a, 0x48, 0x27, 0x5c, 0x3d,
+        0x24, 0x79, 0x37, 0x60, 0x51, 0x20, 0x36,
+    ],
+    [
+        0x6e, 0x4c, 0x0b, 0x0c, 0x4c, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x2d, 0x75, 0x52, 0x60, 0x71, 0x5e, 0x49, 0x5c, 0x62,
+        0x7d, 0x29, 0x36, 0x20, 0x7c, 0x7a, 0x7f, 0x6b, 0x63, 0x33, 0x2b, 0x68, 0x51, 0x66, 0x76, 0x31,
+        0x64, 0x54, 0x43, 0x4c, 0x3a, 0x4c, 0x7e, 0x4c, 0x45, 0x2c, 0x2a, 0x74, 0x27, 0x37, 0x44, 0x79,
+        0x59, 0x2f, 0x6f, 0x26, 0x72, 0x6a, 0x39, 0x7b, 0x3f, 0x38, 0x77, 0x67, 0x53, 0x47, 0x34, 0x78,
+        0x5d, 0x30, 0x23, 0x5a, 0x5b, 0x6c, 0x48, 0x55, 0x70, 0x69, 0x2e, 0x4c, 0x21, 0x24, 0x4e, 0x50,
+        0x09, 0x56, 0x73, 0x35, 0x61, 0x4b, 0x58, 0x3b, 0x57, 0x22, 0x6d, 0x4d, 0x25, 0x28, 0x46, 0x4a,
+        0x32, 0x41, 0x3d, 0x5f, 0x4f, 0x42, 0x65,
+    ],
+    [
+        0x7b, 0x41, 0x0b, 0x0c, 0x41, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x32, 0x30, 0x21, 0x29, 0x5b, 0x38, 0x33, 0x3d, 0x58,
+        0x3a, 0x35, 0x65, 0x39, 0x5c, 0x56, 0x73, 0x66, 0x4e, 0x45, 0x6b, 0x62, 0x59, 0x78, 0x5e, 0x7d,
+        0x4a, 0x6d, 0x71, 0x41, 0x60, 0x41, 0x53, 0x40, 0x42, 0x27, 0x48, 0x72, 0x75, 0x31, 0x37, 0x4d,
+        0x52, 0x22, 0x54, 0x6a, 0x47, 0x64, 0x2d, 0x20, 0x7f, 0x2e, 0x4c, 0x5d, 0x7e, 0x6c, 0x6f, 0x79,
+        0x74, 0x43, 0x26, 0x76, 0x25, 0x24, 0x2b, 0x28, 0x23, 0x41, 0x34, 0x09, 0x2a, 0x44, 0x3f, 0x77,
+        0x3b, 0x55, 0x69, 0x61, 0x63, 0x50, 0x67, 0x51, 0x49, 0x4f, 0x46, 0x68, 0x7c, 0x36, 0x70, 0x6e,
+        0x7a, 0x2f, 0x5f, 0x4b, 0x5a, 0x2c, 0x57,
+    ],
+];
+/// Which of the three ways is used for a character, by its place in the script.
+#[rustfmt::skip]
+const WHICH: [u8; 64] = [0, 1, 2, 0, 1, 2, 1, 2, 2, 1, 2, 1, 0, 2, 1, 2, 0, 2, 1, 2, 0, 0, 1, 2, 2, 1, 0, 2, 1, 2, 2, 1, 0, 0, 2, 1, 2, 1, 2, 0, 2, 0, 0, 1, 2, 0, 2, 1, 0, 2, 1, 2, 0, 0, 1, 2, 2, 0, 0, 1, 2, 0, 2, 1];
+
+/// A number that an encoded script states: six letters of Base64 and two equals signs.
+fn stated(letters: &str) -> Option<u32> {
+    let bytes = crate::mime::base64(letters.as_bytes());
+    (letters.len() == 8 && letters.ends_with("==") && bytes.len() == 4)
+        .then(|| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// The encoded scripts in a text (`#@~^ ... ^#~@`, as `.vbe` and `.jse` files and scripts
+/// with the language `VBScript.Encode` or `JScript.Encode` have them), decoded. With each
+/// is whether its checksum fits what was decoded.
+pub fn decoded(text: &str) -> Vec<(String, bool)> {
+    static ENCODED_SCRIPT: OnceLock<Regex> = OnceLock::new();
+    let encoded = ENCODED_SCRIPT.get_or_init(|| {
+        Regex::new(r"(?s)#@~\^[A-Za-z0-9+/]{6}==(.*?)([A-Za-z0-9+/]{6}==)\^#~@")
+            .expect("a fixed pattern")
+    });
+    let mut found = Vec::new();
+    for script in encoded.captures_iter(text).take(100) {
+        let mut plain = String::with_capacity(script[1].len());
+        let mut sum = 0u32;
+        let mut place = 0usize;
+        let mut characters = script[1].chars().peekable();
+        while let Some(mut character) = characters.next() {
+            // The characters that would end the script or its tag are written with an @
+            if character == '@' {
+                let stands_for = match characters.peek() {
+                    Some('&') => Some('\n'),
+                    Some('#') => Some('\r'),
+                    Some('*') => Some('>'),
+                    Some('!') => Some('<'),
+                    Some('$') => Some('@'),
+                    _ => None,
+                };
+                if let Some(meant) = stands_for {
+                    characters.next();
+                    character = meant;
+                }
+            }
+            let code = character as u32;
+            if code < 128 {
+                let is_changed = (code == 9 || code > 31) && !matches!(character, '<' | '>' | '@');
+                if is_changed {
+                    character = ENCODED[WHICH[place % 64] as usize][code as usize - 9] as char;
+                }
+                place += 1;
+            }
+            sum = sum.wrapping_add(character as u32);
+            plain.push(character);
+        }
+        if !plain.trim().is_empty() {
+            found.push((plain, stated(&script[2]) == Some(sum)));
+        }
+    }
+    found
+}
 
 fn patterns() -> &'static Vec<Regex> {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
@@ -209,16 +315,24 @@ pub fn examine(data: &[u8]) -> DocumentFeatures {
     let mut features = DocumentFeatures::default();
     let text = text_of(data);
     features.description = description(&text).to_string();
+    if features.setting_content("the file", data) {
+        features.description = "Windows settings shortcut (SettingContent-ms)".to_string();
+        features.text.push_str(&text);
+        features.text.push('\n');
+        return features;
+    }
     if text.trim_start().starts_with("#@~^") || text.contains("#@~^") && text.contains("^#~@") {
         features.found(
             "encoded_script",
-            "The script is in the encoded form of the Windows Script Host, which hides its text",
+            "A script is in the encoded form of the Windows Script Host, which hides its text",
             3,
-            "#@~^",
+            "the script",
         );
-        features
-            .analysis_notes
-            .push("the encoded script was not decoded: its text was not searched".to_string());
+        if decoded(&text).is_empty() {
+            features
+                .analysis_notes
+                .push("the encoded script was not decoded: its text was not searched".to_string());
+        }
     }
     checks(&mut features, "the script", &text);
     // A script of one very long line is packed or put together by a program
@@ -320,7 +434,10 @@ mod tests {
 
         let encoded = examine(b"#@~^EQAAAA==\x7fAb.YJ3mDKP`Ebb4IAAA==^#~@");
         assert_eq!(ids(&encoded), ["encoded_script"]);
-        assert_eq!(encoded.analysis_notes.len(), 1);
+        assert!(encoded.analysis_notes.is_empty());
+        // One that cannot be decoded is said to be unread
+        let broken = examine(b"#@~^EQAAAA==\x7fAb.YJ3mDKP`Ebb4IAAA==");
+        assert_eq!(broken.analysis_notes.len(), 1);
 
         assert!(is_script("js", b"var a = 1;"));
         assert!(!is_script(
@@ -329,5 +446,24 @@ mod tests {
         ));
         assert!(!is_script("txt", b"var a = 1;"));
         assert!(!is_script("js", b""));
+    }
+
+    #[test]
+    fn encoded_scripts_are_decoded() {
+        // A script that the Script Encoder of Microsoft wrote, from a posting of November
+        // 2000 to the vuln-dev mailing list, and what it stands for. The checksum that the
+        // encoder wrote fits what is decoded here
+        let written = "'**Start Encode**#@~^JQAAAA==@#@&K4b/,k/,L!dY,/G:\u{7f}PdO!wk9~Y\u{7f}/Y@#@&FQsAAA==^#~@";
+        assert_eq!(
+            decoded(written),
+            [("\r\nThis is just some stupid test\r\n".to_string(), true)]
+        );
+        // Changed afterwards, the checksum does not fit
+        let changed = written.replace("K4b/", "K4b!");
+        assert_eq!(
+            decoded(&changed).first().map(|script| script.1),
+            Some(false)
+        );
+        assert!(decoded("#@~^ nothing ^#~@ #@~^AAAAAA==AAAAAA==^#~@").is_empty());
     }
 }

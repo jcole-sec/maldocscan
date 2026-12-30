@@ -170,6 +170,9 @@ struct Features {
     /// The JavaScript of the file. It is reported under `document`.
     #[serde(skip)]
     scripts: Vec<(i64, String)>,
+    /// Text that a script takes from elsewhere in the file. It is reported under `document`.
+    #[serde(skip)]
+    script_texts: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -335,11 +338,68 @@ impl Report {
 
 /// The endings of the file names that are analyzed in a folder.
 const DOCUMENT_ENDINGS: &[&str] = &[
-    "pdf", "rtf", "docx", "docm", "dotx", "dotm", "xlsx", "xlsm", "xltx", "xltm", "xlam", "xlsb",
-    "pptx", "pptm", "potx", "potm", "ppsx", "ppsm", "ppam", "sldx", "sldm", "doc", "dot", "xls",
-    "xlt", "xla", "xlm", "ppt", "pot", "pps", "ppa", "msg", "one", "eml", "mht", "mhtml", "lnk",
-    "htm", "html", "hta", "svg", "zip", "iso", "img", "gz", "rar", "7z", "cab", "vhd", "vhdx",
-    "js", "jse", "vbs", "vbe", "wsf", "wsh", "ps1", "psm1", "bat", "cmd", "sct",
+    "pdf",
+    "rtf",
+    "docx",
+    "docm",
+    "dotx",
+    "dotm",
+    "xlsx",
+    "xlsm",
+    "xltx",
+    "xltm",
+    "xlam",
+    "xlsb",
+    "pptx",
+    "pptm",
+    "potx",
+    "potm",
+    "ppsx",
+    "ppsm",
+    "ppam",
+    "sldx",
+    "sldm",
+    "doc",
+    "dot",
+    "xls",
+    "xlt",
+    "xla",
+    "xlm",
+    "ppt",
+    "pot",
+    "pps",
+    "ppa",
+    "msg",
+    "one",
+    "eml",
+    "mht",
+    "mhtml",
+    "lnk",
+    "htm",
+    "html",
+    "hta",
+    "svg",
+    "zip",
+    "iso",
+    "img",
+    "gz",
+    "rar",
+    "7z",
+    "cab",
+    "vhd",
+    "vhdx",
+    "js",
+    "jse",
+    "vbs",
+    "vbe",
+    "wsf",
+    "wsh",
+    "ps1",
+    "psm1",
+    "bat",
+    "cmd",
+    "sct",
+    "settingcontent-ms",
 ];
 
 /// The kinds of files that are read.
@@ -494,8 +554,8 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     json: bool,
 
-    /// A password to try on encrypted Office files and PDFs, next to the one that Excel tries by
-    /// itself. Can be given more than once
+    /// A password to try on encrypted Office files, PDFs and ZIP archives, next to the one that
+    /// Excel tries by itself. Can be given more than once
     #[arg(long, value_name = "TEXT")]
     password: Vec<String>,
 
@@ -1685,6 +1745,17 @@ fn pdf_contents(features: &Features, depth: usize) -> Option<document::DocumentF
             },
         });
     }
+    for (name, text) in &features.script_texts {
+        document.found(
+            "pdf_script_takes_text",
+            "A script of the PDF takes text from an annotation or from the properties of the file and runs it: code is kept there so that it is not found where scripts are looked for",
+            5,
+            &format!("{name}: {}", text.chars().take(80).collect::<String>()),
+        );
+        script::checks(&mut document, name, text);
+        document.text.push_str(text);
+        document.text.push('\n');
+    }
     Some(document)
 }
 
@@ -1861,6 +1932,7 @@ fn pdf_features(data: &[u8]) -> Features {
         click_targets: found.click_targets,
         attachments: found.attachments,
         scripts: found.scripts,
+        script_texts: found.script_texts,
     };
 
     features.exploit_signals = exploit_signal_summary(&features);

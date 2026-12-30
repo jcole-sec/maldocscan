@@ -55,6 +55,30 @@ fn plain(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Text with `%20` and its kin put back.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut plain = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let code = (bytes[at] == b'%')
+            .then(|| text.get(at + 1..at + 3))
+            .flatten()
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        match code {
+            Some(byte) => {
+                plain.push(byte);
+                at += 3;
+            }
+            None => {
+                plain.push(bytes[at]);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&plain).into_owned()
+}
+
 /// The tags with the given name in XML text. The name is given without its prefix.
 fn tags<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
     let pattern = Regex::new(&format!(r"<(?:\w+:)?{}\b[^>]*>", regex::escape(name)))
@@ -322,6 +346,11 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
 
     let mut types = String::new();
     let mut read_total = 0;
+    // The actions of the shapes of a presentation, and where the relationships of its parts
+    // point: an action names its program through a relationship
+    let mut actions: Vec<(String, String, String, bool)> = Vec::new();
+    let mut targets: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::new();
     // The cells of the sheets of a workbook, to work out what its macros build
     let mut book = crate::cells::Book::default();
     for entry in &entries {
@@ -390,6 +419,15 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
                 types = xml.to_string();
             } else if ending == "rels" {
                 relationships(&mut features, name, &xml);
+                if lower.starts_with("ppt/") {
+                    for tag in tags(&xml, "Relationship") {
+                        if let (Some(id), Some(target)) =
+                            (attribute(tag, "Id"), attribute(tag, "Target"))
+                        {
+                            targets.insert((name.to_string(), id), target);
+                        }
+                    }
+                }
                 if lower.starts_with("xl/_rels/workbook.") {
                     for tag in tags(&xml, "Relationship") {
                         if let (Some(id), Some(part)) =
@@ -402,6 +440,16 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
             } else {
                 content(&mut features, name, &xml);
                 workbook_cells(&mut features, &mut book, name, &xml);
+                if lower.starts_with("ppt/") {
+                    for (tag_name, over) in [("hlinkClick", false), ("hlinkMouseOver", true)] {
+                        for tag in tags(&xml, tag_name) {
+                            if let Some(action) = attribute(tag, "action") {
+                                let id = attribute(tag, "id").unwrap_or_default();
+                                actions.push((name.to_string(), id, action, over));
+                            }
+                        }
+                    }
+                }
             }
         } else {
             if is_embedded && !lower.contains("/activex/") {
@@ -424,6 +472,45 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
             if let Some(inner) = ole::inside(&bytes, depth) {
                 features.absorb(inner, name);
             }
+        }
+    }
+    for (part, id, action, over) in actions {
+        let lower = action.to_ascii_lowercase();
+        let (folder, file) = part.rsplit_once('/').unwrap_or(("", &part));
+        let target = targets
+            .get(&(format!("{folder}/_rels/{file}.rels"), id))
+            .map(|target| percent_decoded(target))
+            .unwrap_or_default();
+        let when = match over {
+            true => "when the mouse moves over a shape",
+            false => "on a click",
+        };
+        if lower.starts_with("ppaction://program") {
+            features.found(
+                "ppt_runs_program",
+                "A shape of a presentation starts a program when it is clicked or when the mouse moves over it",
+                6,
+                &format!("{part}: {when}: {target}"),
+            );
+            features.text.push_str(&target);
+            features.text.push('\n');
+        } else if lower.starts_with("ppaction://macro") {
+            features.found(
+                "ppt_runs_macro",
+                "A shape of a presentation runs a macro when it is clicked or when the mouse moves over it",
+                match over {
+                    true => 3,
+                    false => 1,
+                },
+                &format!("{part}: {when}: {action}"),
+            );
+        } else if lower.starts_with("ppaction://ole") && over {
+            features.found(
+                "ppt_opens_object",
+                "An embedded object of a presentation is opened when the mouse moves over a shape",
+                3,
+                &format!("{part}: {action}"),
+            );
         }
     }
     book.finish(&mut features);
@@ -972,5 +1059,58 @@ mod tests {
         }
         let features = examine(b"PK\x03\x04 not really");
         assert_eq!(features.description, "Office document (Office Open XML)");
+    }
+
+    #[test]
+    fn actions_of_a_presentation_that_start_programs_are_found() {
+        let slide = br#"<p:sld><a:hlinkMouseOver r:id="rId2" action="ppaction://program"/><a:hlinkClick r:id="rId3" action="ppaction://hlinksldjump"/><a:hlinkClick r:id="" action="ppaction://macro?name=Module1.Start"/></p:sld>"#;
+        let rels = br#"<Relationships><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="powershell.exe%20-w%20hidden" TargetMode="External"/><Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slide2.xml"/></Relationships>"#;
+        // The relationships are read whether they come before the slide or after it
+        for parts in [
+            [
+                ("ppt/slides/slide1.xml", &slide[..]),
+                ("ppt/slides/_rels/slide1.xml.rels", &rels[..]),
+            ],
+            [
+                ("ppt/slides/_rels/slide1.xml.rels", &rels[..]),
+                ("ppt/slides/slide1.xml", &slide[..]),
+            ],
+        ] {
+            let mut files = vec![("[Content_Types].xml", TYPES.as_bytes())];
+            files.extend(parts);
+            let features = examine(&crate::zip::samples::zip(&files, true));
+            assert_eq!(ids(&features), ["ppt_runs_macro", "ppt_runs_program"]);
+            assert_eq!(
+                features.indicators[1].evidence,
+                ["ppt/slides/slide1.xml: when the mouse moves over a shape: powershell.exe -w hidden"]
+            );
+        }
+        assert_eq!(percent_decoded("a%20b%zz%4"), "a b%zz%4");
+    }
+
+    #[test]
+    fn a_settings_shortcut_that_is_embedded_is_read() {
+        let shortcut = br#"<?xml version="1.0" encoding="UTF-8"?><PCSettings><SearchableContent xmlns="http://schemas.microsoft.com/Search/2013/SettingContent"><ApplicationInformation><DeepLink>%windir%\system32\cmd.exe /c
+            calc.exe</DeepLink></ApplicationInformation></SearchableContent></PCSettings>"#;
+        let features = examine(&word(
+            "",
+            &[("word/embeddings/a.SettingContent-ms", shortcut)],
+        ));
+        assert_eq!(
+            ids(&features),
+            [
+                "embedded_object",
+                "setting_content_command",
+                "script_runs_program"
+            ]
+        );
+        assert_eq!(
+            features.indicators[1].evidence,
+            [r"word/embeddings/a.SettingContent-ms: %windir%\system32\cmd.exe /c calc.exe"]
+        );
+        // Text that only names the tags is none
+        let mut other = DocumentFeatures::default();
+        assert!(!other.setting_content("x", b"<PCSettings></PCSettings>"));
+        assert!(other.setting_content("x", b"<PCSettings><DeepLink>"));
     }
 }

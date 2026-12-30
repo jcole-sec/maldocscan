@@ -391,13 +391,18 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
                     .unwrap_or(0);
                 // The first bytes of a program under a key can be the same as those of a line end
                 let program = crate::shellcode::hidden_program(overlay);
+                let wide = match program {
+                    Some(_) => false,
+                    None => crate::shellcode::hidden_wide(overlay).is_some(),
+                };
                 let start = match program {
                     Some(key) if overlay.starts_with(&[b'M' ^ key, b'Z' ^ key]) => 0,
+                    _ if wide => 0,
                     _ => start,
                 };
                 // Text there is in the text of the file already. A program under a key can look
                 // like text, as the zero bytes in it all become the same letter
-                if !crate::decode::is_text(&overlay[start..]) || program.is_some() {
+                if !crate::decode::is_text(&overlay[start..]) || program.is_some() || wide {
                     crate::decode::bytes(&mut features, &overlay[start..], "data after the end");
                 }
             }
