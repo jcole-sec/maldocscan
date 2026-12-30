@@ -14,6 +14,8 @@ The application builds on Linux, Windows and macOS with no additional component 
 - Opens protected archives and documents with the password that the message names
 - Works out what Excel 4.0 macros build from their cells while they run, and finds addresses that are kept in the cells of a sheet as numbers or as shifted letters
 - Names the link of a PDF that the reader is meant to click, and reads PDFs that are encrypted but open without a password
+- Names the techniques of MITRE ATT&CK that its indicators stand for, and lists what a file says about itself (author, template, times)
+- Matches rules of your own, in a part of the YARA language, also against what was unpacked
 - Looks into documents that are inside documents
 - Tells the kind of a file from its content, whatever its name says
 - Produces risk scoring and severity (`informational`, `low`, `medium`, `high`)
@@ -388,6 +390,35 @@ Next to the source a VBA project keeps a compiled form of its macros, and Office
 
 Each of these is an indicator with a weight. The weights of the indicators that were found, and the URL checks, add up to the score.
 
+## Rules of your own
+
+With `--rules` the program matches rules that are written in a part of the YARA language. A rule is matched against the file as it is, and against everything that was taken out of it: embedded and attached files, the source of macros and scripts, and text that was unpacked or worked out. So a rule for an address or a command also matches where a macro only builds it while it runs.
+
+```
+rule names_the_host : campaign {
+    meta:
+        description = "Names a host that is watched"
+        weight = 9
+    strings:
+        $host = "one.example.test" nocase ascii wide
+        $ole = { D0 CF 11 E0 [4-8] ?? 00 }
+        $get = /certutil\s+-urlcache/i
+    condition:
+        $host or ($ole at 0 and $get)
+}
+```
+
+A rule that matches is an indicator with the name `rule_<name>`, the `description` of its `meta`, and as evidence where it matched and the first place of each string. It adds the `weight` of its `meta` to the score (0 to 20), or 5 if it states none. A `private` rule is not reported.
+
+| What is read | |
+|---|---|
+| Strings | Text with `nocase`, `wide`, `ascii` and `fullword`. Hex strings with `??`, half bytes (`4?`, `?4`), jumps (`[4]`, `[2-6]`, `[2-]`) and alternatives (`( AA \| BB CC )`). Regular expressions with the flags `i` and `s`, and `nocase` and `fullword` |
+| Conditions | `and`, `or`, `not`, brackets, `$a`, `#a` with comparisons, `$a at N`, `$a in (N..M)`, `any`/`all`/`none`/a number `of them` or `of ($a, $b*)`, also with `in (N..M)`, `filesize` (with `KB`, `MB`), `uint8`/`uint16`/`uint32`/`int8`/`int16`/`int32` and their `be` forms, arithmetic, and the names of rules that stand before |
+
+Everything else is refused when the rules are loaded, with the rule and the reason, and the program ends with exit code 2 before any file is read: modules and `import`, `include`, `global` rules, loops (`for`), the places and lengths of matches (`@a`, `!a`), the `xor`, `base64` and `private` modifiers of strings, `wide` and `\b` in regular expressions, `matches` and `contains`, and sets of rules. No rule is taken to mean something that it does not say.
+
+Where this differs from YARA: `filesize` is the size of what the rule is matched against, which for an embedded file is that file. At most 10,000 matches of a string are counted, and at most 64 MB of one piece of data are searched. An integer at a place outside the data makes the comparison it stands in not hold. Regular expressions are read by another program than YARA's, so a pattern that is unusual may match differently: test your rules.
+
 ## Limits
 
 - An encrypted PDF that needs a password that was not given is not decrypted. Its names and structure are examined as they are, the report says that it is encrypted, and what is inside its strings and streams stays unseen. PDFs that are encrypted with a certificate are not decrypted
@@ -445,6 +476,7 @@ Options:
 | `--iocs` | Save a CSV file of hashes, URLs, domains, embedded files, macros and indicators |
 | `--json` | For a single file, print the JSON report instead of the summary |
 | `--password <TEXT>` | A password to try on encrypted Office files, PDFs and ZIP archives. Can be given more than once |
+| `--rules <PATH>` | Rules of your own to match, see [Rules of your own](#rules-of-your-own): a file, or a folder of `.yar` and `.yara` files |
 | `--fail-on <SEVERITY>` | End with exit code 3 if a file is `low`, `medium` or `high`, or above |
 | `-V, --version` | Print the version |
 
@@ -455,7 +487,7 @@ With `--extract`, the source of every macro and every embedded or attached file 
 ## Use by other programs
 
 - `--json` prints the report of a single file to standard output and nothing else, so it can be piped into `jq` or another program. The reports are saved as well
-- `--iocs` saves `<name>_iocs_<time>.csv`, or `batch_iocs_<time>.csv` for a folder, with one line for each thing that can be searched for elsewhere. The columns are `file`, `file_sha256`, `severity`, `score`, `kind`, `value`, `detail`, and the kinds are `file_hash`, `url`, `domain`, `embedded_sha256`, `macro_sha256`, `indicator` and `reason`. A value that a spreadsheet could read as a formula has a quote mark in front
+- `--iocs` saves `<name>_iocs_<time>.csv`, or `batch_iocs_<time>.csv` for a folder, with one line for each thing that can be searched for elsewhere. The columns are `file`, `file_sha256`, `severity`, `score`, `kind`, `value`, `detail`, and the kinds are `file_hash`, `url`, `domain`, `embedded_sha256`, `macro_sha256`, `property` (the name is in `detail`), `indicator`, `attack` and `reason`. A value that a spreadsheet could read as a formula has a quote mark in front
 - `--fail-on medium` ends with exit code 3 if the file, or any file of the folder, is of that severity or above. Without it the exit code is 0 when the analysis worked, 1 when a single file could not be analyzed and 2 for wrong use
 
 ```bash
@@ -465,9 +497,9 @@ maldocscan --batch-dir ./incoming --iocs --fail-on high -o ./reports || echo "ho
 
 ## Report
 
-The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml`, `ole`, `onenote`, `mime`, `lnk`, `html`, `script` or `archive`), what was found and the score with its reasons (`triage`).
+The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml`, `ole`, `onenote`, `mime`, `lnk`, `html`, `script` or `archive`), what was found and the score with its reasons (`triage`). `triage` also has `attack`: the techniques of MITRE ATT&CK that the indicators of the file stand for, each with `id` and `name`.
 
-For every kind of file but a PDF, what was found is in `document`: a `description` of the file, its `parts`, the `macros` (each with `name`, `size`, `sha256` and `source`), the `indicators` (each with `id`, `description`, `weight`, `count` and `evidence`), the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`, and the text that was unpacked in `decoded` (each with `chain`, `size`, `sha256` and `text`).
+For every kind of file but a PDF, what was found is in `document`: a `description` of the file, its `parts`, the `macros` (each with `name`, `size`, `sha256` and `source`), the `indicators` (each with `id`, `description`, `weight`, `count`, `evidence` and, where it stands for techniques of MITRE ATT&CK, `attack`), the `properties` that the file states about itself, the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`, and the text that was unpacked in `decoded` (each with `chain`, `size`, `sha256` and `text`).
 
 For a PDF, what was found is in `features`, and what was found in its JavaScript and its embedded files is in `document`. Some names in `features` come from the tools that earlier versions ran and are kept so that existing readers of the report still work:
 
@@ -483,10 +515,19 @@ For a PDF, what was found is in `features`, and what was found in its JavaScript
 | `action_types`, `action_dictionary_anomalies` | Actions and what is unusual about them |
 | `suspicious_filter_chains`, `raw_structure`, `exploit_signals` | Exploit-related checks |
 | `click_targets` | The links that lie over a picture or over much of a page: `page`, `url` and `why` |
+| `properties` | What the file says about itself in its `/Info` dictionary: `author`, `application`, `producer`, `title`, `subject`, `created`, `modified` |
 | `encryption` | What the file states about its encryption, whether it was `opened` and with which `password`, or `null` |
 | `analysis_notes` | What could not be read, and why |
 
 The fields `tools` and `commands` of earlier versions, which held the paths and the printed output of the outside tools, are no longer there.
+
+### Techniques of MITRE ATT&CK
+
+Most indicators stand for a technique of ATT&CK, and name it: `remote_template` is T1221 (Template Injection), `dde_field` is T1559.002 (Dynamic Data Exchange), `vba_stomping` is T1564.007, `html_smuggling` is T1027.006, `clipboard_lure` is T1204.004 (Malicious Copy and Paste), `disk_image` is T1553.005 (Mark-of-the-Web Bypass). The techniques of all indicators of a file are listed in `triage.attack`, in the text report and in the IOC file. The identifiers and names are those of ATT&CK Enterprise version 20.2, against whose published data the table in `src/attack.rs` was checked. An indicator that fits no technique well names none, and the techniques add nothing to the score.
+
+### Properties
+
+What a file says about itself is listed in `properties`: `author`, `last_modified_by`, `title`, `subject`, `company`, `manager`, `template`, `application`, `created`, `modified` and `revision`, as far as the file has them. They are read from `docProps/core.xml` and `docProps/app.xml` of an Office Open XML file, from the property streams of an OLE file, from the `\info` group of an RTF file and from the `/Info` dictionary of a PDF. Whoever made the file wrote them, so they say nothing on its risk and add nothing to the score. They are there because files that were made together often share an author, a template or a time, and can be found by them.
 
 ## Development
 
@@ -496,4 +537,4 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/xlm.rs` for the formulas of Excel 4.0 macros and `src/cells.rs` for what they build and for text in the cells of a sheet, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/decode.rs` for packed text, `src/fold.rs` for what scripts build from their constants, `src/shellcode.rs` for shellcode, `src/archive.rs` for archives and disk images, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/xlm.rs` for the formulas of Excel 4.0 macros and `src/cells.rs` for what they build and for text in the cells of a sheet, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/decode.rs` for packed text, `src/fold.rs` for what scripts build from their constants, `src/shellcode.rs` for shellcode, `src/archive.rs` for archives and disk images, `src/rules.rs` for the rules of the user, `src/attack.rs` for the techniques of ATT&CK, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. No malware samples are in this repository.

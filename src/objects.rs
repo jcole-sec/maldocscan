@@ -497,6 +497,8 @@ pub struct Findings {
     /// Text that a script takes from elsewhere in the file and runs: what it is, and the
     /// text. Scripts keep their code in annotations and in the properties of the file.
     pub script_texts: Vec<(String, String)>,
+    /// What the file says about itself: its author, the program that wrote it and the like.
+    pub properties: BTreeMap<String, String>,
     /// The links that lie over a picture or over much of their page.
     pub click_targets: Vec<crate::links::ClickTarget>,
     /// The file with everything decrypted, if it was encrypted and could be opened.
@@ -1348,6 +1350,50 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
         taken.truncate(MOST_SCRIPTS);
         findings.script_texts = taken;
 
+        // What the file says about itself, in the dictionary that a trailer names with /Info
+        let mut named: Vec<u64> = Vec::new();
+        let places = document
+            .trailers
+            .iter()
+            .filter_map(|(start, end)| data.get(*start..*end))
+            .chain(dictionaries.values().copied());
+        for bytes in places {
+            let mut from = 0;
+            while let Some(at) = find(bytes, from, bytes.len(), b"/Info") {
+                from = at + 5;
+                let value = &bytes[from..bytes.len().min(from + 40)];
+                let tokens = significant(&tokens_of(value));
+                if tokens.len() >= 3 && tokens[2].is(Class::Regular, value, b"R") {
+                    named.extend(tokens[0].number(value));
+                }
+            }
+        }
+        if let Some(info) = named.last().and_then(|number| dictionaries.get(number)) {
+            for (key, name) in [
+                (&b"/Author"[..], "author"),
+                (b"/Creator", "application"),
+                (b"/Producer", "producer"),
+                (b"/Title", "title"),
+                (b"/Subject", "subject"),
+                (b"/CreationDate", "created"),
+                (b"/ModDate", "modified"),
+            ] {
+                if let Some(text) = text_under(info, key, &dictionaries, &stream_of) {
+                    let text: String = text
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .take(200)
+                        .collect();
+                    if !text.is_empty() {
+                        findings.properties.insert(name.to_string(), text);
+                    }
+                }
+            }
+        }
+
         findings.click_targets = crate::links::click_targets(&crate::links::Parts {
             dictionaries: &dictionaries,
             stream: &stream_of,
@@ -1964,5 +2010,29 @@ mod tests {
             "",
         );
         assert!(examine(&file).script_texts.is_empty());
+    }
+
+    #[test]
+    fn what_a_file_says_about_itself_is_read() {
+        let file = pdf(
+            &[
+                (1, CATALOG),
+                (7, b"<< /Title (Not the one that is named) >>"),
+                (8, b"<< /Title (The yearly report) /Author <FEFF0041002E> /Producer (Some Writer 1.2) /CreationDate (D:20240102030405Z) /Trapped /False >>"),
+            ],
+            "/Info 8 0 R ",
+        );
+        let said: Vec<(String, String)> = examine(&file).properties.into_iter().collect();
+        let expected = [
+            ("author", "A."),
+            ("created", "D:20240102030405Z"),
+            ("producer", "Some Writer 1.2"),
+            ("title", "The yearly report"),
+        ];
+        assert_eq!(said.len(), expected.len());
+        for ((name, value), wanted) in said.iter().zip(expected) {
+            assert_eq!((name.as_str(), value.as_str()), wanted);
+        }
+        assert!(examine(&pdf(&[(1, CATALOG)], "")).properties.is_empty());
     }
 }

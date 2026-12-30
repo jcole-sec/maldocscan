@@ -318,6 +318,48 @@ pub fn examine(data: &[u8]) -> DocumentFeatures {
     examine_inside(data, 0)
 }
 
+/// Notes what the `\\info` group of the file says about it.
+fn properties(features: &mut DocumentFeatures, data: &[u8]) {
+    static NAMED: std::sync::OnceLock<[regex::Regex; 2]> = std::sync::OnceLock::new();
+    let [text, time] = NAMED.get_or_init(|| {
+        [
+            r"\{\\(author|operator|title|subject|company|manager)\s([^{}]{1,300})\}",
+            r"\{\\(creatim|revtim)\\yr(\d{4})\\mo(\d{1,2})\\dy(\d{1,2})(?:\\hr(\d{1,2}))?(?:\\min(\d{1,2}))?",
+        ]
+        .map(|pattern| regex::Regex::new(pattern).expect("a fixed pattern"))
+    });
+    let start = String::from_utf8_lossy(&data[..data.len().min(256 << 10)]);
+    let Some(info) = start.find("{\\info") else {
+        return;
+    };
+    let info: String = start[info..].chars().take(8192).collect();
+    for found in text.captures_iter(&info) {
+        let name = match &found[1] {
+            "operator" => "last_modified_by",
+            other => other,
+        };
+        features.property(name, &found[2]);
+    }
+    for found in time.captures_iter(&info) {
+        let name = match &found[1] {
+            "creatim" => "created",
+            _ => "modified",
+        };
+        let part = |at: usize| found.get(at).map_or("00", |part| part.as_str());
+        features.property(
+            name,
+            &format!(
+                "{}-{:0>2}-{:0>2}T{:0>2}:{:0>2}",
+                part(2),
+                part(3),
+                part(4),
+                part(5),
+                part(6)
+            ),
+        );
+    }
+}
+
 /// Looks at an RTF file that is `depth` documents deep inside another.
 pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
     let mut features = DocumentFeatures::default();
@@ -336,6 +378,7 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
         );
     }
 
+    properties(&mut features, data);
     let walked = walk(data);
     if walked.cut_short {
         features.analysis_notes.push(format!(
@@ -873,5 +916,30 @@ mod tests {
                 "key 0x{key:02x}"
             );
         }
+    }
+
+    #[test]
+    fn what_the_info_group_says_is_noted() {
+        let features = examine(
+            b"{\\rtf1{\\info{\\title Offer}{\\author A. Writer}{\\operator Some One}{\\creatim\\yr2024\\mo1\\dy2\\hr3\\min4}{\\revtim\\yr2024\\mo11\\dy12}{\\nofpages1}}text}",
+        );
+        let said: Vec<(&str, &str)> = features
+            .properties
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("author", "A. Writer"),
+                ("created", "2024-01-02T03:04"),
+                ("last_modified_by", "Some One"),
+                ("modified", "2024-11-12T00:00"),
+                ("title", "Offer"),
+            ]
+        );
+        assert!(examine(b"{\\rtf1 {\\author not in an info group}}")
+            .properties
+            .is_empty());
     }
 }
