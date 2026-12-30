@@ -389,8 +389,15 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
                     .iter()
                     .position(|byte| !matches!(byte, b'\r' | b'\n' | b' ' | 0))
                     .unwrap_or(0);
-                // Text there is in the text of the file already
-                if !crate::decode::is_text(&overlay[start..]) {
+                // The first bytes of a program under a key can be the same as those of a line end
+                let program = crate::shellcode::hidden_program(overlay);
+                let start = match program {
+                    Some(key) if overlay.starts_with(&[b'M' ^ key, b'Z' ^ key]) => 0,
+                    _ => start,
+                };
+                // Text there is in the text of the file already. A program under a key can look
+                // like text, as the zero bytes in it all become the same letter
+                if !crate::decode::is_text(&overlay[start..]) || program.is_some() {
                     crate::decode::bytes(&mut features, &overlay[start..], "data after the end");
                 }
             }
@@ -844,5 +851,22 @@ mod tests {
             ["its start could not be read"]
         );
         assert_eq!(short.embedded.len(), 1);
+    }
+
+    #[test]
+    fn a_program_after_the_end_is_found_under_every_key() {
+        let mut program =
+            b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff\x00\x00\xb8".to_vec();
+        program.extend([0u8; 47]);
+        program.extend(b"This program cannot be run in DOS mode.\r\r\n$");
+        program.extend([0u8; 200]);
+        for key in 1..=255u8 {
+            let mut file = b"{\\rtf1 text}".to_vec();
+            file.extend(program.iter().map(|byte| byte ^ key));
+            assert!(
+                ids(&examine(&file)).contains(&"embedded_program"),
+                "key 0x{key:02x}"
+            );
+        }
     }
 }
