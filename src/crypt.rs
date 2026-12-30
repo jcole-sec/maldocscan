@@ -24,6 +24,8 @@ pub static GIVEN: OnceLock<Vec<String>> = OnceLock::new();
 const LARGEST: usize = 128 << 20;
 /// The most rounds of hashing that a file may ask for.
 const MOST_ROUNDS: u32 = 10_000_000;
+/// The most rounds for which the words of a message are tried. Office asks for 100,000.
+const MOST_ROUNDS_NAMED: u32 = 200_000;
 
 /// What was decrypted, and with which password.
 pub struct Opened {
@@ -477,6 +479,11 @@ fn agile_package(info: &[u8], encrypted: &[u8], password: &str) -> Option<Vec<u8
         .parse()
         .ok()?;
     if rounds > MOST_ROUNDS {
+        return None;
+    }
+    // The words of a message are many. They are not tried on a file that asks for more
+    // rounds than Office does, which could be made to keep the program busy for minutes
+    if rounds > MOST_ROUNDS_NAMED && is_named(password) {
         return None;
     }
     let value = |name: &str| {
