@@ -501,10 +501,191 @@ pub struct Findings {
     pub properties: BTreeMap<String, String>,
     /// The links that lie over a picture or over much of their page.
     pub click_targets: Vec<crate::links::ClickTarget>,
+    /// What the QR codes in the pictures of the file say, with the number of the object
+    /// of each picture.
+    pub qr_codes: Vec<(i64, String)>,
     /// The file with everything decrypted, if it was encrypted and could be opened.
     pub plain: Option<Vec<u8>>,
     /// What could not be read, and why.
     pub notes: Vec<String>,
+}
+
+/// The most pictures of one file in which QR codes are looked for.
+const MOST_PICTURES: usize = 60;
+/// The most bytes of one picture.
+const LARGEST_PICTURE: usize = 32 << 20;
+
+/// A number that a dictionary gives for a name, for example `/Width 120`.
+fn number_of(dictionary: &str, name: &str) -> Option<u32> {
+    let mut from = 0;
+    while let Some(at) = dictionary[from..].find(name) {
+        let rest = &dictionary[from + at + name.len()..];
+        from += at + name.len();
+        // `/W` is not `/Width`
+        if rest.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let digits: String = rest
+            .trim_start()
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if let Ok(number) = digits.parse() {
+            return Some(number);
+        }
+    }
+    None
+}
+
+/// Undoes the way in which the rows of a picture are written as differences (the PNG
+/// predictors), which a Flate filter can ask for. `step` is the bytes of one point.
+fn without_differences(data: &[u8], row: usize, step: usize) -> Option<Vec<u8>> {
+    if row == 0 || step == 0 {
+        return None;
+    }
+    let mut plain: Vec<u8> = Vec::with_capacity(data.len());
+    for (number, line) in data.chunks(row + 1).enumerate() {
+        let (kind, line) = line.split_first()?;
+        let start = number * row;
+        for (at, byte) in line.iter().enumerate() {
+            let left = match at >= step {
+                true => plain[start + at - step],
+                false => 0,
+            };
+            let (up, up_left) = match number > 0 {
+                true => (
+                    plain[start - row + at],
+                    match at >= step {
+                        true => plain[start - row + at - step],
+                        false => 0,
+                    },
+                ),
+                false => (0, 0),
+            };
+            let guess = match kind {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((left as u16 + up as u16) / 2) as u8,
+                4 => {
+                    let estimate = left as i16 + up as i16 - up_left as i16;
+                    let (a, b, c) = (
+                        (estimate - left as i16).abs(),
+                        (estimate - up as i16).abs(),
+                        (estimate - up_left as i16).abs(),
+                    );
+                    if a <= b && a <= c {
+                        left
+                    } else if b <= c {
+                        up
+                    } else {
+                        up_left
+                    }
+                }
+                _ => return None,
+            };
+            plain.push(byte.wrapping_add(guess));
+        }
+        // A last row that is cut short is filled up
+        plain.resize(start + row, 0);
+    }
+    Some(plain)
+}
+
+/// What the QR codes in one picture of a PDF say. `dictionary` is the dictionary of the
+/// picture and `data` its stream as it is in the file.
+fn picture_codes(dictionary: &str, data: &[u8], filters: &[String]) -> Vec<String> {
+    // A picture that is a JPEG file inside the stream, after any filters for text
+    let of_pictures = |filter: &String| {
+        matches!(
+            filter.as_str(),
+            "/DCTDecode" | "/DCT" | "/JPXDecode" | "/JBIG2Decode" | "/CCITTFaxDecode" | "/CCF"
+        )
+    };
+    if let Some(at) = filters.iter().position(of_pictures) {
+        if !matches!(filters[at].as_str(), "/DCTDecode" | "/DCT") || at + 1 != filters.len() {
+            return Vec::new();
+        }
+        return match filters::decode(data, &filters[..at], LARGEST_PICTURE) {
+            Ok(file) => crate::qr::in_picture(&file),
+            Err(_) => Vec::new(),
+        };
+    }
+    // A picture as rows of points
+    let (Some(width), Some(height)) = (
+        number_of(dictionary, "/Width"),
+        number_of(dictionary, "/Height"),
+    ) else {
+        return Vec::new();
+    };
+    if width == 0 || height == 0 || width > 6_000 || height > 6_000 {
+        return Vec::new();
+    }
+    let is_mask = dictionary.contains("/ImageMask") && dictionary.contains("true");
+    let bits = match is_mask {
+        true => 1,
+        false => number_of(dictionary, "/BitsPerComponent").unwrap_or(8),
+    };
+    let parts: usize = if is_mask || dictionary.contains("/Indexed") || dictionary.contains("Gray")
+    {
+        1
+    } else if dictionary.contains("CMYK") {
+        4
+    } else if dictionary.contains("RGB") {
+        3
+    } else {
+        return Vec::new();
+    };
+    if !matches!(bits, 1 | 8) || (bits == 1 && parts != 1) {
+        return Vec::new();
+    }
+    let Ok(mut points) = filters::decode(data, filters, LARGEST_PICTURE) else {
+        return Vec::new();
+    };
+    let row = match bits {
+        1 => (width as usize).div_ceil(8),
+        _ => width as usize * parts,
+    };
+    if number_of(dictionary, "/Predictor").is_some_and(|predictor| predictor >= 10) {
+        let step = if bits == 1 { 1 } else { parts };
+        match without_differences(&points, row, step) {
+            Some(plain) => points = plain,
+            None => return Vec::new(),
+        }
+    }
+    if points.len() < row * height as usize {
+        return Vec::new();
+    }
+    let mut grey = Vec::with_capacity(width as usize * height as usize);
+    // The numbers of a picture with a list of colours are taken as light and dark: a QR
+    // code has two colours, and it is read both ways round
+    let most = points.iter().copied().max().unwrap_or(1).max(1) as u32;
+    let is_listed = dictionary.contains("/Indexed") && bits == 8;
+    for line in points.chunks(row).take(height as usize) {
+        for x in 0..width as usize {
+            grey.push(match (bits, parts) {
+                (1, _) => match line[x / 8] & (0x80 >> (x % 8)) {
+                    0 => 0,
+                    _ => 255,
+                },
+                (_, 1) if is_listed => (line[x] as u32 * 255 / most) as u8,
+                (_, 1) => line[x],
+                (_, 3) => {
+                    let point = &line[x * 3..x * 3 + 3];
+                    ((point[0] as u32 * 299 + point[1] as u32 * 587 + point[2] as u32 * 114) / 1000)
+                        as u8
+                }
+                _ => {
+                    // Cyan, magenta, yellow and black: the more ink, the darker
+                    let point = &line[x * 4..x * 4 + 4];
+                    let ink =
+                        (point[0] as u32 + point[1] as u32 + point[2] as u32) / 3 + point[3] as u32;
+                    255 - ink.min(255) as u8
+                }
+            });
+        }
+    }
+    crate::qr::in_points(width, height, &grey)
 }
 
 /// The most scripts that are taken out of one file.
@@ -1088,6 +1269,7 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
     let mut decoded_total = 0;
     // The embedded files that file specifications name, by the number of their stream
     let mut names: Vec<(u64, String)> = Vec::new();
+    let mut pictures = 0;
     for object in &document.objects {
         let dictionary_end = object
             .stream
@@ -1105,6 +1287,26 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
                     object.number as i64,
                     as_text(&data[object.start..object.end]),
                 ));
+            }
+        }
+        // A picture: the QR codes in it are read
+        if let (Some(stream), true) = (&object.stream, pictures < MOST_PICTURES) {
+            let dictionary = String::from_utf8_lossy(&data[object.start..dictionary_end]);
+            let is_picture = dictionary
+                .split("/Subtype")
+                .skip(1)
+                .any(|rest| rest.trim_start().starts_with("/Image"));
+            if is_picture {
+                pictures += 1;
+                let said = picture_codes(
+                    &dictionary,
+                    &data[stream.start..stream.end],
+                    &stream.filters,
+                );
+                findings.qr_codes.extend(
+                    said.into_iter()
+                        .map(|content| (object.number as i64, content)),
+                );
             }
         }
         if object.kind.as_deref() != Some("/ObjStm") {
@@ -2034,5 +2236,54 @@ mod tests {
             assert_eq!((name.as_str(), value.as_str()), wanted);
         }
         assert!(examine(&pdf(&[(1, CATALOG)], "")).properties.is_empty());
+    }
+    #[test]
+    fn qr_codes_in_the_pictures_of_a_pdf_are_read() {
+        use crate::qr::samples::{points, ADDRESS, JPEG};
+        let (width, height, grey) = points();
+        let size = format!("/Type /XObject /Subtype /Image /Width {width} /Height {height}");
+        // One bit a point, eight points a byte
+        let row = (width as usize).div_ceil(8);
+        let mut bits = vec![0u8; row * height as usize];
+        for (at, point) in grey.iter().enumerate() {
+            let (x, y) = (at % width as usize, at / width as usize);
+            if *point >= 128 {
+                bits[y * row + x / 8] |= 0x80 >> (x % 8);
+            }
+        }
+        // Three bytes a point, each row written as the differences to the point on the left
+        let mut rows = Vec::new();
+        for line in grey.chunks(width as usize) {
+            rows.push(1);
+            let mut before = 0u8;
+            for point in line {
+                rows.extend([point.wrapping_sub(before); 3]);
+                before = *point;
+            }
+        }
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&rows, 6);
+        let data = pdf(
+            &[
+                (1, b"<< /Type /Catalog >>"),
+                (2, &stream(&format!("{size} /ColorSpace /DeviceGray /BitsPerComponent 8"), &grey)),
+                (3, &stream(&format!("{size} /ImageMask true"), &bits)),
+                (4, &stream(&format!("{size} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors 3 /Columns {width} >>"), &packed)),
+                (5, &stream(&format!("{size} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter [/ASCIIHexDecode /DCTDecode]"), &hex(JPEG))),
+                (6, &stream(&format!("{size} /ColorSpace [/Indexed /DeviceRGB 1 <000000ffffff>] /BitsPerComponent 1"), &bits)),
+                // No picture, a picture without a code, and pictures that are not as they say
+                (7, &stream("/Type /XObject /Subtype /Form", &grey)),
+                (8, &stream("/Type /XObject /Subtype /Image /Width 40 /Height 40 /ColorSpace /DeviceGray /BitsPerComponent 8", &[200; 1600])),
+                (9, &stream(&format!("{size} /ColorSpace /DeviceGray /BitsPerComponent 8"), &grey[..500])),
+                (10, &stream("/Subtype /Image /Width 4000000000 /Height 4000000000 /ColorSpace /DeviceGray /BitsPerComponent 8", &grey)),
+                (11, &stream(&format!("{size} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /JBIG2Decode"), &grey)),
+                (12, &stream(&format!("{size} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /DecodeParms << /Predictor 15 >>"), &packed[..packed.len() / 2])),
+            ],
+            "",
+        );
+        let found = examine(&data).qr_codes;
+        let wanted: Vec<(i64, String)> = (2..=6)
+            .map(|number| (number, ADDRESS.to_string()))
+            .collect();
+        assert_eq!(found, wanted);
     }
 }
