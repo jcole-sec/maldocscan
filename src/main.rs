@@ -35,6 +35,7 @@ mod rtf;
 mod rules;
 mod script;
 mod shellcode;
+mod similar;
 mod vba;
 mod xlm;
 mod xlsb;
@@ -213,6 +214,9 @@ struct Report {
     /// The folder the macros and embedded files were saved to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extracted_to: Option<String>,
+    /// What the file can have in common with other files: see `similar.rs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fingerprints: Vec<similar::Fingerprint>,
 }
 
 fn pdf() -> String {
@@ -317,6 +321,13 @@ impl Report {
             for (name, value) in &features.properties {
                 rows.push(("property", value.clone(), name.clone()));
             }
+        }
+        for fingerprint in &self.fingerprints {
+            rows.push((
+                "fingerprint",
+                fingerprint.value.clone(),
+                fingerprint.kind.clone(),
+            ));
         }
         for technique in &self.triage.attack {
             rows.push(("attack", technique.id.clone(), technique.name.clone()));
@@ -531,6 +542,9 @@ struct BatchReport {
     generated_utc: String,
     target_directory: String,
     summary: BatchSummary,
+    /// The files that have something in common, in groups: see `similar.rs`.
+    #[serde(default)]
+    similar_files: Vec<similar::Group>,
     files: Vec<BatchEntry>,
 }
 
@@ -1656,6 +1670,46 @@ fn write_batch_text_report(path: &Path, batch_report: &BatchReport) {
             ));
         }
     }
+    if !batch_report.similar_files.is_empty() {
+        lines.push(String::new());
+        lines.push("Files That Have Something In Common".into());
+        lines.push("-----------------------------------".into());
+        for (number, group) in batch_report.similar_files.iter().enumerate() {
+            lines.push(format!(
+                "Group {} ({} files)",
+                number + 1,
+                group.files.len()
+            ));
+            for file in &group.files {
+                let triage = batch_report
+                    .files
+                    .iter()
+                    .find(|entry| entry.relative_path == *file)
+                    .and_then(|entry| entry.triage.as_ref());
+                match triage {
+                    Some(triage) => lines.push(format!(
+                        "  - {file}: severity={} score={}",
+                        triage.severity, triage.score
+                    )),
+                    None => lines.push(format!("  - {file}")),
+                }
+            }
+            for shared in group.shared.iter().take(20) {
+                let value: String = shared.value.chars().take(100).collect();
+                lines.push(format!(
+                    "  shared by {}: {} {value}",
+                    shared.files.len(),
+                    shared.kind
+                ));
+            }
+            if group.shared.len() > 20 {
+                lines.push(format!(
+                    "  and {} more, see the JSON report",
+                    group.shared.len() - 20
+                ));
+            }
+        }
+    }
     let _ = fs::write(path, lines.join("\n"));
 }
 
@@ -1812,6 +1866,7 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
         _ => None,
     };
 
+    let fingerprints = fingerprints_of(file_type, features.as_ref(), document.as_ref());
     let report = Report {
         generated_utc: Utc::now().to_rfc3339(),
         metadata,
@@ -1820,6 +1875,7 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
         document,
         triage,
         extracted_to,
+        fingerprints,
     };
 
     let json_path = out_dir.join(format!("{}_analysis_{}.json", stem, ts));
@@ -1830,6 +1886,71 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
     write_text_report(&txt_path, &report);
 
     Ok((report, json_path, txt_path))
+}
+
+/// The most text of a script file that is compared with other files.
+const MOST_COMPARED: usize = 1 << 20;
+
+/// What a file can have in common with other files.
+fn fingerprints_of(
+    file_type: &str,
+    features: Option<&Features>,
+    document: Option<&document::DocumentFeatures>,
+) -> Vec<similar::Fingerprint> {
+    let mut material = similar::Material::default();
+    if let Some(features) = features {
+        material
+            .urls
+            .extend(features.urls.iter().map(String::as_str));
+        material.properties.extend(
+            features
+                .properties
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
+    }
+    let mut text = "";
+    if let Some(document) = document {
+        material.embedded.extend(
+            document
+                .embedded
+                .iter()
+                .map(|file| (file.name.as_str(), file.size, file.sha256.as_str())),
+        );
+        material.code.extend(
+            document
+                .macros
+                .iter()
+                .map(|module| (module.name.as_str(), module.source.as_str())),
+        );
+        material.unpacked.extend(
+            document
+                .decoded
+                .iter()
+                .map(|text| (text.chain.as_str(), text.size, text.sha256.as_str())),
+        );
+        material
+            .urls
+            .extend(document.urls.iter().map(String::as_str));
+        material.properties.extend(
+            document
+                .properties
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
+        // A script file is its own code
+        if material.code.is_empty() && matches!(file_type, "script" | "html") {
+            let mut end = document.text.len().min(MOST_COMPARED);
+            while !document.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text = &document.text[..end];
+        }
+    }
+    if !text.is_empty() {
+        material.code.push(("the file", text));
+    }
+    similar::fingerprints(&material)
 }
 
 /// Matches the rules against the file as it is and against what was taken out of it. With
@@ -2287,6 +2408,21 @@ fn main() {
 
         batch_entries.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
+        let relative = |path: &Path| {
+            path.strip_prefix(&batch_dir)
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| path.to_string_lossy().to_string())
+        };
+        let mut compared: Vec<(String, Vec<similar::Fingerprint>)> = results
+            .iter()
+            .filter_map(|(path, result)| {
+                let (report, _, _) = result.as_ref().ok()?;
+                Some((relative(path), report.fingerprints.clone()))
+            })
+            .collect();
+        compared.sort();
+        let similar_files = similar::groups(&compared);
+
         let batch_report = BatchReport {
             generated_utc: Utc::now().to_rfc3339(),
             target_directory: batch_dir.to_string_lossy().to_string(),
@@ -2295,6 +2431,7 @@ fn main() {
                 errors,
                 severity_counts: severity_counts.clone(),
             },
+            similar_files,
             files: batch_entries,
         };
 
@@ -2321,6 +2458,12 @@ fn main() {
         println!("Batch JSON report: {}", batch_json_path.display());
         println!("Batch text report: {}", batch_txt_path.display());
         println!("Severity counts: {:?}", severity_counts);
+        if !batch_report.similar_files.is_empty() {
+            println!(
+                "Groups of files that have something in common: {}",
+                batch_report.similar_files.len()
+            );
+        }
         if errors > 0 {
             println!("Files with errors: {}", errors);
         }

@@ -411,6 +411,27 @@ If the compiled form cannot be taken apart to its end, it is searched for a list
 
 Each of these is an indicator with a weight. The weights of the indicators that were found, and the URL checks, add up to the score.
 
+## Files that are alike
+
+Files that were made by the same hand or the same kit have things in common that their hashes do not show. For every file the report lists such things as `fingerprints`, each written so that it is the same in every file that has it:
+
+| Kind | What it is | When files share it |
+|---|---|---|
+| `macro` | The source of one macro module or script, without comments, in small letters, with every text and every number left out | The same code with other addresses, keys or file names in it |
+| `code_sketch` | A sketch of all macros and scripts of the file: 64 numbers that are taken from its runs of five words | Code of which about nine tenths are the same: lines were added, taken out or changed |
+| `embedded_file` | The SHA-256 of an embedded or attached file of 512 bytes or more | The same file is inside |
+| `unpacked_text` | The SHA-256 of a text that was unpacked | The same packed script or command |
+| `url` | An address with a path, or on a host that is a number | The same address |
+| `author_and_creation` | The author and the time of creation that the file states | The files come from one first file that was saved again and again |
+
+Left out is what files of every origin share: the addresses of the Office and PDF formats and of certificate authorities, the first page of a site, the times of creation that Office puts into every new file, and code of fewer than 40 words.
+
+With `--batch-dir`, the files that share a fingerprint are put into groups in the summary, under `similar_files`. Each group has its `files` and what is `shared`: the `kind`, the `value` and the files that have it. A file is in a group if it shares something with one file of the group, not with all, so a group can be a chain. For code that is alike and not the same, each file is listed once with one file that it is like.
+
+A fingerprint says that files are alike, not that they are harmful: the forms of one company are a group as well. It adds nothing to the score. Its use is to work on one file of a group and know the rest, and to find the files of one sender with a harmless look among those that were found.
+
+With `--iocs` the fingerprints are in the CSV file with the kind `fingerprint`, so files of different runs can be compared by them.
+
 ## Rules of your own
 
 With `--rules` the program matches rules that are written in a part of the YARA language. A rule is matched against the file as it is, and against everything that was taken out of it: embedded and attached files, the source of macros and scripts, and text that was unpacked or worked out. So a rule for an address or a command also matches where a macro only builds it while it runs.
@@ -502,7 +523,7 @@ Options:
 | `--fail-on <SEVERITY>` | End with exit code 3 if a file is `low`, `medium` or `high`, or above |
 | `-V, --version` | Print the version |
 
-For each file a JSON report and a text report are saved, and for a batch also a summary of all files.
+For each file a JSON report and a text report are saved, and for a batch also a summary of all files, with the groups of files that are alike (see [Files that are alike](#files-that-are-alike)).
 
 With `--extract`, the source of every macro and every embedded or attached file is saved into a folder `<name>_extracted_<time>` next to the reports. The files are named `macro_01_<module>.txt`, `file_01_<start of the SHA-256>.bin` and `unpacked_01_<start of the SHA-256>.txt`, whatever they are, so that nothing can be started from the folder by mistake. `index.txt` in the folder says which file is what, and the report names the folder in `extracted_to`. The saved files may be harmful: handle them as you handle the document itself. Of a PDF the embedded files, the JavaScript and what was unpacked from them are saved.
 
@@ -519,7 +540,7 @@ maldocscan --batch-dir ./incoming --iocs --fail-on high -o ./reports || echo "ho
 
 ## Report
 
-The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml`, `ole`, `onenote`, `mime`, `lnk`, `html`, `script` or `archive`), what was found and the score with its reasons (`triage`). `triage` also has `attack`: the techniques of MITRE ATT&CK that the indicators of the file stand for, each with `id` and `name`.
+The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml`, `ole`, `onenote`, `mime`, `lnk`, `html`, `script` or `archive`), what was found and the score with its reasons (`triage`). `fingerprints` has what the file can have in common with others (each with `kind`, `value` and `of`). `triage` also has `attack`: the techniques of MITRE ATT&CK that the indicators of the file stand for, each with `id` and `name`.
 
 For every kind of file but a PDF, what was found is in `document`: a `description` of the file, its `parts`, the `macros` (each with `name`, `size`, `sha256`, `source` and, for a VBA module whose compiled form is given, `pcode`), the `indicators` (each with `id`, `description`, `weight`, `count`, `evidence` and, where it stands for techniques of MITRE ATT&CK, `attack`), the `properties` that the file states about itself, the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`, and the text that was unpacked in `decoded` (each with `chain`, `size`, `sha256` and `text`).
 
@@ -559,7 +580,7 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/pcode.rs` for their compiled form, `src/xlm.rs` for the formulas of Excel 4.0 macros and `src/cells.rs` for what they build and for text in the cells of a sheet, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/decode.rs` for packed text, `src/fold.rs` for what scripts build from their constants, `src/shellcode.rs` for shellcode, `src/archive.rs` for archives and disk images, `src/rules.rs` for the rules of the user, `src/attack.rs` for the techniques of ATT&CK, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. `tests/data/pcode_project.bin` is the VBA project of a harmless workbook from the test files of Apache POI (Apache License 2.0), which Excel compiled. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/pcode.rs` for their compiled form, `src/xlm.rs` for the formulas of Excel 4.0 macros and `src/cells.rs` for what they build and for text in the cells of a sheet, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/decode.rs` for packed text, `src/fold.rs` for what scripts build from their constants, `src/shellcode.rs` for shellcode, `src/archive.rs` for archives and disk images, `src/rules.rs` for the rules of the user, `src/attack.rs` for the techniques of ATT&CK, `src/similar.rs` for what files have in common, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. `tests/data/pcode_project.bin` is the VBA project of a harmless workbook from the test files of Apache POI (Apache License 2.0), which Excel compiled. No malware samples are in this repository.
 
 ## Licence
 
