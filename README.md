@@ -341,6 +341,7 @@ An Excel 4.0 macro is a sheet of formulas. In `.xlsm` files the formulas are tex
 | `xlm_hides_sheet` | `WORKBOOK.HIDE`, `HIDE`: the macro hides a sheet or a window while it runs |
 | `xlm_waits` | `ON.TIME`, `WAIT`: the macro waits, or sets a time at which it goes on |
 | `xlm_worked_out` | Not a function: what the macro builds while it runs was worked out (see below). No weight |
+| `xlm_followed` | Not a function: the macros were followed from their start, and that showed what the formulas as written do not (see below). No weight |
 
 #### What a macro builds while it runs
 
@@ -350,7 +351,23 @@ A macro seldom holds its command as it is. It joins it from single characters (`
 - What `FORMULA`, `FORMULA.FILL`, `FORMULA.ARRAY` and `SET.VALUE` write into a cell, and what `SET.NAME` gives a name to, is noted. A text that is written and starts with `=` is read as a formula, which may write another
 - A formula that says more once its pieces are put in, and every formula that was written by another, is reported under `xlm_worked_out` with its cell, for example `Macro1 R6C1, written by Macro1 R4C1: CALL("urlmon","URLDownloadToFileA",...,"http://...")`. It is searched for the functions of the table above, for URLs and with the checks for scripts, and listed under `decoded` with the chain `Excel 4.0 formulas`
 
-Nothing is run. A function that asks for the time, the window, a file or the system has no result here, and what depends on it stays as it is written.
+#### Following a macro from its start
+
+Before the formulas are gone through one by one, the macros are followed as Excel runs them. The start is the cell of a name that Excel runs by itself (`Auto_Open`, `Auto_Close`, `Auto_Activate`), or else the first formula of each macro sheet. From there the formulas are taken down the column:
+
+- `GOTO` goes to its cell, `RUN` runs the macro at its cell and comes back at `RETURN`, and `HALT`, `CLOSE` and `QUIT` end the way
+- `IF` with two or three pieces does the piece that its question picks. `IF` with one piece starts a block: with `ELSE.IF`, `ELSE` and `END.IF` the part whose question holds is entered and the others are passed over
+- `FOR` ... `NEXT` and `WHILE` ... `NEXT` go round as often as they say, with `BREAK` to leave. So a text that a loop puts together one character at a time, each from a cell or from a text with a key taken off, is there in full when the macro uses it
+- What `FORMULA`, `SET.VALUE` and `SET.NAME` write is written at that step, and a formula that was written is done when the macro comes to its cell
+
+Two things are done where a macro asks what the file does not say:
+
+- **Questions about the system** have the answer of an ordinary computer on which the file was opened by a person: `GET.WORKSPACE` gives a Windows system (1), a current Excel (2), a window of 1536 by 864 (13, 14), a mouse (19), sound (42) and no single steps (31), and `GET.WINDOW` a window that is shown and is as large as it can be. A macro that ends when it finds itself in an analysis machine goes on here. `ISNUMBER(SEARCH(...))`, `AND`, `OR`, `MAX` and `MIN` are worked out for these questions. The questions are still reported under `xlm_checks_environment`
+- **Other questions** (the day, a file, a cell of the window) have no answer. If it matters which way the macro goes, both are followed, each from the same state, up to 24 times for one start. The way on which the most telling functions were reached and the most was written is the one that counts
+
+What was written on that way stays written, and the formulas are then gone through as described above, which also reports formulas that lie off the way. A call of `EXEC`, `CALL`, `REGISTER`, `FOPEN` and the like that was reached with other pieces than the cells give in the end is reported as it was when it was reached, with `reached from` and the start. `xlm_followed` says for each start what following added, how many ways were tried, and whether answers about the system were used.
+
+Nothing is run. Following stops after 200,000 steps over all ways, and a loop that makes a text longer without end is left. Outside of following, a function that asks for the time, the window, a file or the system has no result, and what depends on it stays as it is written.
 
 ### Text in the cells of a sheet
 
@@ -478,7 +495,7 @@ Where this differs from YARA: `filesize` is the size of what the rule is matched
 - The machine that runs the shellcode reads 32-bit x86 only, not 64-bit, and knows the common instructions, not those for numbers with a point beyond what shellcode uses to find its place, nor those of later sets (SSE and the like). It knows a set list of the functions of Windows; a call to a function that is not in the list is written down by the name the code asks for but answered with a number only. It does not read or write files, reach the network or keep what a call changed on the computer, so code that goes on only if a real file or a real answer is there stops early. A run is bounded in its steps, so a decoder that needs very many rounds may not finish
 - Of a form in a PDF the scripts are read. What the form shows, and pictures that are packed into it, are not
 - A file that is protected with a password that is not known is reported as such and not read. Decrypted are the new Office files, the workbook stream of the older Excel files, PDFs and the files of ZIP archives; the older Word and PowerPoint files and other archives are not
-- Excel 4.0 macros are not run. What a macro builds is worked out from its cells as far as the file alone tells it: the order of `GOTO`, `IF` and loops is not followed, every formula is taken once down its column, and of an area that is written to only the first cell is noted. What depends on the time, the system, a file, the notes of cells (`GET.NOTE`) or a function that is not in the list stays unseen. In `.xlsb` files the formulas of macro sheets are read, and of other sheets the values that the cells held when the file was saved
+- Excel 4.0 macros are not run. They are followed through `GOTO`, `RUN`, `IF` and loops from where they start, with the answers of an ordinary computer to what they ask about the system. A value that the macro works with and that the file does not give (the day of the month as a key, the content of a file, a number that the user types) is not guessed: a text that is decoded with it stays unseen, as SYMBEXCEL-style solving for such values is not done. `FOR.CELL` loops, macros that are run by a name given as text, and functions that are not in the list are passed over, and of an area that is written to only the first cell is noted. What depends on the notes of cells (`GET.NOTE`) stays unseen. In `.xlsb` files the formulas of macro sheets are read, and of other sheets the values that the cells held when the file was saved
 - Text in the cells of a sheet is found only if it is kept in one of the three ways listed. Addresses that a text of shifted letters gives without their start (`host/path`) are in the report as text and not among the URLs
 - In the older Word, Excel and PowerPoint files the text is searched as bytes. Their structure is read only as far as the tables above say
 - Of a OneNote section only the attached files and the text are read, not the structure of its pages. Notebooks that are packed into one file (`.onepkg`) are not read

@@ -43,7 +43,7 @@ const SHORTEST_PACKED: usize = 12;
 /// A sheet, a row and a column, which start at 0.
 type Place = (usize, u32, u32);
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Cell {
     formula: Option<Expr>,
     value: Option<Value>,
@@ -61,7 +61,37 @@ struct Page {
     numbered: bool,
 }
 
+/// The most steps that are followed through the macros of one workbook, over all ways.
+const MOST_FOLLOWED: usize = 200_000;
+/// How often a macro may be followed two ways, where it asks what cannot be known.
+const MOST_WAYS: usize = 24;
+/// The most bytes of text that are kept to take back and to repeat what was written while
+/// a macro is followed. A loop that makes a text longer keeps every length of it.
+const MOST_KEPT: usize = 16 << 20;
+/// How many macros that call each other, and loops inside each other, are followed.
+const DEEPEST_CALLS: usize = 64;
+/// The functions whose call is reported when a macro is followed to it.
+const TELLING_CALLS: &[&str] = &[
+    "EXEC",
+    "CALL",
+    "REGISTER",
+    "REGISTER.ID",
+    "FOPEN",
+    "FWRITE",
+    "FWRITELN",
+    "FILE.DELETE",
+    "ALERT",
+    "APP.ACTIVATE",
+    "OPEN",
+    "INITIATE",
+    "EXECUTE",
+    "SEND.KEYS",
+];
+/// The functions that end the macro, or Excel.
+const ENDING_CALLS: &[&str] = &["HALT", "CLOSE", "QUIT", "FILE.CLOSE", "WORKBOOK.CLOSE"];
+
 /// What a formula does to the workbook when it runs.
+#[derive(Clone)]
 enum Write {
     Cell(Place, Value),
     Name(String, Value),
@@ -87,6 +117,85 @@ pub struct Book {
     links: Vec<usize>,
     full: bool,
     steps: std::cell::Cell<usize>,
+    /// While a macro is followed: the system is taken to be an ordinary computer, so that
+    /// what a macro asks about it has an answer.
+    assumed: std::cell::Cell<bool>,
+    /// Whether an answer about the system was used.
+    used_assumed: std::cell::Cell<bool>,
+}
+
+/// Where a macro goes on after a formula.
+enum Flow {
+    Next,
+    Jump(Place),
+    /// Another macro is run, and this one goes on after it.
+    Sub(Place),
+    Return,
+    End,
+    /// To the `ELSE`, `ELSE.IF` or `END.IF` of the block that starts here.
+    SkipBlock,
+    /// To the `END.IF` of the block that the macro is in.
+    SkipToEnd,
+    /// To after the `NEXT` of the loop.
+    SkipLoop,
+    /// What is asked cannot be known: each of the formulas is a way to go on. `None` is
+    /// to do nothing.
+    Choose(Vec<Option<Expr>>),
+    /// What a block asks cannot be known: it is entered, and it is skipped.
+    ChooseBlock,
+}
+
+#[derive(Clone)]
+enum Frame {
+    Return(Place),
+    For {
+        start: Place,
+        name: String,
+        end: f64,
+        step: f64,
+    },
+    While,
+}
+
+/// One thing that happened on a way through a macro.
+#[derive(Clone)]
+enum Event {
+    Wrote(Write, Place),
+    /// A telling function was reached: the cell, the formula with its pieces put in, and
+    /// whether that says more than the formula as it is written.
+    Told(Place, String, bool),
+}
+
+/// What following the macros gives: the cells that were written with the formula that wrote
+/// each, the telling functions that were reached (the cell, the formula with its pieces put
+/// in, and the start it was reached from), and lines that say how the macros were followed.
+type Found = (
+    HashMap<Place, Place>,
+    Vec<(Place, String, String)>,
+    Vec<String>,
+);
+
+/// What is kept while the macros are followed.
+#[derive(Default)]
+struct Followed {
+    steps: usize,
+    /// The bytes of the texts that were written.
+    kept: usize,
+    ways_left: usize,
+    ways: usize,
+    /// What happened on the way that is followed, and how it is undone.
+    events: Vec<Event>,
+    undo: Vec<Undo>,
+    /// The way on which the most happened.
+    best: Vec<Event>,
+    best_assumed: bool,
+    /// The last row with a formula, for each sheet.
+    last_row: HashMap<usize, u32>,
+}
+
+enum Undo {
+    Cell(Place, Option<Cell>),
+    Name(String, Option<Value>),
 }
 
 fn number_of(value: &Value) -> Option<f64> {
@@ -423,6 +532,82 @@ impl Book {
                         replaced.extend(&whole[end..]);
                         Value::Text(replaced)
                     }
+                    "AND" | "OR" => {
+                        let mut all = name == "AND";
+                        for piece in arguments {
+                            let truth = truth_of(&self.eval(piece, here, depth)?)?;
+                            all = match name.as_str() {
+                                "AND" => all && truth,
+                                _ => all || truth,
+                            };
+                        }
+                        Value::Bool(all)
+                    }
+                    "SEARCH" | "FIND" => {
+                        let (wanted, whole) = (first_text()?, text(argument(1)?)?);
+                        let (wanted, whole) = match name.as_str() {
+                            "SEARCH" => (wanted.to_lowercase(), whole.to_lowercase()),
+                            _ => (wanted, whole),
+                        };
+                        let at = whole.find(&wanted)?;
+                        Value::Number((whole[..at].chars().count() + 1) as f64)
+                    }
+                    // Whether a text is in another is asked as whether its place is a number
+                    "ISNUMBER" | "ISERROR" | "ISERR" => {
+                        let is_number = match argument(0)? {
+                            Expr::Call(inner, pieces)
+                                if matches!(inner.as_str(), "SEARCH" | "FIND")
+                                    && pieces.len() >= 2 =>
+                            {
+                                let (wanted, whole) = (text(&pieces[0])?, text(&pieces[1])?);
+                                match inner.as_str() {
+                                    "SEARCH" => {
+                                        whole.to_lowercase().contains(&wanted.to_lowercase())
+                                    }
+                                    _ => whole.contains(&wanted),
+                                }
+                            }
+                            piece => matches!(self.eval(piece, here, depth)?, Value::Number(_)),
+                        };
+                        Value::Bool(is_number == (name == "ISNUMBER"))
+                    }
+                    "MAX" | "MIN" => {
+                        let mut found: Option<f64> = None;
+                        for piece in arguments {
+                            let value = number(piece)?;
+                            found = Some(match (found, name.as_str()) {
+                                (None, _) => value,
+                                (Some(before), "MAX") => before.max(value),
+                                (Some(before), _) => before.min(value),
+                            });
+                        }
+                        Value::Number(found?)
+                    }
+                    // What a macro asks about the system has an answer only while it is
+                    // followed: that of an ordinary computer on which the file was opened
+                    "GET.WORKSPACE" if self.assumed.get() => {
+                        let answer = match first_number()? as i64 {
+                            1 => Value::Text("Windows (32-bit) NT 10.00".into()),
+                            2 => Value::Text("16.0".into()),
+                            13 => Value::Number(1536.0),
+                            14 => Value::Number(864.0),
+                            19 | 42 => Value::Bool(true),
+                            31 => Value::Bool(false),
+                            _ => return None,
+                        };
+                        self.used_assumed.set(true);
+                        answer
+                    }
+                    "GET.WINDOW" if self.assumed.get() => {
+                        let answer = match first_number()? as i64 {
+                            7 => Value::Bool(false),
+                            20 => Value::Bool(true),
+                            23 => Value::Number(3.0),
+                            _ => return None,
+                        };
+                        self.used_assumed.set(true);
+                        answer
+                    }
                     "TRUE" => Value::Bool(true),
                     "FALSE" => Value::Bool(false),
                     "NOT" => Value::Bool(!truth_of(&self.eval(argument(0)?, here, depth)?)?),
@@ -460,8 +645,625 @@ impl Book {
     fn target(&self, piece: Option<&Expr>, here: usize) -> Option<Place> {
         match piece? {
             Expr::Cell { sheet, row, column } => Some((self.page_of(sheet, here)?, *row, *column)),
+            Expr::Name(name) => self.place_named(&name.to_lowercase(), here),
+            Expr::Defined(number) => {
+                let name = &self.names.get(number.checked_sub(1)?)?.0;
+                self.place_named(name, here)
+            }
             _ => None,
         }
+    }
+
+    /// The cell that a defined name stands for.
+    fn place_named(&self, name: &str, here: usize) -> Option<Place> {
+        match self
+            .names
+            .iter()
+            .find(|known| known.0 == name)?
+            .1
+            .as_ref()?
+        {
+            Expr::Cell { sheet, row, column } => Some((self.page_of(sheet, here)?, *row, *column)),
+            _ => None,
+        }
+    }
+
+    /// Does what a formula writes. `true` if the workbook is other than before. What is
+    /// changed is noted in `undo`, if that is given, so that it can be taken back.
+    fn apply(&mut self, write: &Write, undo: Option<&mut Vec<Undo>>) -> Option<bool> {
+        match write {
+            Write::Name(name, value) => {
+                if self.set.get(name) == Some(value) {
+                    return Some(false);
+                }
+                let before = self.set.insert(name.clone(), value.clone());
+                if let Some(undo) = undo {
+                    undo.push(Undo::Name(name.clone(), before));
+                }
+                Some(false)
+            }
+            Write::Cell(target, value) => {
+                let before = self.cells.get(target).cloned();
+                let cell = self.cell(*target)?;
+                if cell.written.as_ref() == Some(value) {
+                    return Some(false);
+                }
+                // A text that starts with `=` is a formula
+                let formula = match value {
+                    Value::Text(text) if text.starts_with('=') => {
+                        xlm::parse(text, Some((target.1, target.2)))
+                    }
+                    _ => None,
+                };
+                let is_formula = formula.is_some();
+                cell.value = (!is_formula).then(|| value.clone());
+                cell.formula = formula;
+                cell.written = Some(value.clone());
+                if let Some(undo) = undo {
+                    undo.push(Undo::Cell(*target, before));
+                }
+                Some(is_formula)
+            }
+        }
+    }
+
+    fn take_back(&mut self, followed: &mut Followed, events: usize, undo: usize) {
+        followed.events.truncate(events);
+        while followed.undo.len() > undo {
+            match followed.undo.pop().expect("checked") {
+                Undo::Cell(place, Some(cell)) => {
+                    self.cells.insert(place, cell);
+                }
+                Undo::Cell(place, None) => {
+                    self.cells.remove(&place);
+                }
+                Undo::Name(name, Some(value)) => {
+                    self.set.insert(name, value);
+                }
+                Undo::Name(name, None) => {
+                    self.set.remove(&name);
+                }
+            }
+        }
+    }
+
+    /// The function that the formula of a cell calls.
+    fn head(&self, place: Place) -> Option<&str> {
+        match self.cells.get(&place)?.formula.as_ref()? {
+            Expr::Call(name, _) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Whether a formula does something when it is reached, other than give a value.
+    fn acts(formula: &Expr) -> bool {
+        match formula {
+            Expr::Call(name, arguments) => {
+                matches!(
+                    name.as_str(),
+                    "GOTO"
+                        | "RUN"
+                        | "RETURN"
+                        | "FORMULA"
+                        | "FORMULA.FILL"
+                        | "FORMULA.ARRAY"
+                        | "SET.VALUE"
+                        | "SET.NAME"
+                ) || TELLING_CALLS.contains(&name.as_str())
+                    || ENDING_CALLS.contains(&name.as_str())
+                    || arguments.iter().any(Self::acts)
+            }
+            Expr::Unary(_, inner) => Self::acts(inner),
+            Expr::Binary(_, left, right) => Self::acts(left) || Self::acts(right),
+            Expr::Join(pieces) => pieces.iter().any(Self::acts),
+            _ => false,
+        }
+    }
+
+    /// The telling functions that a formula calls, as formulas with their pieces put in.
+    fn told(&self, formula: &Expr, place: Place, followed: &mut Followed) {
+        match formula {
+            Expr::Call(name, arguments) => {
+                if TELLING_CALLS.contains(&name.as_str()) {
+                    let shown = xlm::show(&self.resolved(formula, place.0));
+                    let says_more = shown != xlm::show(formula);
+                    followed.events.push(Event::Told(place, shown, says_more));
+                }
+                arguments
+                    .iter()
+                    .for_each(|piece| self.told(piece, place, followed));
+            }
+            Expr::Unary(_, inner) => self.told(inner, place, followed),
+            Expr::Binary(_, left, right) => {
+                self.told(left, place, followed);
+                self.told(right, place, followed);
+            }
+            Expr::Join(pieces) => pieces
+                .iter()
+                .for_each(|piece| self.told(piece, place, followed)),
+            _ => {}
+        }
+    }
+
+    /// Does what one formula of a macro does, and says where the macro goes on.
+    fn step(
+        &mut self,
+        formula: &Expr,
+        place: Place,
+        frames: &mut Vec<Frame>,
+        followed: &mut Followed,
+    ) -> Flow {
+        let here = place.0;
+        if let Expr::Call(name, arguments) = formula {
+            let truth = |book: &Book, at: usize| {
+                arguments
+                    .get(at)
+                    .and_then(|piece| book.eval(piece, here, 0))
+                    .as_ref()
+                    .and_then(truth_of)
+            };
+            let number = |book: &Book, at: usize| {
+                arguments
+                    .get(at)
+                    .filter(|piece| **piece != Expr::Missing)
+                    .and_then(|piece| book.eval(piece, here, 0))
+                    .as_ref()
+                    .and_then(number_of)
+            };
+            match name.as_str() {
+                "GOTO" => {
+                    return match self.target(arguments.first(), here) {
+                        Some(to) => Flow::Jump(to),
+                        None => Flow::End,
+                    }
+                }
+                "RUN" => {
+                    return match self.target(arguments.first(), here) {
+                        Some(to) => Flow::Sub(to),
+                        None => Flow::Next,
+                    }
+                }
+                "RETURN" => return Flow::Return,
+                _ if ENDING_CALLS.contains(&name.as_str()) => return Flow::End,
+                "IF" if arguments.len() == 1 => {
+                    return match truth(self, 0) {
+                        Some(true) => Flow::Next,
+                        Some(false) => Flow::SkipBlock,
+                        None => Flow::ChooseBlock,
+                    }
+                }
+                "IF" => {
+                    let piece = |at: usize| {
+                        arguments
+                            .get(at)
+                            .filter(|piece| **piece != Expr::Missing)
+                            .cloned()
+                    };
+                    return match truth(self, 0) {
+                        Some(true) => match piece(1) {
+                            Some(chosen) => self.step(&chosen, place, frames, followed),
+                            None => Flow::Next,
+                        },
+                        Some(false) => match piece(2) {
+                            Some(chosen) => self.step(&chosen, place, frames, followed),
+                            None => Flow::Next,
+                        },
+                        // Two ways only if it matters which is taken
+                        None if arguments.iter().skip(1).any(Self::acts) => {
+                            Flow::Choose(vec![piece(1), piece(2)])
+                        }
+                        None => Flow::Next,
+                    };
+                }
+                "ELSE" | "ELSE.IF" => return Flow::SkipToEnd,
+                "END.IF" => return Flow::Next,
+                "WHILE" => {
+                    return match truth(self, 0) {
+                        Some(true) if frames.len() < DEEPEST_CALLS => {
+                            frames.push(Frame::While);
+                            Flow::Next
+                        }
+                        _ => Flow::SkipLoop,
+                    }
+                }
+                "FOR" => {
+                    let counter = arguments
+                        .first()
+                        .and_then(|piece| self.eval(piece, here, 0))
+                        .map(|value| text_of(&value).to_lowercase());
+                    let (from, to) = (number(self, 1), number(self, 2));
+                    let by = match arguments.get(3) {
+                        Some(piece) if *piece != Expr::Missing => number(self, 3),
+                        _ => Some(1.0),
+                    };
+                    let (Some(counter), Some(from), Some(to), Some(by)) = (counter, from, to, by)
+                    else {
+                        return Flow::SkipLoop;
+                    };
+                    if by == 0.0
+                        || (by > 0.0 && from > to)
+                        || (by < 0.0 && from < to)
+                        || frames.len() >= DEEPEST_CALLS
+                    {
+                        return Flow::SkipLoop;
+                    }
+                    let write = Write::Name(counter.clone(), Value::Number(from));
+                    self.apply(&write, Some(&mut followed.undo));
+                    frames.push(Frame::For {
+                        start: place,
+                        name: counter,
+                        end: to,
+                        step: by,
+                    });
+                    return Flow::Next;
+                }
+                "FOR.CELL" => return Flow::SkipLoop,
+                "BREAK" => {
+                    while let Some(frame) = frames.pop() {
+                        if !matches!(frame, Frame::Return(_)) {
+                            break;
+                        }
+                    }
+                    return Flow::SkipLoop;
+                }
+                "NEXT" => {
+                    return match frames.last().cloned() {
+                        Some(Frame::For {
+                            start,
+                            name,
+                            end,
+                            step,
+                        }) => {
+                            let now = self.set.get(&name).and_then(number_of).unwrap_or(end) + step;
+                            if (step > 0.0 && now <= end) || (step < 0.0 && now >= end) {
+                                let write = Write::Name(name, Value::Number(now));
+                                self.apply(&write, Some(&mut followed.undo));
+                                Flow::Jump((start.0, start.1 + 1, start.2))
+                            } else {
+                                frames.pop();
+                                Flow::Next
+                            }
+                        }
+                        // The loop is asked again whether it goes on
+                        Some(Frame::While) => {
+                            frames.pop();
+                            match self.loop_start(place) {
+                                Some(start) => Flow::Jump(start),
+                                None => Flow::Next,
+                            }
+                        }
+                        _ => Flow::Next,
+                    };
+                }
+                _ => {}
+            }
+        }
+        // All else: what it writes is written, and what it calls is noted
+        self.told(formula, place, followed);
+        let mut writes = Vec::new();
+        self.effects(formula, here, &mut writes);
+        for write in writes {
+            if let Write::Cell(_, Value::Text(text)) | Write::Name(_, Value::Text(text)) = &write {
+                // Kept twice: to take back, and to repeat
+                followed.kept += 2 * text.len();
+                if followed.kept > MOST_KEPT {
+                    followed.steps = MOST_FOLLOWED;
+                    return Flow::End;
+                }
+            }
+            if self.apply(&write, Some(&mut followed.undo)).is_some() {
+                followed.events.push(Event::Wrote(write, place));
+            }
+        }
+        Flow::Next
+    }
+
+    /// The `WHILE` that the `NEXT` in a cell belongs to.
+    fn loop_start(&self, next: Place) -> Option<Place> {
+        let mut inside = 0;
+        for row in (0..next.1).rev().take(10_000) {
+            match self.head((next.0, row, next.2)) {
+                Some("NEXT") => inside += 1,
+                Some("WHILE" | "FOR" | "FOR.CELL") if inside > 0 => inside -= 1,
+                Some("WHILE") => return Some((next.0, row, next.2)),
+                Some("FOR" | "FOR.CELL") => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The cell below `place` at which a block or a loop that starts there ends: for a
+    /// block the next `ELSE`, `ELSE.IF` or `END.IF` (only `END.IF` if `to_end`), for a loop
+    /// its `NEXT`. Blocks and loops inside it are passed over.
+    fn end_of(&self, place: Place, of_loop: bool, to_end: bool, last_row: u32) -> Option<Place> {
+        let mut inside = 0;
+        for row in place.1 + 1..=last_row {
+            let at = (place.0, row, place.2);
+            let Some(head) = self.head(at) else {
+                continue;
+            };
+            let single_if = || match self.cells.get(&at).and_then(|cell| cell.formula.as_ref()) {
+                Some(Expr::Call(_, arguments)) => arguments.len() == 1,
+                _ => false,
+            };
+            match (of_loop, head) {
+                (true, "FOR" | "WHILE" | "FOR.CELL") => inside += 1,
+                (true, "NEXT") if inside > 0 => inside -= 1,
+                (true, "NEXT") => return Some(at),
+                (false, "IF") if single_if() => inside += 1,
+                (false, "END.IF") if inside > 0 => inside -= 1,
+                (false, "END.IF") => return Some(at),
+                (false, "ELSE" | "ELSE.IF") if inside == 0 && !to_end => return Some(at),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Follows a macro from a cell on, down its column and wherever it goes, until it
+    /// ends. Where it asks what cannot be known, each way is followed in turn.
+    fn follow(
+        &mut self,
+        mut place: Place,
+        mut frames: Vec<Frame>,
+        mut first: Option<Flow>,
+        followed: &mut Followed,
+    ) {
+        loop {
+            followed.steps += 1;
+            let last_row = followed.last_row.get(&place.0).copied().unwrap_or(0);
+            if followed.steps > MOST_FOLLOWED || place.1 > last_row {
+                break;
+            }
+            let flow = match first.take() {
+                Some(flow) => flow,
+                None => match self.cells.get(&place).and_then(|cell| cell.formula.clone()) {
+                    Some(formula) => self.step(&formula, place, &mut frames, followed),
+                    None => Flow::Next,
+                },
+            };
+            let below = (place.0, place.1 + 1, place.2);
+            match flow {
+                Flow::Next => place = below,
+                Flow::Jump(to) => place = to,
+                Flow::Sub(to) => {
+                    if frames.len() < DEEPEST_CALLS {
+                        frames.push(Frame::Return(below));
+                    }
+                    place = to;
+                }
+                Flow::Return => {
+                    let mut back = None;
+                    while let Some(frame) = frames.pop() {
+                        if let Frame::Return(to) = frame {
+                            back = Some(to);
+                            break;
+                        }
+                    }
+                    match back {
+                        Some(to) => place = to,
+                        None => break,
+                    }
+                }
+                Flow::End => break,
+                Flow::SkipBlock | Flow::SkipToEnd => {
+                    let to_end = matches!(flow, Flow::SkipToEnd);
+                    let Some(end) = self.end_of(place, false, to_end, last_row) else {
+                        break;
+                    };
+                    place = (end.0, end.1 + 1, end.2);
+                    // An `ELSE.IF` that is come to from above is asked
+                    let asked = match self.cells.get(&end).and_then(|cell| cell.formula.as_ref()) {
+                        Some(Expr::Call(name, arguments)) if name == "ELSE.IF" && !to_end => Some(
+                            arguments
+                                .first()
+                                .and_then(|piece| self.eval(piece, end.0, 0))
+                                .as_ref()
+                                .and_then(truth_of),
+                        ),
+                        _ => None,
+                    };
+                    match asked {
+                        Some(Some(true)) | None => {}
+                        Some(Some(false)) => {
+                            place = end;
+                            first = Some(Flow::SkipBlock);
+                        }
+                        Some(None) => {
+                            place = end;
+                            first = Some(Flow::ChooseBlock);
+                        }
+                    }
+                }
+                Flow::SkipLoop => match self.end_of(place, true, false, last_row) {
+                    Some(end) => place = (end.0, end.1 + 1, end.2),
+                    None => break,
+                },
+                Flow::Choose(_) | Flow::ChooseBlock => {
+                    let ways: Vec<Option<Flow>> = match flow {
+                        Flow::Choose(pieces) => pieces
+                            .into_iter()
+                            .map(|piece| piece.map(|piece| Flow::Choose(vec![Some(piece)])))
+                            .collect(),
+                        _ => vec![Some(Flow::Next), Some(Flow::SkipBlock)],
+                    };
+                    // Out of ways: the first is taken
+                    let ways = match followed.ways_left {
+                        0 => ways.into_iter().take(1).collect::<Vec<_>>(),
+                        _ => ways,
+                    };
+                    followed.ways_left = followed.ways_left.saturating_sub(ways.len() - 1);
+                    for way in ways {
+                        let (events, undo) = (followed.events.len(), followed.undo.len());
+                        let mut frames = frames.clone();
+                        // One formula that was chosen is done, then the macro goes on
+                        let flow = match way {
+                            Some(Flow::Choose(mut pieces)) => {
+                                let piece = pieces.pop().flatten().expect("one piece");
+                                self.step(&piece, place, &mut frames, followed)
+                            }
+                            Some(flow) => flow,
+                            None => Flow::Next,
+                        };
+                        self.follow(place, frames, Some(flow), followed);
+                        self.take_back(followed, events, undo);
+                    }
+                    return;
+                }
+            }
+        }
+        // The end of a way. The way on which the most was reached and written is kept
+        followed.ways += 1;
+        let weight = |events: &[Event]| {
+            let told = events
+                .iter()
+                .filter(|event| matches!(event, Event::Told(..)))
+                .count();
+            (told, events.len())
+        };
+        if followed.ways == 1 || weight(&followed.events) > weight(&followed.best) {
+            followed.best = followed.events.clone();
+            followed.best_assumed = self.used_assumed.get();
+        }
+    }
+
+    /// Where the macros of the workbook start: the cells of the names that Excel runs by
+    /// itself, or else the first formula of each macro sheet.
+    fn starts(&self) -> Vec<(String, Place)> {
+        let mut starts: Vec<(String, Place)> = Vec::new();
+        for (name, _) in &self.names {
+            let short = name.trim_start_matches("_xlnm.");
+            if !["auto_open", "auto_close", "auto_activate"]
+                .iter()
+                .any(|start| short.starts_with(start))
+            {
+                continue;
+            }
+            for here in 0..self.pages.len() {
+                if let Some(place) = self.place_named(name, here) {
+                    if self.pages[place.0].is_macro && !starts.iter().any(|start| start.1 == place)
+                    {
+                        starts.push((name.clone(), place));
+                    }
+                    break;
+                }
+            }
+        }
+        if starts.is_empty() {
+            let mut first: HashMap<usize, Place> = HashMap::new();
+            for (place, cell) in &self.cells {
+                if cell.formula.is_some() && self.pages[place.0].is_macro {
+                    let known = first.entry(place.0).or_insert(*place);
+                    if (place.2, place.1) < (known.2, known.1) {
+                        *known = *place;
+                    }
+                }
+            }
+            let mut found: Vec<Place> = first.into_values().collect();
+            found.sort();
+            starts.extend(
+                found
+                    .into_iter()
+                    .map(|place| ("the first formula".to_string(), place)),
+            );
+        }
+        starts.truncate(8);
+        starts
+    }
+
+    /// Follows the macros from where they start, as Excel runs them: down the column, to
+    /// where `GOTO` and `RUN` lead, into the blocks whose question holds and around the
+    /// loops. What was written on the way on which the most happened stays written. Given
+    /// back are the cells that were written with the formula that wrote each, the telling
+    /// functions that were reached, and a line that says how the macros were followed.
+    fn followed(&mut self) -> Found {
+        let mut built = HashMap::new();
+        let mut told = Vec::new();
+        let mut said = Vec::new();
+        let mut last_row: HashMap<usize, u32> = HashMap::new();
+        for (place, cell) in &self.cells {
+            if cell.formula.is_some() || cell.value.is_some() {
+                let last = last_row.entry(place.0).or_insert(0);
+                // Formulas that a macro writes below its end are reached as well
+                *last = (*last).max(place.1.saturating_add(256));
+            }
+        }
+        let mut steps = 0;
+        // Following has its own count of the pieces that are worked out
+        let worked_out = self.steps.get();
+        self.assumed.set(true);
+        for (name, start) in self.starts() {
+            let mut followed = Followed {
+                steps,
+                ways_left: MOST_WAYS,
+                last_row: last_row.clone(),
+                ..Followed::default()
+            };
+            self.used_assumed.set(false);
+            self.follow(start, Vec::new(), None, &mut followed);
+            let (events, undo) = (0, 0);
+            self.take_back(&mut followed, events, undo);
+            steps = followed.steps;
+            // The way that says the most is gone again, to stay
+            let (mut wrote, mut reached) = (0, 0);
+            let mut names = HashSet::new();
+            for event in &followed.best {
+                match event {
+                    Event::Wrote(write, by) => {
+                        if self.apply(write, None).is_some() {
+                            match write {
+                                Write::Cell(target, _) => {
+                                    if built.insert(*target, *by).is_none() {
+                                        wrote += 1;
+                                    }
+                                }
+                                Write::Name(name, _) => {
+                                    if names.insert(name.clone()) {
+                                        wrote += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Event::Told(place, shown, true) => {
+                        reached += 1;
+                        if !told
+                            .iter()
+                            .any(|(_, known, _): &(Place, String, String)| known == shown)
+                        {
+                            told.push((*place, shown.clone(), name.clone()));
+                        }
+                    }
+                    Event::Told(..) => {}
+                }
+            }
+            if wrote > 0 || reached > 0 {
+                let mut line = format!(
+                    "from {name} at {}: {wrote} cells or names written, {reached} calls worked out that the formulas as written do not show",
+                    self.place(start),
+                );
+                if followed.ways > 1 {
+                    line += &format!(
+                        ", {} ways tried where the macro asks what cannot be known",
+                        followed.ways
+                    );
+                }
+                if followed.best_assumed {
+                    line += ", with the answers of an ordinary computer to what it asks about the system";
+                }
+                said.push(line);
+            }
+            if steps > MOST_FOLLOWED {
+                said.push(format!(
+                    "the macros were followed for {MOST_FOLLOWED} steps and no further"
+                ));
+                break;
+            }
+        }
+        self.assumed.set(false);
+        self.steps.set(worked_out);
+        (built, told, said)
     }
 
     /// What a formula writes when it runs: `FORMULA` and its kin put a text or a formula
@@ -609,9 +1411,30 @@ impl Book {
             return;
         }
         order.sort_by_key(|place| (place.0, place.2, place.1));
+        // First the macros are followed as Excel runs them. What that wrote is settled:
+        // going through all formulas afterwards finds what lies off the way, and leaves
+        // what a loop has built as it is
+        let (followed_built, told, said) = self.followed();
+        let settled: HashSet<Place> = followed_built.keys().copied().collect();
+        let settled_names: HashSet<String> = self.set.keys().cloned().collect();
+        let mut written: Vec<Place> = followed_built
+            .keys()
+            .filter(|place| {
+                self.cells
+                    .get(place)
+                    .is_some_and(|cell| cell.formula.is_some())
+            })
+            .copied()
+            .collect();
+        written.sort_by_key(|place| (place.0, place.2, place.1));
         let mut known: HashSet<Place> = order.iter().copied().collect();
+        for place in written {
+            if order.len() < MOST_FORMULAS && known.insert(place) {
+                order.push(place);
+            }
+        }
         // The cells that were written to, and the formula that did it
-        let mut built: HashMap<Place, Place> = HashMap::new();
+        let mut built: HashMap<Place, Place> = followed_built;
         for _ in 0..PASSES {
             let mut changed = false;
             let mut at = 0;
@@ -626,6 +1449,8 @@ impl Book {
                 self.effects(&formula, place.0, &mut writes);
                 for write in writes {
                     match write {
+                        Write::Name(name, _) if settled_names.contains(&name) => {}
+                        Write::Cell(target, _) if settled.contains(&target) => {}
                         Write::Name(name, value) => {
                             if self.set.get(&name) != Some(&value) {
                                 self.set.insert(name, value);
@@ -671,6 +1496,28 @@ impl Book {
             };
             let label = self.place(*place);
             Self::questions(features, &label, formula);
+            // What was reached when the macro was followed is reported as it was then
+            // if that is other than what the cells say in the end
+            let in_the_end = xlm::show(&self.resolved(formula, place.0));
+            let reached: Vec<&(Place, String, String)> = told
+                .iter()
+                .filter(|(at, shown, _)| at == place && *shown != in_the_end)
+                .collect();
+            if !reached.is_empty() {
+                for (_, shown, name) in reached {
+                    let label = match built.get(place) {
+                        Some(by) => format!(
+                            "{label}, written by {}, reached from {name}",
+                            self.place(*by)
+                        ),
+                        None => format!("{label}, reached from {name}"),
+                    };
+                    if reported.len() < MOST_REPORTED {
+                        reported.push((label, shown.clone()));
+                    }
+                }
+                continue;
+            }
             let resolved = self.resolved(formula, place.0);
             let label = match built.get(place) {
                 Some(by) => format!("{label}, written by {}", self.place(*by)),
@@ -695,6 +1542,23 @@ impl Book {
         if self.steps.get() > MOST_STEPS {
             features.analysis_notes.push(
                 "the formulas of the Excel 4.0 macros build more than was worked out: the rest stays as it is written".into(),
+            );
+        }
+        // The telling functions that were reached on the way and are not reported yet
+        for (place, shown, name) in told {
+            if reported.len() < MOST_REPORTED
+                && !order.contains(&place)
+                && !reported.iter().any(|(_, known)| *known == shown)
+            {
+                reported.push((format!("{}, reached from {name}", self.place(place)), shown));
+            }
+        }
+        for line in said {
+            features.found(
+                "xlm_followed",
+                "The Excel 4.0 macros were followed from their start as Excel runs them, without running them",
+                0,
+                &line,
             );
         }
         if reported.is_empty() {
@@ -1069,6 +1933,191 @@ mod tests {
             evidence(&features, "cell_packed_text"),
             [format!("Sheet1: letters shifted by digits: {hosts}")]
         );
+    }
+
+    #[test]
+    fn a_loop_that_builds_a_text_is_followed() {
+        // Each letter of the command is one more than it is written, and a loop puts it right
+        let features = examined(book(&[(
+            "Macro1",
+            true,
+            &[
+                ("A1", "=SET.VALUE(C1,\"\")"),
+                ("A2", "=FOR(\"i\",1,LEN(D1))"),
+                ("A3", "=SET.VALUE(C1,C1&CHAR(CODE(MID(D1,i,1))-1))"),
+                ("A4", "=NEXT()"),
+                ("A5", "=EXEC(C1)"),
+                ("A6", "=HALT()"),
+                ("A7", "=EXEC(\"never \"&C1)"),
+                ("D1", "dbmd/fyf"),
+            ],
+        )]));
+        assert_eq!(
+            evidence(&features, "xlm_runs_program"),
+            [
+                "Macro1 A5: EXEC(\"calc.exe\")",
+                "Macro1 A7: EXEC(\"never calc.exe\")",
+            ]
+        );
+        assert_eq!(
+            evidence(&features, "xlm_followed"),
+            ["from the first formula at Macro1 A1: 1 cells or names written, 1 calls worked out that the formulas as written do not show"]
+        );
+    }
+
+    #[test]
+    fn blocks_jumps_and_other_macros_are_followed() {
+        let mut book = book(&[(
+            "Macro1",
+            true,
+            &[
+                // Not the start: the name says where that is
+                ("A1", "=EXEC(\"decoy \"&C2)"),
+                ("A2", "=HALT()"),
+                ("B1", "=SET.VALUE(C1,0)"),
+                ("B2", "=WHILE(C1<3)"),
+                ("B3", "=SET.VALUE(C2,C2&\"ab\")"),
+                ("B4", "=SET.VALUE(C1,C1+1)"),
+                ("B5", "=NEXT()"),
+                ("B6", "=IF(LEN(C2)=6)"),
+                ("B7", "=RUN(E1)"),
+                ("B8", "=ELSE()"),
+                ("B9", "=SET.VALUE(C2,\"wrong\")"),
+                ("B10", "=END.IF()"),
+                ("B11", "=GOTO(F1)"),
+                ("B12", "=SET.VALUE(C2,\"skipped\")"),
+                ("E1", "=SET.VALUE(C3,C2&\"!\")"),
+                ("E2", "=RETURN()"),
+                ("F1", "=EXEC(\"cmd /c \"&C3&C2)"),
+                ("F2", "=HALT()"),
+            ],
+        )]);
+        book.name(
+            "Auto_Open",
+            Some(Expr::Cell {
+                sheet: Sheet::Same,
+                row: 0,
+                column: 1,
+            }),
+        );
+        let features = examined(book);
+        let runs = evidence(&features, "xlm_runs_program");
+        assert!(
+            runs.contains(&"Macro1 F1: EXEC(\"cmd /c ababab!ababab\")"),
+            "{runs:?}"
+        );
+        assert!(evidence(&features, "xlm_followed")[0].starts_with("from auto_open at Macro1 B1: "));
+    }
+
+    #[test]
+    fn what_a_macro_asks_about_the_system_is_answered_while_it_is_followed() {
+        let features = examined(book(&[(
+            "Macro1",
+            true,
+            &[
+                ("A1", "=IF(GET.WORKSPACE(13)<770,CLOSE(FALSE),)"),
+                (
+                    "A2",
+                    "=IF(ISNUMBER(SEARCH(\"Windows\",GET.WORKSPACE(1))),,CLOSE(TRUE))",
+                ),
+                ("A3", "=SET.NAME(\"k\",IF(GET.WORKSPACE(19),1,7))"),
+                ("A4", "=FOR(\"i\",1,LEN(D1))"),
+                ("A5", "=SET.VALUE(C1,C1&CHAR(CODE(MID(D1,i,1))-k))"),
+                ("A6", "=NEXT()"),
+                ("A7", "=EXEC(C1)"),
+                ("A8", "=HALT()"),
+                ("D1", "dbmd"),
+            ],
+        )]));
+        assert_eq!(
+            evidence(&features, "xlm_runs_program"),
+            ["Macro1 A7: EXEC(\"calc\")"]
+        );
+        let followed = evidence(&features, "xlm_followed");
+        assert!(
+            followed[0].ends_with(
+                "with the answers of an ordinary computer to what it asks about the system"
+            ),
+            "{followed:?}"
+        );
+        // The questions are still reported as questions
+        assert!(!evidence(&features, "xlm_checks_environment").is_empty());
+    }
+
+    #[test]
+    fn both_ways_are_followed_where_a_macro_asks_what_cannot_be_known() {
+        // The day of the month is not known: one way ends, the other builds a command
+        let features = examined(book(&[(
+            "Macro1",
+            true,
+            &[
+                ("A1", "=IF(DAY(NOW())>15,GOTO(B1),GOTO(A3))"),
+                ("A2", "=HALT()"),
+                ("A3", "=CLOSE(FALSE)"),
+                ("B1", "=IF(GET.DOCUMENT(88)=\"x\")"),
+                ("B2", "=HALT()"),
+                ("B3", "=END.IF()"),
+                ("B4", "=FOR(\"n\",1,3)"),
+                ("B5", "=SET.VALUE(C1,C1&n)"),
+                ("B6", "=NEXT()"),
+                ("B7", "=EXEC(\"run\"&C1)"),
+                ("B8", "=HALT()"),
+            ],
+        )]));
+        assert_eq!(
+            evidence(&features, "xlm_runs_program"),
+            ["Macro1 B7: EXEC(\"run123\")"]
+        );
+        let followed = evidence(&features, "xlm_followed");
+        assert!(
+            followed[0].contains("3 ways tried where the macro asks what cannot be known"),
+            "{followed:?}"
+        );
+    }
+
+    #[test]
+    fn macros_without_an_end_are_followed_only_so_far() {
+        let started = std::time::Instant::now();
+        // A macro that goes to itself, one that runs itself, a loop without an end, and
+        // very many questions without an answer
+        let mut cells: Vec<(String, String)> = vec![
+            ("A1".into(), "=GOTO(A1)".into()),
+            ("B1".into(), "=RUN(B1)".into()),
+            ("C1".into(), "=WHILE(TRUE)".into()),
+            ("C2".into(), "=SET.VALUE(H1,H1&\"a\")".into()),
+            ("C3".into(), "=NEXT()".into()),
+            ("D1".into(), "=NEXT()".into()),
+            ("D2".into(), "=ELSE()".into()),
+            ("D3".into(), "=END.IF()".into()),
+            ("D4".into(), "=BREAK()".into()),
+            ("D5".into(), "=RETURN()".into()),
+            ("D6".into(), "=FOR(\"i\",1,1E+300)".into()),
+        ];
+        for row in 1..=300 {
+            cells.push((
+                format!("E{row}"),
+                "=IF(NOW()>1,SET.VALUE(H2,H2&\"b\"),SET.VALUE(H3,1))".into(),
+            ));
+            cells.push((format!("F{row}"), "=IF(NOW()>1)".into()));
+        }
+        let cells: Vec<(&str, &str)> = cells
+            .iter()
+            .map(|(at, text)| (at.as_str(), text.as_str()))
+            .collect();
+        for start in ["A1", "B1", "C1", "D1", "D6", "E1", "F1"] {
+            let mut book = book(&[("Macro1", true, &cells)]);
+            let (row, column) = xlm::cell_at(start, None).unwrap();
+            book.name(
+                "Auto_Open",
+                Some(Expr::Cell {
+                    sheet: Sheet::Same,
+                    row,
+                    column,
+                }),
+            );
+            examined(book);
+        }
+        assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
     }
 
     fn book_of_texts(texts: &[&str]) -> Book {
