@@ -291,10 +291,18 @@ Scripts keep an address or a command in pieces and put it together with more tha
 - Names that were given a constant value, and text that is added to them line by line
 - `Chr`, `Asc`, `Replace`, `StrReverse`, `Mid`, `Left`, `Right`, `Split`, `Join`, `Array` and others in VBA and VBScript, also with arithmetic and `Xor`
 - `replace`, `split`, `join`, `reverse`, `substr`, `fromCharCode`, `unescape` and the places of a list in JavaScript
-- `-f`, `-join`, `-split`, `-replace`, `-bxor`, `[char]`, `[string]::Join`, names inside text, places of a text, and backticks in PowerShell
+- `-f`, `-join`, `-split`, `-replace`, `-bxor`, `[char]`, `[string]::Join`, names inside text, places of a text, and backticks in PowerShell, and more of PowerShell that is listed below
 - `%name%`, `%name:~2,3%`, `%name:a=b%`, `!name!`, names without a value, and carets in batch files
 
-The result is reported with the chain `resolved text`, and only if it shows a host, a command or packed text that the file does not show anyway. An address on a host that the file names in the open is added to the URLs and is no indicator. Nothing is run: loops, branches and calls are not followed, and what depends on the system stays unknown.
+In PowerShell, which scripts and macros use most to hide a command, this is worked out as well:
+
+- **A block for each item**: `... | % { [char]($_ -bxor 0x13) }` and `| ForEach-Object { ... }`, where the block is one expression with `$_`
+- **Loops**: `for (...; ...; ...) { }`, `foreach ($x in ...) { }` and `while (...) { }` go round as often as they say, if their question compares two numbers (`-lt`, `-le`, `-gt`, `-ge`, `-eq`, `-ne`). So a text that a loop puts together character by character is there in full
+- **Bytes**: `[Convert]::FromBase64String(...)` of a text that the script joins first, and `[Text.Encoding]::ASCII`, `UTF8`, `Unicode` and `BigEndianUnicode` with `.GetString(...)` of bytes, also of bytes that a block has changed
+- **Layers**: a text that was worked out, or that stands in quote marks, and is itself a script that builds a text, as what is given to `Invoke-Expression` is, is worked out in turn, three layers deep
+- **Letters of what every system says of itself**: `$ShellId[1]+$ShellId[13]+'x'`, `$env:ComSpec[4,24,25]-join''`, `$PSHome[4]+$PSHome[30]+'x'` and the like spell `iex` without writing it. `$ShellId`, `$PSHome`, `$env:ComSpec`, `$env:Public`, `$env:windir`, `$env:SystemRoot` and `$VerbosePreference` have the value they have on an ordinary Windows computer, unless the script gives them another. If `iex` or `Invoke-Expression` comes out and is not in the script, that is reported as `script_obfuscation`
+
+The result is reported with the chain `resolved text`, and only if it shows a host, a command or packed text that the file does not show anyway. An address on a host that the file names in the open is added to the URLs and is no indicator. Nothing is run. In VBA, VBScript, JavaScript and batch files loops, branches and calls are not followed; in PowerShell `if`, `switch`, functions and what a command other than `ForEach-Object` does after a bar are not. What depends on the system, apart from the names above, stays unknown. All loops of a script together go round at most 200,000 times.
 
 ### Shellcode
 
@@ -488,7 +496,7 @@ Where this differs from YARA: `filesize` is the size of what the rule is matched
 - An encrypted PDF that needs a password that was not given is not decrypted. Its names and structure are examined as they are, the report says that it is encrypted, and what is inside its strings and streams stays unseen. PDFs that are encrypted with a certificate are not decrypted
 - Of the streams of a PDF, the object streams, the streams with JavaScript, the embedded files and the drawing commands of pages are decoded. Other streams are not searched
 - Only links with an address (`/URI`) are compared with pictures. A picture that is drawn in pieces, or a page that is one picture with text drawn as lines, may not be told from an ordinary page
-- Packed text is unpacked only in the forms listed above. Text that is encrypted with a longer key, or built by code that has to run (in a loop, for example), stays unseen. Scripts and shellcode are not run
+- Packed text is unpacked only in the forms listed above. Text that is encrypted with a longer key, or built by code that has to run and is not one of the forms that are followed (a loop in VBA or JavaScript, for example, or a PowerShell text that is protected with a key as a `SecureString`), stays unseen. Scripts are not run, and shellcode is run only in the machine that is described under Shellcode
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
 - The compiled form of a macro is taken apart into instructions, not turned back into source, and it is not run. A stomped file is found if its compiled form has a text, or a call of a function of the list, that the source does not have. A source that was replaced with one that has all the same texts and calls is not found. For some versions of Office the names in the instructions are wrong, the texts are not. Forms and the cache that Office keeps for running (`__SRP_` streams) are not read
 - A program that is hidden under a key is found if the key is added to every byte or is an XOR key of up to 16 bytes that is used over and over. A key that changes from byte to byte, or one that leaves some bytes as they are, is not found
