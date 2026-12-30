@@ -1726,6 +1726,17 @@ fn write_batch_text_report(path: &Path, batch_report: &BatchReport) {
 /// The report on one PDF, and where it was saved as JSON and as text.
 type Analysis = Result<(Report, PathBuf, PathBuf), String>;
 
+/// What is kept of the report of one file while a folder is read.
+struct Kept {
+    triage: Triage,
+    url_count: usize,
+    fingerprints: Vec<similar::Fingerprint>,
+    /// The lines for the CSV file of the batch. Empty when no such file was asked for.
+    ioc_lines: Vec<String>,
+    json_report: PathBuf,
+    text_report: PathBuf,
+}
+
 fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
     let data = fs::read(pdf_path).map_err(|e| format!("cannot read the file: {e}"))?;
     if data.is_empty() {
@@ -2376,11 +2387,27 @@ fn main() {
 
         let out_dir_clone = out_dir.clone();
 
-        let results: Vec<(PathBuf, Analysis)> = pool.install(|| {
+        // Only what the report of the batch needs is kept of each file. The whole report
+        // of a file is on disk by then, and to keep them all takes more memory with every
+        // file that is read
+        let with_iocs = cli.iocs;
+        let results: Vec<(PathBuf, Result<Kept, String>)> = pool.install(|| {
             pdf_files
                 .par_iter()
                 .map(|pdf_path| {
-                    let result = analyze_file(pdf_path, &out_dir_clone);
+                    let result = analyze_file(pdf_path, &out_dir_clone).map(
+                        |(report, json_report, text_report)| Kept {
+                            url_count: report.url_count(),
+                            ioc_lines: match with_iocs {
+                                true => report.ioc_lines(),
+                                false => Vec::new(),
+                            },
+                            triage: report.triage,
+                            fingerprints: report.fingerprints,
+                            json_report,
+                            text_report,
+                        },
+                    );
                     (pdf_path.clone(), result)
                 })
                 .collect()
@@ -2401,8 +2428,8 @@ fn main() {
                 pdf_path.display()
             );
             match result {
-                Ok((report, json_path, txt_path)) => {
-                    let severity = report.triage.severity.clone();
+                Ok(kept) => {
+                    let severity = kept.triage.severity.clone();
                     *severity_counts.entry(severity).or_insert(0) += 1;
                     let rel_path = pdf_path
                         .strip_prefix(&batch_dir)
@@ -2412,10 +2439,10 @@ fn main() {
                         path: pdf_path.to_string_lossy().to_string(),
                         relative_path: rel_path,
                         status: "ok".into(),
-                        triage: Some(report.triage.clone()),
-                        url_count: Some(report.url_count()),
-                        json_report: Some(json_path.to_string_lossy().to_string()),
-                        text_report: Some(txt_path.to_string_lossy().to_string()),
+                        triage: Some(kept.triage.clone()),
+                        url_count: Some(kept.url_count),
+                        json_report: Some(kept.json_report.to_string_lossy().to_string()),
+                        text_report: Some(kept.text_report.to_string_lossy().to_string()),
                         error: None,
                     });
                 }
@@ -2450,8 +2477,8 @@ fn main() {
         let mut compared: Vec<(String, Vec<similar::Fingerprint>)> = results
             .iter()
             .filter_map(|(path, result)| {
-                let (report, _, _) = result.as_ref().ok()?;
-                Some((relative(path), report.fingerprints.clone()))
+                let kept = result.as_ref().ok()?;
+                Some((relative(path), kept.fingerprints.clone()))
             })
             .collect();
         compared.sort();
@@ -2479,8 +2506,8 @@ fn main() {
         if cli.iocs {
             let mut lines = vec![IOC_HEADER.to_string()];
             for (_, result) in &results {
-                if let Ok((report, _, _)) = result {
-                    lines.extend(report.ioc_lines());
+                if let Ok(kept) = result {
+                    lines.extend(kept.ioc_lines.iter().cloned());
                 }
             }
             let path = out_dir.join(format!("batch_iocs_{}.csv", ts));
@@ -2504,7 +2531,7 @@ fn main() {
         let worst = results
             .iter()
             .filter_map(|(_, result)| result.as_ref().ok())
-            .map(|(report, _, _)| severity_rank(&report.triage.severity))
+            .map(|kept| severity_rank(&kept.triage.severity))
             .max()
             .unwrap_or(0);
         if cli

@@ -37,13 +37,29 @@ pub fn is_document(entries: &[zip::Entry]) -> bool {
         })
 }
 
+/// The pattern of one kind for a tag or attribute name. A pattern is made once and kept for
+/// as long as the program runs: to make one takes far longer than to use it, and a workbook
+/// asks for the same few names once for every cell. `kind` keeps the patterns of the three
+/// callers apart.
+fn pattern_for(kind: char, name: &str, make: fn(&str) -> String) -> &'static Regex {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static KEPT: OnceLock<Mutex<HashMap<(char, String), &'static Regex>>> = OnceLock::new();
+    let kept = KEPT.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut kept = kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // The names come from this program and not from the file, so they are few
+    kept.entry((kind, name.to_string())).or_insert_with(|| {
+        Box::leak(Box::new(
+            Regex::new(&make(&regex::escape(name))).expect("a fixed pattern"),
+        ))
+    })
+}
+
 /// The value of an attribute in the text of an XML tag, with `&amp;` and its kin put back.
 fn attribute(tag: &str, name: &str) -> Option<String> {
-    let pattern = Regex::new(&format!(
-        r#"(?:^|[\s:]){}\s*=\s*(?:"([^"]*)"|'([^']*)')"#,
-        regex::escape(name)
-    ))
-    .ok()?;
+    let pattern = pattern_for('a', name, |name| {
+        format!(r#"(?:^|[\s:]){name}\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
+    });
     let found = pattern.captures(tag)?;
     let value = found.get(1).or(found.get(2))?.as_str();
     Some(plain(value))
@@ -84,18 +100,15 @@ fn percent_decoded(text: &str) -> String {
 
 /// The tags with the given name in XML text. The name is given without its prefix.
 fn tags<'a>(xml: &'a str, name: &str) -> Vec<&'a str> {
-    let pattern = Regex::new(&format!(r"<(?:\w+:)?{}\b[^>]*>", regex::escape(name)))
-        .expect("a fixed pattern");
+    let pattern = pattern_for('t', name, |name| format!(r"<(?:\w+:)?{name}\b[^>]*>"));
     pattern.find_iter(xml).map(|found| found.as_str()).collect()
 }
 
 /// The text between the opening and closing tags with the given name, of all such tags, joined.
 fn text_of(xml: &str, name: &str) -> String {
-    let pattern = Regex::new(&format!(
-        r"(?s)<(?:\w+:)?{0}\b[^>]*>(.*?)</(?:\w+:)?{0}>",
-        regex::escape(name)
-    ))
-    .expect("a fixed pattern");
+    let pattern = pattern_for('x', name, |name| {
+        format!(r"(?s)<(?:\w+:)?{name}\b[^>]*>(.*?)</(?:\w+:)?{name}>")
+    });
     pattern
         .captures_iter(xml)
         .map(|found| plain(&found[1]))
