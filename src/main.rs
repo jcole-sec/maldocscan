@@ -18,6 +18,7 @@ mod crypt;
 mod decode;
 mod document;
 mod filters;
+mod fold;
 mod html;
 mod keywords;
 mod links;
@@ -367,7 +368,8 @@ enum FileKind {
 }
 
 /// Tells the kind of a file from its content, whatever its name says. A file that is none of
-/// the other kinds is read as a PDF, since a PDF may be damaged or start with other bytes.
+/// the other kinds is read as a PDF if it is named as one or has a mark of one, since a PDF
+/// may be damaged or start with other bytes.
 fn file_kind(path: &Path, data: &[u8]) -> FileKind {
     let start = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data);
     let start = &start[start
@@ -395,7 +397,7 @@ fn file_kind(path: &Path, data: &[u8]) -> FileKind {
     } else if html::is_page(data) {
         FileKind::Html
     } else {
-        // A file that is named as another kind of document and has no mark of a PDF is not one
+        // A script is told by its name, and a PDF by its name or its marks
         let ending = path
             .extension()
             .map(|ending| ending.to_string_lossy().to_ascii_lowercase())
@@ -403,11 +405,16 @@ fn file_kind(path: &Path, data: &[u8]) -> FileKind {
         if script::is_script(&ending, data) {
             return FileKind::Script;
         }
-        let named_otherwise = ending != "pdf" && DOCUMENT_ENDINGS.contains(&ending.as_str());
+        let has = |place: &[u8], mark: &[u8]| place.windows(mark.len()).any(|found| found == mark);
         let start = &data[..data.len().min(1024)];
-        match named_otherwise && !start.windows(4).any(|window| window == b"%PDF") {
-            true => FileKind::Other("the file is none of the kinds of documents that are read"),
-            false => FileKind::Pdf,
+        // A PDF whose header is missing still has the marks of its objects
+        let is_pdf = ending == "pdf"
+            || has(start, b"%PDF")
+            || has(data, b"endobj")
+            || has(data, b"startxref");
+        match is_pdf {
+            false => FileKind::Other("the file is none of the kinds of documents that are read"),
+            true => FileKind::Pdf,
         }
     }
 }
@@ -2310,6 +2317,19 @@ mod tests {
         let marked = folder.join("marked.doc");
         fs::write(&marked, "junk before %PDF-1.4").unwrap();
         assert_eq!(analyze_file(&marked, &folder).unwrap().0.file_type, "pdf");
+        // Neither is a file of a kind that is not read, whatever its name says
+        for (name, text) in [
+            ("query.iqy", "WEB\n1\nhttp://one.example.test/"),
+            ("sheet.slk", "ID;P\nE\n"),
+        ] {
+            let unread = folder.join(name);
+            fs::write(&unread, text).unwrap();
+            assert!(analyze_file(&unread, &folder).is_err(), "{name}");
+        }
+        // A PDF without its header is told by the marks of its objects
+        let headless = folder.join("headless.bin");
+        fs::write(&headless, "1 0 obj\n<< /JS (x) >>\nendobj\n").unwrap();
+        assert_eq!(analyze_file(&headless, &folder).unwrap().0.file_type, "pdf");
         let _ = fs::remove_dir_all(&folder);
     }
 }

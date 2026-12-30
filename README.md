@@ -242,6 +242,7 @@ Macros, scripts and pages rarely hold their address or command as it is. It is p
 | Layer | What is unpacked |
 |---|---|
 | Joined text | Pieces joined with `&` or `+`, also over several lines, and `Chr(104) & Chr(116)`, `ChrW`, `[char]104` |
+| Resolved text | What a script builds from its own constants, see below |
 | Base64 | Also over several lines, and right after other letters, as in the text of a form control |
 | Hex digits and numbers | `68747470`, `0x68,0x74`, `\x68\x74`, `%u7468`, `String.fromCharCode(104,116)`, lists of numbers |
 | Two-byte characters | UTF-16 text, as PowerShell takes it with `-EncodedCommand` |
@@ -257,6 +258,18 @@ Every result is listed in the report under `decoded` with the layers it was unde
 | `layered_packing` | Text was packed in two or more layers |
 | `hidden_url` | An address is in the file only as packed text |
 | `packed_file` | A file was unpacked from text |
+
+#### What a script builds from its constants
+
+Scripts keep an address or a command in pieces and put it together with more than `&` and `+`. What can be worked out from the text and the numbers in the script itself is worked out, in VBA and VBScript, JavaScript, PowerShell and batch files:
+
+- Names that were given a constant value, and text that is added to them line by line
+- `Chr`, `Asc`, `Replace`, `StrReverse`, `Mid`, `Left`, `Right`, `Split`, `Join`, `Array` and others in VBA and VBScript, also with arithmetic and `Xor`
+- `replace`, `split`, `join`, `reverse`, `substr`, `fromCharCode`, `unescape` and the places of a list in JavaScript
+- `-f`, `-join`, `-split`, `-replace`, `-bxor`, `[char]`, `[string]::Join`, names inside text, places of a text, and backticks in PowerShell
+- `%name%`, `%name:~2,3%`, `%name:a=b%`, `!name!`, names without a value, and carets in batch files
+
+The result is reported with the chain `resolved text`, and only if it shows a host, a command or packed text that the file does not show anyway. An address on a host that the file names in the open is added to the URLs and is no indicator. Nothing is run: loops, branches and calls are not followed, and what depends on the system stays unknown.
 
 ### Shellcode
 
@@ -355,7 +368,7 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - An encrypted PDF that needs a password that was not given is not decrypted. Its names and structure are examined as they are, the report says that it is encrypted, and what is inside its strings and streams stays unseen. PDFs that are encrypted with a certificate are not decrypted
 - Of the streams of a PDF, the object streams, the streams with JavaScript, the embedded files and the drawing commands of pages are decoded. Other streams are not searched
 - Only links with an address (`/URI`) are compared with pictures. A picture that is drawn in pieces, or a page that is one picture with text drawn as lines, may not be told from an ordinary page
-- Packed text is unpacked only in the forms listed above. Text that is encrypted with a longer key, or built by code that has to run, stays unseen. Scripts and shellcode are not run
+- Packed text is unpacked only in the forms listed above. Text that is encrypted with a longer key, or built by code that has to run (in a loop, for example), stays unseen. Scripts and shellcode are not run
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
 - The compiled form of a macro is not taken apart. It is searched for a list of telling words that the source does not have, so a stomped file is flagged, but what its macro does is not shown. A name that was deleted from the source can stay in the compiled form and be flagged as well
 - A file that is protected with a password that is not known is reported as such and not read. Decrypted are the new Office files, the workbook stream of the older Excel files and PDFs; the older Word and PowerPoint files and archives are not
@@ -367,7 +380,7 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - Script in a page is searched as text and not run, so what it builds while it runs stays unseen
 - Files in archives that are protected with a password are not read, and RAR, 7-Zip and Cabinet archives and VHD and VHDX images are not unpacked. Of an ISO image the ISO 9660 and Joliet lists of files are read, not a UDF list alone. At most 1,000 files and 128 MB are read from one archive
 - The embedded files, the JavaScript and the links of an encrypted PDF that could not be opened are not read
-- A file that is named as a document and is none of the kinds that are read is refused
+- A file that is none of the kinds that are read is refused. A file is read as a PDF if it is named `.pdf` or has a mark of a PDF (`%PDF` near its start, `endobj` or `startxref`)
 - The score is a help for sorting files, not a verdict. A low score does not show that a file is harmless
 
 ## Install
@@ -456,4 +469,4 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/xlm.rs` for the formulas of Excel 4.0 macros and `src/cells.rs` for what they build and for text in the cells of a sheet, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/decode.rs` for packed text, `src/shellcode.rs` for shellcode, `src/archive.rs` for archives and disk images, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/xlm.rs` for the formulas of Excel 4.0 macros and `src/cells.rs` for what they build and for text in the cells of a sheet, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/decode.rs` for packed text, `src/fold.rs` for what scripts build from their constants, `src/shellcode.rs` for shellcode, `src/archive.rs` for archives and disk images, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. No malware samples are in this repository.
