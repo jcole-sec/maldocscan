@@ -1,6 +1,7 @@
 //! Looks into archives and disk images: ZIP files, gzip files and ISO images.
 //!
-//! Documents and programs are sent packed, often with a password that the message gives, and
+//! Documents and programs are sent packed, often with a password that the message gives (the
+//! protected files of a ZIP archive are opened with it, see `zip`), and
 //! in disk images, whose files Windows opens without the mark that they came from the
 //! internet. Every file inside is listed with its hash, a file of a kind that runs is an
 //! indicator, and a document inside is examined as it would be on its own.
@@ -97,21 +98,16 @@ fn zip_files(features: &mut DocumentFeatures, data: &[u8], depth: usize) {
             .push("the list of files of the archive could not be read".to_string());
     }
     let mut read_total = 0;
+    // The passwords to try on protected files: once one opens a file, it alone. If none
+    // opens the first file, the others are not tried
+    let mut passwords = crate::crypt::candidates();
+    let mut is_open = false;
     for (number, entry) in entries.iter().enumerate() {
         if entry.name.ends_with('/') {
             continue; // a folder
         }
         features.parts.push(entry.name.clone());
         named(features, &entry.name);
-        if entry.encrypted {
-            features.found(
-                "encrypted_archive",
-                "Files of the archive are protected with a password and were not read. Archives are sent this way, with the password in the message, to get past scanners",
-                3,
-                &entry.name,
-            );
-            continue;
-        }
         if number >= MOST_FILES || read_total >= LARGEST_TOTAL {
             features.analysis_notes.push(format!(
                 "{} was not read: the limit of the archive is reached",
@@ -119,13 +115,61 @@ fn zip_files(features: &mut DocumentFeatures, data: &[u8], depth: usize) {
             ));
             continue;
         }
-        match zip::read(data, entry, LARGEST_FILE) {
+        let read = match entry.encrypted {
+            false => zip::read(data, entry, LARGEST_FILE),
+            true => {
+                let opened = zip::read_protected(data, entry, LARGEST_FILE, &passwords);
+                match opened {
+                    Ok((bytes, password)) => {
+                        if !is_open {
+                            opened_with(features, &password);
+                        }
+                        is_open = true;
+                        passwords = vec![password];
+                        Ok(bytes)
+                    }
+                    Err(error) => {
+                        features.found(
+                            "encrypted_archive",
+                            "Files of the archive are protected with a password and were not read. Archives are sent this way, with the password in the message, to get past scanners",
+                            3,
+                            &entry.name,
+                        );
+                        if !is_open {
+                            passwords.clear();
+                        }
+                        Err(error)
+                    }
+                }
+            }
+        };
+        match read {
             Ok(bytes) => {
                 read_total += bytes.len();
                 file(features, &entry.name, &bytes, depth);
             }
+            // That a protected file was not read is said by its indicator
+            Err(_) if entry.encrypted => {}
             Err(error) => features.analysis_notes.push(error),
         }
+    }
+}
+
+/// Notes that the protected files of an archive were opened, and with what.
+fn opened_with(features: &mut DocumentFeatures, password: &str) {
+    match crate::crypt::is_named(password) {
+        true => features.found(
+            "password_in_message",
+            "A protected file opens with a password that the message names. Files are sent this way, with the password next to them, to get past scanners. It was decrypted and read",
+            4,
+            &format!("the archive opens with {password}"),
+        ),
+        false => features.found(
+            "decrypted",
+            "The file is protected with a password that was given. It was decrypted and read. Files are sent this way to get past scanners",
+            2,
+            &format!("the archive opens with {password}"),
+        ),
     }
 }
 
@@ -630,5 +674,24 @@ mod tests {
             .unwrap();
         circle[top + at - 31..top + at - 27].copy_from_slice(&19u32.to_le_bytes());
         examine(&circle);
+    }
+
+    #[test]
+    fn a_protected_archive_opens_with_a_word_of_the_message() {
+        let data: &[u8] = include_bytes!("../tests/data/protected_aes_256.zip");
+        let features = examine(data);
+        assert_eq!(ids(&features), ["encrypted_archive"]);
+        assert!(features.embedded.is_empty());
+
+        let _named = crate::crypt::name(vec![], vec!["open".to_string(), "Sesame42!".to_string()]);
+        let features = examine(data);
+        assert_eq!(ids(&features), ["password_in_message"]);
+        assert_eq!(
+            evidence(&features, "password_in_message"),
+            ["the archive opens with Sesame42!"]
+        );
+        assert_eq!(features.embedded.len(), 1);
+        assert_eq!(features.embedded[0].name, "note.txt");
+        assert!(features.text.contains("A harmless file for the tests"));
     }
 }

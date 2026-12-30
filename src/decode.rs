@@ -214,6 +214,12 @@ fn bytes_found(
     // A program under a key is told by a long text. This is looked at first: under some keys
     // the bytes read as text, and under others their start unpacks as if it were compressed
     let program = shellcode::hidden_program(bytes);
+    // And one under a key that is added, or under a key of several bytes
+    let keyed = match program {
+        Some(_) => None,
+        None => shellcode::hidden_wide(bytes),
+    };
+    let is_hidden = program.is_some() || keyed.is_some();
     // Text of two bytes a character, also when a few bytes of something else are before it
     let wide = (0..=MOST_BEFORE.min(bytes.len() - 8))
         .find_map(|skipped| as_wide_text(&bytes[skipped..]).filter(|text| is_clean(text)));
@@ -252,7 +258,7 @@ fn bytes_found(
             );
         }
     }
-    if let Some(text) = as_text(bytes).filter(|_| program.is_none()) {
+    if let Some(text) = as_text(bytes).filter(|_| !is_hidden) {
         return text_found(features, original, text, chain, depth, work);
     }
     let place = format!("unpacked data ({chain})");
@@ -275,7 +281,7 @@ fn bytes_found(
         return;
     }
     // Data that is compressed without a header, as the scripts of PowerShell pack it
-    if bytes.len() >= 16 && program.is_none() {
+    if bytes.len() >= 16 && !is_hidden {
         if let Some(unpacked) = filters::inflate(bytes, LARGEST_TOTAL, false) {
             let is_something = as_text(&unpacked).is_some()
                 || as_wide_text(&unpacked).is_some()
@@ -303,8 +309,23 @@ fn bytes_found(
                 .map(|(_, key)| key)
                 .find(|key| *key != 0)
         });
+    if let Some(hidden) = keyed {
+        let chain = step(chain, &hidden.how);
+        if kind_of(&hidden.plain) != "unknown" {
+            return bytes_found(features, original, &hidden.plain, &chain, depth + 1, work);
+        }
+        if !known {
+            features.embed(&place, bytes);
+        }
+        return;
+    }
     if let Some(key) = key {
         let plain = shellcode::xored(bytes, key);
+        // A program that other bytes stand before is taken from its start
+        let plain = match shellcode::from_program_start(&plain) {
+            Some(program) => program.to_vec(),
+            None => plain,
+        };
         let chain = step(chain, &format!("XOR 0x{key:02x}"));
         if as_text(&plain).is_some() || kind_of(&plain) != "unknown" {
             return bytes_found(features, original, &plain, &chain, depth + 1, work);
@@ -591,6 +612,29 @@ fn unpack_text(
     static BACKWARDS: OnceLock<Regex> = OnceLock::new();
     if depth >= DEEPEST {
         return;
+    }
+
+    // Scripts in the encoded form of the Windows Script Host
+    if text.contains("#@~^") {
+        for (script, fits) in script::decoded(text) {
+            features.found(
+                "encoded_script",
+                "A script is in the encoded form of the Windows Script Host, which hides its text",
+                3,
+                match fits {
+                    true => "decoded",
+                    false => "decoded, and its checksum does not fit: it was changed after it was encoded",
+                },
+            );
+            text_found(
+                features,
+                original,
+                script,
+                &step(chain, "encoded script"),
+                depth + 1,
+                work,
+            );
+        }
     }
 
     // Pieces that are joined, and character codes

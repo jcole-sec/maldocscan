@@ -10,7 +10,8 @@ The application builds on Linux, Windows and macOS with no additional component 
 
 - Scans PDF, RTF, Office, email, MHTML, OneNote, shortcut, HTML and script files, and the files inside archives and disk images, for suspicious indicators and exploit-related patterns
 - Extracts the source of VBA macros and the JavaScript of PDFs and reports what they do, and saves macros and embedded files on request
-- Unpacks text that is packed in layers (Base64, hex digits, character codes, gzip, XOR with one byte), reports each layer, and searches what comes out for URLs, files and shellcode
+- Unpacks text that is packed in layers (Base64, hex digits, character codes, gzip, XOR with one byte), works out what scripts build from their constants, decodes encoded scripts (`.vbe`, `.jse`), reports each layer, and searches what comes out for URLs, files and shellcode
+- Opens protected archives and documents with the password that the message names
 - Works out what Excel 4.0 macros build from their cells while they run, and finds addresses that are kept in the cells of a sheet as numbers or as shifted letters
 - Names the link of a PDF that the reader is meant to click, and reads PDFs that are encrypted but open without a password
 - Looks into documents that are inside documents
@@ -88,6 +89,12 @@ flowchart LR
 
 The text of every script is taken from the string or the stream that `/JS` names and listed in the report under `document`, in `macros`, with the name `JavaScript in object N`. It is searched like a script file (see below), text that is packed in it is unpacked, and what is found adds to the score of the PDF with reasons that start with `Inside the PDF:`. With `--extract` the scripts are saved.
 
+#### Scripts in forms, and code that is kept elsewhere
+
+A PDF with a form in the XFA format keeps the scripts of the form in XML, in the streams that `/XFA` names, and not under `/JS`. Those streams are decoded, the text of every `<script>` in them is taken out, and it is listed and searched like the other JavaScript of the file.
+
+A script may hold no code of its own and take it from an annotation (`getAnnots`, `syncAnnotScan`) or from the properties of the file (`this.info.Title`), where it is not found by looking at the scripts. If a script that runs text (`eval`, `unescape`, `fromCharCode`, `new Function`) names one of these, the text of the annotations (`/Subj`, `/Contents`) or of the property is taken out and searched like a script. The indicator is `pdf_script_takes_text`, with a weight of 5.
+
 #### The link the reader is meant to click
 
 A PDF that is sent as a lure shows a picture, such as a button, a blurred document or a CAPTCHA, and puts a link over it. The same file may hold many more links in small print. A link that lies over a picture, or that covers 30% or more of its page, is reported in `click_targets` with its address, the page and the reason, and adds 2 to the score. The pictures are placed by reading the drawing commands of the page, also inside the forms that it draws.
@@ -125,6 +132,8 @@ A `.docx`, `.xlsx` or `.pptx` file, and their macro, template and add-in variant
 | Fields and formulas | DDE fields in Word, also when the field is split over several runs, DDE links and DDE formulas in Excel, and fields that include content from an address |
 | Workbooks | Names that run when the workbook is opened (`Auto_Open` and others), hidden and very hidden sheets, links to other workbooks |
 | Embedded content | ActiveX controls, embedded objects with their size and SHA-256, the Equation Editor, and what the first bytes of an embedded file show it to be |
+| Presentations | A shape that starts a program when it is clicked or when the mouse moves over it (`ppaction://program`), with the program that the relationship names (`ppt_runs_program`). A shape that runs a macro (`ppt_runs_macro`), and an embedded object that is opened when the mouse moves over a shape (`ppt_opens_object`) |
+| Settings shortcuts | An embedded `.SettingContent-ms` file, whose `DeepLink` names a command that Windows runs when the file is opened (`setting_content_command`). Such a file is read on its own as well |
 | Documents inside | An RTF file, an OLE object or another Office file inside the file is examined in the same way, three levels deep, and what is found is reported with the name of the part it is in |
 | URLs | In all parts, without the addresses of the XML schemas, with the same checks as for a PDF |
 
@@ -143,7 +152,7 @@ A `.doc`, `.xls` or `.ppt` file is an OLE file: a small file system of storages 
 | Word documents | DDE fields and fields that include content from an address, in text of one or of two bytes for a character |
 | Objects | The class of every storage: Equation Editor, OLE link objects and the classes that exploits use to load code from an address (as in CVE-2017-0199 and CVE-2017-8759). Files embedded with the Packager, with name, size and SHA-256. What a linked object is linked to |
 | Protection | A file, document or workbook that is protected with a password is reported. If the password is the one that Excel tries by itself, or one that was given with `--password`, the file is decrypted and read |
-| Messages | Every attachment of an Outlook message with its name, size, SHA-256 and kind. An attachment of a kind that runs when it is opened is an indicator, and an attachment that is a document is examined |
+| Messages | Every attachment of an Outlook message with its name, size, SHA-256 and kind. An attachment of a kind that runs when it is opened is an indicator, and an attachment that is a document is examined. The words of the subject and the text are tried as the password of protected attachments, as for an email message |
 | Documents inside | A stream that holds an RTF file, an Office file or another OLE file is examined in the same way |
 | URLs | In all streams, as single bytes and as two-byte characters, and in the source of the macros |
 
@@ -155,6 +164,7 @@ Excel opens a file that is encrypted with the password `VelvetSweatshop` without
 | --- | --- |
 | `default_password` | The file is encrypted with the password that Excel tries by itself. It was decrypted and read |
 | `decrypted` | The file was decrypted with a password that was given, and read |
+| `password_in_message` | The file was decrypted with a word of the message that it is attached to, and read |
 | `encrypted` | The file is protected with a password that is not known. Its content was not read |
 
 Decrypted are the new Office files, in the standard and the agile form of encryption (AES), and the workbook of the older Excel files (RC4 and RC4 CryptoAPI). What is found in the decrypted file is reported as for any other file, and with `--extract` the decrypted file is saved.
@@ -168,6 +178,8 @@ An `.eml` file and an `.mht` file are text in the MIME format: header lines, and
 | Parts | Parts inside parts and messages inside messages are followed. Base64 and quoted-printable are decoded, as are file names in other character sets |
 | Text | The plain and the HTML text of the message is searched for URLs |
 | Attachments | Every attachment with its name, size, SHA-256 and kind. An attachment of a kind that runs when it is opened is an indicator. An attachment that is a document, a PDF or another message is examined |
+| Passwords | The words of the subject and of the text are tried as the password of protected attachments, see below |
+| The page of the message | The HTML text of an email message is searched for what an attached page is searched for: a form that asks for a password, a command for the reader to paste and run, script. The page of an MHTML document, which was saved from the web, is searched only for URLs |
 | HTML attachments | A page that puts a file together in the browser (HTML smuggling), asks for a password, or writes itself from packed text |
 | ActiveMime | A part in the ActiveMime format, in which an MHTML document carries its macros, is unpacked and its macros are read |
 | Sender | A `Reply-To` address in another domain than the `From` address |
@@ -183,6 +195,15 @@ An `.eml` file and an `.mht` file are text in the MIME format: header lines, and
 | `return_path_differs` | The `Return-Path` is in another domain than `From`. Mailing services do this as well, so the weight is small |
 | `reply_to_differs` | Answers go to another domain |
 | `origin_address` | The address in the last `Received` line and in `X-Originating-IP`. No weight |
+
+#### The password that the message names
+
+A protected file is sent with its password in the text of the message, so that the reader can open it and a scanner cannot. The words of the subject and of the text of a message (`.eml` and `.msg`) are therefore tried on what is attached to it:
+
+- On the protected files of a ZIP archive every word is tried, the words that follow "password" (in several languages) first. Each word is tried as it is written and without the marks around it. The old encryption of ZIP files and AES with 128, 192 and 256 bits are opened
+- On protected Office files and PDFs only the words that follow "password" are tried, as each try takes long
+
+A file that opens is read like any other, and the indicator `password_in_message` (weight 4) names the password. The words of a message are tried on its own attachments only. With `--password` the same files are opened by a password that is given (`decrypted`).
 
 Header lines are written by the sender, apart from those that the servers of the receiver add on top. Of several `Authentication-Results` lines the first is read. Two domains count as one when their last two labels are the same.
 
@@ -207,7 +228,7 @@ The target is read from the path on a disk or from the path with variables (`%wi
 
 | Indicator | What it says |
 |---|---|
-| `html_smuggling` | The page unpacks data and offers it as a download, which carries a file past scanners |
+| `html_smuggling` | The page unpacks data and offers it as a download, which carries a file past scanners. Names that the page puts together from pieces to keep them from being found, as in `window["at" + "ob"]`, are worked out and counted |
 | `html_packed_file` | A file is packed into the text of the page as base64. It is unpacked, reported with its SHA-256 and examined |
 | `credential_form` | The page asks for a password |
 | `html_application` | The file is an HTML application (`<hta:application>`), which runs with the rights of a program |
@@ -222,7 +243,7 @@ The same checks are made for pages that are attached to a message or inside anot
 
 ### Script files
 
-A file with the ending `.js`, `.jse`, `.vbs`, `.vbe`, `.wsf`, `.wsh`, `.ps1`, `.psm1`, `.bat`, `.cmd` or `.sct` whose content is text is read as a script (`file_type`: `script`), and so is a script that is inside an archive, attached to a message or embedded in a document. The script is searched as text and not run.
+A file with the ending `.js`, `.jse`, `.vbs`, `.vbe`, `.wsf`, `.wsh`, `.ps1`, `.psm1`, `.bat`, `.cmd`, `.sct` or `.SettingContent-ms` whose content is text is read as a script (`file_type`: `script`), and so is a script that is inside an archive, attached to a message or embedded in a document. The script is searched as text and not run.
 
 | Indicator | What it says |
 |---|---|
@@ -233,7 +254,7 @@ A file with the ending `.js`, `.jse`, `.vbs`, `.vbe`, `.wsf`, `.wsh`, `.ps1`, `.
 | `script_obfuscation` | The script unpacks or puts together what it then runs (`FromBase64String`, `fromCharCode`, `eval`, `Execute`, `StrReverse`, `-bxor`), or has a very long line |
 | `script_persistence` | A `Run` key, a scheduled task, the startup folder |
 | `script_machine_code` | Bytes written as `%u` text, as the scripts that prepare memory for an exploit do |
-| `encoded_script` | The script is in the encoded form of the Windows Script Host (`#@~^`), which hides its text. It is not decoded |
+| `encoded_script` | The script is in the encoded form of the Windows Script Host (`#@~^`), which hides its text. It is decoded, in a script file and wherever else it stands (an HTML application, a Windows Script File), listed under `decoded` with the chain `encoded script` and searched. The report says if the checksum of the script does not fit what was decoded |
 
 ### Packed text
 
@@ -248,6 +269,8 @@ Macros, scripts and pages rarely hold their address or command as it is. It is p
 | Two-byte characters | UTF-16 text, as PowerShell takes it with `-EncodedCommand` |
 | Compressed data | gzip, zlib and deflate |
 | XOR with one byte | Where the result is a program, shellcode or a known pattern |
+| Other keys | A Windows program under an XOR key of 2 to 16 bytes that is used over and over, or under a key that is added to every byte |
+| Encoded script | The encoded form of the Windows Script Host (`#@~^ ... ^#~@`) |
 | Reversed text | An address written backwards |
 
 Every result is listed in the report under `decoded` with the layers it was under (`chain`, for example `Base64 > UTF-16` or `Base64 > gzip > XOR 0x23`), its size, SHA-256 and text, and is searched for URLs and with the checks for scripts. A file that comes out is listed with the embedded files and examined. With `--extract` the results are saved as `unpacked_01_<start of the SHA-256>.txt`.
@@ -278,7 +301,7 @@ Data that is no file of a known kind is searched for what shellcode starts with 
 | Indicator | What it says |
 |---|---|
 | `shellcode` | Patterns of shellcode were found, with the place and, if there is one, the XOR key |
-| `hidden_program` | A Windows program is in the data under an XOR key of one byte |
+| `hidden_program` | A Windows program is in the data under a key: an XOR key of 1 to 16 bytes, or a key that is added to every byte. The program is told by the text that every Windows program has near its start, and is taken from its `MZ` header on |
 
 The shellcode is not run, so what it would do is not shown.
 
@@ -291,7 +314,9 @@ Documents and programs are sent packed, often with a password that the message g
 | `disk_image` | The file is a disk image (ISO, VHD, VHDX) |
 | `risky_file_inside` | A file inside is of a kind that runs when it is opened, by its name |
 | `misleading_name` | A name such as `invoice.pdf.exe`, or one with a long run of blanks before its ending |
-| `encrypted_archive` | Files of a ZIP archive are protected with a password. Their names are still listed |
+| `encrypted_archive` | Files of a ZIP archive are protected with a password that is not known. Their names are still listed |
+| `password_in_message` | The protected files open with a word of the message that the archive is attached to. They were decrypted and read |
+| `decrypted` | The protected files open with a password that was given. They were decrypted and read |
 | `starter_with_program` | A shortcut or script is packed together with a program |
 
 The names of an ISO image are taken from its long-name (Joliet) list when it has one. RAR, 7-Zip and Cabinet archives and VHD and VHDX images are named as what they are and not unpacked.
@@ -371,14 +396,16 @@ Each of these is an indicator with a weight. The weights of the indicators that 
 - Packed text is unpacked only in the forms listed above. Text that is encrypted with a longer key, or built by code that has to run (in a loop, for example), stays unseen. Scripts and shellcode are not run
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
 - The compiled form of a macro is not taken apart. It is searched for a list of telling words that the source does not have, so a stomped file is flagged, but what its macro does is not shown. A name that was deleted from the source can stay in the compiled form and be flagged as well
-- A file that is protected with a password that is not known is reported as such and not read. Decrypted are the new Office files, the workbook stream of the older Excel files and PDFs; the older Word and PowerPoint files and archives are not
+- A program that is hidden under a key is found if the key is added to every byte or is an XOR key of up to 16 bytes that is used over and over. A key that changes from byte to byte, or one that leaves some bytes as they are, is not found
+- Of a form in a PDF the scripts are read. What the form shows, and pictures that are packed into it, are not
+- A file that is protected with a password that is not known is reported as such and not read. Decrypted are the new Office files, the workbook stream of the older Excel files, PDFs and the files of ZIP archives; the older Word and PowerPoint files and other archives are not
 - Excel 4.0 macros are not run. What a macro builds is worked out from its cells as far as the file alone tells it: the order of `GOTO`, `IF` and loops is not followed, every formula is taken once down its column, and of an area that is written to only the first cell is noted. What depends on the time, the system, a file, the notes of cells (`GET.NOTE`) or a function that is not in the list stays unseen. In `.xlsb` files the formulas of macro sheets are read, and of other sheets the values that the cells held when the file was saved
 - Text in the cells of a sheet is found only if it is kept in one of the three ways listed. Addresses that a text of shifted letters gives without their start (`host/path`) are in the report as text and not among the URLs
 - In the older Word, Excel and PowerPoint files the text is searched as bytes. Their structure is read only as far as the tables above say
 - Of a OneNote section only the attached files and the text are read, not the structure of its pages. Notebooks that are packed into one file (`.onepkg`) are not read
-- SPF, DKIM and DMARC are not checked by the program: it reports the results that the receiving server noted in the header lines, and a message without those lines is not judged. The HTML of the message itself is searched only for URLs
+- SPF, DKIM and DMARC are not checked by the program: it reports the results that the receiving server noted in the header lines, and a message without those lines is not judged. The HTML text of an Outlook message (`.msg`) is searched only for URLs
 - Script in a page is searched as text and not run, so what it builds while it runs stays unseen
-- Files in archives that are protected with a password are not read, and RAR, 7-Zip and Cabinet archives and VHD and VHDX images are not unpacked. Of an ISO image the ISO 9660 and Joliet lists of files are read, not a UDF list alone. At most 1,000 files and 128 MB are read from one archive
+- Files in a ZIP archive that are protected with a password are read only if the password was given or is a word of the message that the archive is attached to. A password that the message shows in a picture, or puts together from a hint, is not found. RAR, 7-Zip and Cabinet archives and VHD and VHDX images are not unpacked. Of an ISO image the ISO 9660 and Joliet lists of files are read, not a UDF list alone. At most 1,000 files and 128 MB are read from one archive
 - The embedded files, the JavaScript and the links of an encrypted PDF that could not be opened are not read
 - A file that is none of the kinds that are read is refused. A file is read as a PDF if it is named `.pdf` or has a mark of a PDF (`%PDF` near its start, `endobj` or `startxref`)
 - The score is a help for sorting files, not a verdict. A low score does not show that a file is harmless
@@ -410,14 +437,14 @@ Options:
 | Option | Meaning |
 |---|---|
 | `<FILE>` | Path to the suspect file |
-| `--batch-dir <DIR>` | Analyze every document in a folder, chosen by the ending of its name (`.pdf`, `.rtf`, `.doc`, `.dot`, `.xls`, `.xlt`, `.xla`, `.xlm`, `.ppt`, `.pot`, `.pps`, `.ppa`, `.msg`, `.eml`, `.mht`, `.mhtml`, `.one`, `.lnk`, `.htm`, `.html`, `.hta`, `.svg`, `.zip`, `.iso`, `.img`, `.gz`, `.rar`, `.7z`, `.cab`, `.vhd`, `.vhdx`, `.js`, `.jse`, `.vbs`, `.vbe`, `.wsf`, `.wsh`, `.ps1`, `.psm1`, `.bat`, `.cmd`, `.sct`, `.docx`, `.docm`, `.dotx`, `.dotm`, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam`, `.xlsb`, `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm`, `.ppam`, `.sldx`, `.sldm`) |
+| `--batch-dir <DIR>` | Analyze every document in a folder, chosen by the ending of its name (`.pdf`, `.rtf`, `.doc`, `.dot`, `.xls`, `.xlt`, `.xla`, `.xlm`, `.ppt`, `.pot`, `.pps`, `.ppa`, `.msg`, `.eml`, `.mht`, `.mhtml`, `.one`, `.lnk`, `.htm`, `.html`, `.hta`, `.svg`, `.zip`, `.iso`, `.img`, `.gz`, `.rar`, `.7z`, `.cab`, `.vhd`, `.vhdx`, `.js`, `.jse`, `.vbs`, `.vbe`, `.wsf`, `.wsh`, `.ps1`, `.psm1`, `.bat`, `.cmd`, `.sct`, `.settingcontent-ms`, `.docx`, `.docm`, `.dotx`, `.dotm`, `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, `.xlam`, `.xlsb`, `.pptx`, `.pptm`, `.potx`, `.potm`, `.ppsx`, `.ppsm`, `.ppam`, `.sldx`, `.sldm`) |
 | `--recursive` | With `--batch-dir`, also the folders below it |
 | `--workers <N>` | With `--batch-dir`, how many files are analyzed at the same time (default: the number of processors, at most 8) |
 | `-o, --output-dir <DIR>` | Where the reports are saved (default: `pdf_analysis_reports`) |
 | `--extract` | Save the source of macros and the embedded files next to the reports |
 | `--iocs` | Save a CSV file of hashes, URLs, domains, embedded files, macros and indicators |
 | `--json` | For a single file, print the JSON report instead of the summary |
-| `--password <TEXT>` | A password to try on encrypted Office files and PDFs. Can be given more than once |
+| `--password <TEXT>` | A password to try on encrypted Office files, PDFs and ZIP archives. Can be given more than once |
 | `--fail-on <SEVERITY>` | End with exit code 3 if a file is `low`, `medium` or `high`, or above |
 | `-V, --version` | Print the version |
 
