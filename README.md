@@ -384,9 +384,30 @@ The source of every module is unpacked from the VBA project and put into the JSO
 | `macro_persistence` | The `Run` keys of the registry, the startup folder, `RegWrite` |
 | `macro_obfuscation` | Text that is put together from many `Chr` calls, turned around with `StrReverse`, or packed in one long run of letters |
 | `macro_calls_windows`, `macro_writes_file` | Declared functions of Windows libraries, and writing or copying files. These say little alone and have almost no weight |
-| `vba_stomping` | Not searched in the source: words such as `Shell`, `CreateObject` or `Document_Open` that are in the compiled form of the macros and not in their source |
+| `vba_stomping` | Not searched in the source: the compiled form of the macros has texts, or calls of functions such as `Shell` and `CreateObject`, that their source does not have |
 
-Next to the source a VBA project keeps a compiled form of its macros, and Office runs the compiled form when the file is opened with the version that wrote it. A file whose source was replaced with a harmless one, or emptied, still runs what was compiled (VBA stomping). The compiled form is not taken apart here, but the names it uses and the text it holds are compared with the source, and its URLs are added to those of the file.
+Next to the source a VBA project keeps a compiled form of its macros (p-code), and Office runs the compiled form when the file is opened with the version that wrote it. A file whose source was replaced with a harmless one, or emptied, still runs what was compiled (VBA stomping).
+
+The compiled form of each module is taken apart into its instructions and compared with the source of the same module:
+
+- Every text in quote marks that an instruction loads must be in the source
+- A function from a list of telling ones (`Shell`, `CreateObject`, `URLDownloadToFile`, `VirtualAlloc` and others) that an instruction calls must be in the source
+- A source that has no statement must not have a compiled form that calls procedures
+
+If one of these does not hold, `vba_stomping` is found with a weight of 7, and its evidence names the module and what only the compiled form has. Then the instructions of every module are put into the JSON report under `pcode` of the macro, one line of the source after the other, as the tool pcodedmp writes them:
+
+```text
+Line #1:
+	LitStr 0x0001 "w"
+	Ld ActiveCell 
+	MemSt FormulaR1C1 
+```
+
+The procedures, names and texts of the compiled form are then searched as the source is, so the other indicators of this table are found in a stomped file as well, with `(compiled form)` in their evidence, and its URLs are added to those of the file. With `--pcode` the instructions are in the report for every file, and `--extract` saves them as `pcode_01_<module>.txt`.
+
+Other names than those of the list are not compared with a source that has statements. Where a name is kept in the project depends on the version of Office that wrote the file, and for some versions the names of the instructions are read from the wrong place. A text is whole inside the instruction and cannot be read wrongly in this way.
+
+If the compiled form cannot be taken apart to its end, it is searched for a list of telling words that the source does not have (weight 5). A name that was deleted from the source can stay behind in the compiled form and be found by this.
 
 Each of these is an indicator with a weight. The weights of the indicators that were found, and the URL checks, add up to the score.
 
@@ -426,7 +447,7 @@ Where this differs from YARA: `filesize` is the size of what the rule is matched
 - Only links with an address (`/URI`) are compared with pictures. A picture that is drawn in pieces, or a page that is one picture with text drawn as lines, may not be told from an ordinary page
 - Packed text is unpacked only in the forms listed above. Text that is encrypted with a longer key, or built by code that has to run (in a loop, for example), stays unseen. Scripts and shellcode are not run
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
-- The compiled form of a macro is not taken apart. It is searched for a list of telling words that the source does not have, so a stomped file is flagged, but what its macro does is not shown. A name that was deleted from the source can stay in the compiled form and be flagged as well
+- The compiled form of a macro is taken apart into instructions, not turned back into source, and it is not run. A stomped file is found if its compiled form has a text, or a call of a function of the list, that the source does not have. A source that was replaced with one that has all the same texts and calls is not found. For some versions of Office the names in the instructions are wrong, the texts are not. Forms and the cache that Office keeps for running (`__SRP_` streams) are not read
 - A program that is hidden under a key is found if the key is added to every byte or is an XOR key of up to 16 bytes that is used over and over. A key that changes from byte to byte, or one that leaves some bytes as they are, is not found
 - Of a form in a PDF the scripts are read. What the form shows, and pictures that are packed into it, are not
 - A file that is protected with a password that is not known is reported as such and not read. Decrypted are the new Office files, the workbook stream of the older Excel files, PDFs and the files of ZIP archives; the older Word and PowerPoint files and other archives are not
@@ -476,6 +497,7 @@ Options:
 | `--iocs` | Save a CSV file of hashes, URLs, domains, embedded files, macros and indicators |
 | `--json` | For a single file, print the JSON report instead of the summary |
 | `--password <TEXT>` | A password to try on encrypted Office files, PDFs and ZIP archives. Can be given more than once |
+| `--pcode` | Put the compiled form of every VBA module into the JSON report, as a list of its instructions. Without this option it is there only if `vba_stomping` was found |
 | `--rules <PATH>` | Rules of your own to match, see [Rules of your own](#rules-of-your-own): a file, or a folder of `.yar` and `.yara` files |
 | `--fail-on <SEVERITY>` | End with exit code 3 if a file is `low`, `medium` or `high`, or above |
 | `-V, --version` | Print the version |
@@ -499,7 +521,7 @@ maldocscan --batch-dir ./incoming --iocs --fail-on high -o ./reports || echo "ho
 
 The JSON report has the hashes of the file (`metadata`), its kind (`file_type`: `pdf`, `rtf`, `ooxml`, `ole`, `onenote`, `mime`, `lnk`, `html`, `script` or `archive`), what was found and the score with its reasons (`triage`). `triage` also has `attack`: the techniques of MITRE ATT&CK that the indicators of the file stand for, each with `id` and `name`.
 
-For every kind of file but a PDF, what was found is in `document`: a `description` of the file, its `parts`, the `macros` (each with `name`, `size`, `sha256` and `source`), the `indicators` (each with `id`, `description`, `weight`, `count`, `evidence` and, where it stands for techniques of MITRE ATT&CK, `attack`), the `properties` that the file states about itself, the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`, and the text that was unpacked in `decoded` (each with `chain`, `size`, `sha256` and `text`).
+For every kind of file but a PDF, what was found is in `document`: a `description` of the file, its `parts`, the `macros` (each with `name`, `size`, `sha256`, `source` and, for a VBA module whose compiled form is given, `pcode`), the `indicators` (each with `id`, `description`, `weight`, `count`, `evidence` and, where it stands for techniques of MITRE ATT&CK, `attack`), the `properties` that the file states about itself, the `embedded` files (`name`, `kind`, `size`, `sha256`), `urls`, `domains`, `url_risks` and `analysis_notes`, and the text that was unpacked in `decoded` (each with `chain`, `size`, `sha256` and `text`).
 
 For a PDF, what was found is in `features`, and what was found in its JavaScript and its embedded files is in `document`. Some names in `features` come from the tools that earlier versions ran and are kept so that existing readers of the report still work:
 
@@ -537,4 +559,8 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/xlm.rs` for the formulas of Excel 4.0 macros and `src/cells.rs` for what they build and for text in the cells of a sheet, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/decode.rs` for packed text, `src/fold.rs` for what scripts build from their constants, `src/shellcode.rs` for shellcode, `src/archive.rs` for archives and disk images, `src/rules.rs` for the rules of the user, `src/attack.rs` for the techniques of ATT&CK, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/pcode.rs` for their compiled form, `src/xlm.rs` for the formulas of Excel 4.0 macros and `src/cells.rs` for what they build and for text in the cells of a sheet, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/decode.rs` for packed text, `src/fold.rs` for what scripts build from their constants, `src/shellcode.rs` for shellcode, `src/archive.rs` for archives and disk images, `src/rules.rs` for the rules of the user, `src/attack.rs` for the techniques of ATT&CK, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. `tests/data/pcode_project.bin` is the VBA project of a harmless workbook from the test files of Apache POI (Apache License 2.0), which Excel compiled. No malware samples are in this repository.
+
+## Licence
+
+The program is under the MIT licence, except `src/pcode.rs`. That file is a translation of parts of [pcodedmp](https://github.com/bontchev/pcodedmp) by Vesselin Bontchev and is under the GNU General Public License, version 3 or later, see `LICENSE-GPL-3.0`. A program that is built with that file, as every build from this repository is, can be passed on only under the terms of the GNU General Public License.
