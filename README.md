@@ -444,9 +444,11 @@ The source of every module is unpacked from the VBA project and put into the JSO
 | `macro_injects_code` | `VirtualAlloc`, `WriteProcessMemory`, `CreateThread` and the other Windows functions used to run code in memory |
 | `macro_changes_security` | The macro security settings of Office in the registry |
 | `macro_persistence` | The `Run` keys of the registry, the startup folder, `RegWrite` |
-| `macro_obfuscation` | Text that is put together from many `Chr` calls, turned around with `StrReverse`, or packed in one long run of letters |
+| `macro_obfuscation` | Text that is put together from many `Chr` calls, turned around with `StrReverse`, or packed in one long run of letters. Also 20 or more pieces of one or two characters that `Mid` takes out of a text at a place written as a number, and a procedure with `Sub` or `Function` in one line and its name in the next |
 | `macro_calls_windows`, `macro_writes_file` | Declared functions of Windows libraries, and writing or copying files. These say little alone and have almost no weight |
 | `vba_stomping` | Not searched in the source: the compiled form of the macros has texts, or calls of functions such as `Shell` and `CreateObject`, that their source does not have |
+
+A line that ends in a space and an underscore goes on in the next line. The source is searched with such lines put together, as Office reads them: `Private Sub _` with `Document_Open()` in the next line is an `auto_run_macro`. The Emotet documents of 2020 are written like this, to keep the name out of a search that reads the source line by line.
 
 Next to the source a VBA project keeps a compiled form of its macros (p-code), and Office runs the compiled form when the file is opened with the version that wrote it. A file whose source was replaced with a harmless one, or emptied, still runs what was compiled (VBA stomping).
 
