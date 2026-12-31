@@ -132,8 +132,8 @@ fn is_way_station(host: &str) -> bool {
 }
 
 /// The signs of a lure that a file of one or two pages has. Each of them is found in an
-/// ordinary document now and then. Two of them together were found in none of 3,300
-/// ordinary PDFs, and in 16 of 28 PDFs that were attached to phishing messages.
+/// ordinary document now and then. Two of them together were found in 1 of 10,706 ordinary
+/// PDFs, and in 16 of 28 PDFs that were attached to phishing messages.
 pub fn signs(layout: &Layout) -> Vec<String> {
     let mut signs = Vec::new();
     if layout.links == 0 || !(1..=MOST_PAGES_OF_A_LURE).contains(&layout.pages) {
@@ -709,7 +709,10 @@ pub fn asks(text: &str) -> Vec<String> {
         "protected document",
         "encrypted document",
         "shared with you",
-        "sent you a",
+        "sent you a document",
+        "sent you a file",
+        "sent you a secure",
+        "sent you a business",
         "sign in to",
         "log in to",
         "login to",
