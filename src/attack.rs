@@ -55,6 +55,7 @@ const NAMES: &[(&str, &str)] = &[
 /// The techniques of each indicator.
 const OF: &[(&str, &[&str])] = &[
     ("activemime_object", &["T1027"]),
+    ("mime_ambiguity", &["T1027"]),
     ("authentication_failed", &["T1684.002"]),
     ("auto_run_macro", &["T1059.005", "T1204.002"]),
     ("auto_start_name", &["T1204.002"]),
