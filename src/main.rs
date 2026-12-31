@@ -27,6 +27,7 @@ mod links;
 mod lnk;
 mod lure;
 mod mime;
+mod obfuscation;
 mod objects;
 mod ole;
 mod onenote;
@@ -2348,6 +2349,7 @@ fn pdf_contents(features: &Features, depth: usize) -> Option<document::DocumentF
     for (number, source) in &features.scripts {
         let name = format!("JavaScript in object {number}");
         script::checks(&mut document, &name, source);
+        obfuscation::checks(&mut document, &name, source);
         document.text.push_str(source);
         document.text.push('\n');
         // Every character of the script is one byte or one character of the file
@@ -2372,6 +2374,7 @@ fn pdf_contents(features: &Features, depth: usize) -> Option<document::DocumentF
             &format!("{name}: {}", text.chars().take(80).collect::<String>()),
         );
         script::checks(&mut document, name, text);
+        obfuscation::checks(&mut document, name, text);
         document.text.push_str(text);
         document.text.push('\n');
     }

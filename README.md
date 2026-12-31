@@ -133,7 +133,7 @@ What is still not read is in Limits.
 
 #### JavaScript in a PDF
 
-The text of every script is taken from the string or the stream that `/JS` names and listed in the report under `document`, in `macros`, with the name `JavaScript in object N`. It is searched like a script file (see below), text that is packed in it is unpacked, and what is found adds to the score of the PDF with reasons that start with `Inside the PDF:`. With `--extract` the scripts are saved.
+The text of every script is taken from the string or the stream that `/JS` names and listed in the report under `document`, in `macros`, with the name `JavaScript in object N`. It is searched like a script file (see below) and read for the techniques that hide its code (see What hides the code of a script), text that is packed in it is unpacked, and what is found adds to the score of the PDF with reasons that start with `Inside the PDF:`. With `--extract` the scripts are saved.
 
 #### Scripts in forms, and code that is kept elsewhere
 
@@ -361,7 +361,7 @@ The target is read from the path on a disk or from the path with variables (`%wi
 | `paste_and_run_lure` | The page tells the reader to press Windows+R and paste, and nothing in it is seen to fill the clipboard |
 | `clipboard_write` | The page writes to the clipboard. Many harmless pages do, so this has a low weight |
 
-The same checks are made for pages that are attached to a message or inside another file.
+The same checks are made for pages that are attached to a message or inside another file. The scripts that a page has in itself are read for the techniques that hide code (see What hides the code of a script). In a page these are reported and add nothing to the score, and in an HTML application they have their weight.
 
 The three `login_` indicators were chosen by measuring. Of 5,839 phishing pages and 10,253 ordinary pages of two public sets (CIC-Trap4Phish 2025 and Govdocs1), a password field is on 46% of the phishing pages and 13% of the ordinary ones. A password field with fewer than 8 links is on 16% and 0.5%, one that is sent to a PHP script on 28% and 2.4%, and one under the name of a well-known service on 15% and 0.7%.
 
@@ -379,6 +379,58 @@ A file with the ending `.js`, `.jse`, `.vbs`, `.vbe`, `.wsf`, `.wsh`, `.ps1`, `.
 | `script_persistence` | A `Run` key, a scheduled task, the startup folder |
 | `script_machine_code` | Bytes written as `%u` text, as the scripts that prepare memory for an exploit do |
 | `encoded_script` | The script is in the encoded form of the Windows Script Host (`#@~^`), which hides its text. It is decoded, in a script file and wherever else it stands (an HTML application, a Windows Script File), listed under `decoded` with the chain `encoded script` and searched. The report says if the checksum of the script does not fit what was decoded |
+
+#### What hides the code of a script
+
+A program that hides the code of a script leaves the marks of the way it works. Each way is a technique, and the script is read for each of them. This is done for JavaScript and JScript: in a script file, in the JavaScript of a PDF, in the scripts that a page has in itself (not those it loads from an address), and in text that was unpacked. The technique is named, not the program that made the script, and the evidence gives what was counted and an example.
+
+| Indicator | What it says |
+|---|---|
+| `js_made_names` | The names are made by a program: numbers written as names (`_0x3fa2`), names of characters that look the same (`OO0O0`, `lI1lI`), or letters without sense (next to no vowels, or small and capital letters that change again and again) in 35 of 100 names or more |
+| `js_text_in_pieces` | Text is put together from many small pieces: joins of two small texts (`"WScr" + "ipt.S" + "hell"`), text that is added to piece by piece, names that are each given a small piece and then joined, functions that do nothing but give back a small piece, or the name of a part of an object written in two pieces (`this["Activ" + "eXObject"]`) |
+| `js_text_as_codes` | Text is written as the codes of its characters (`"\x57\x53\x63"`, `"\u0057"`, `"\127"`) in 3 of 10 texts or more. A code or two in a text is ordinary |
+| `js_text_from_table` | Text is kept in a table and taken from it by number: a name that is given a list of 30 items or more is read by number again and again (`words[12]`), text is asked for by its number (`_0x2c1e(0x1f)`) in a script with such a list, a text is picked from a list written in its place (`["a", "b", "c"][1]`), or text is joined from the parts of one table (`c[3] + c[17] + c[8]`) |
+| `js_without_letters` | 9 of 10 words of the script are brackets, exclamation marks and plus signs, as JSFuck writes a script |
+| `js_members_as_text` | The parts of objects are named as text in brackets (`window["document"]["body"]`) four times as often as with a dot, as the programs that hide code write them |
+| `js_order_from_list` | The order of the steps is taken from a list of numbers (`"3\|1\|0\|2".split("\|")`), which is control-flow flattening |
+| `js_numbers_as_sums` | Numbers are written as sums of other numbers (`(85129+759)/671`) |
+| `js_runs_text_often` | `eval` or `Function` is named in many places |
+| `js_unused_values` | Values that are not used stand between those that are (`("elevation", "encore", "eXObject")`, of which only the last counts) |
+| `js_packed` | The script is for the most part one block of data that it unpacks and runs: long lists that are a quarter of its words or more, or quoted text that is 6 of 10 characters or more, with `eval`, `Function` or `fromCharCode` |
+| `js_conditional_compilation` | Code is kept in a comment that only the script engine of Windows reads as code (`/*@cc_on ... @*/`). The short form that old pages use to tell Internet Explorer from other browsers is not counted |
+
+The script is read into its words (names, texts, numbers, marks) and what is counted is counted in the words, so a word in a text or in a comment is not taken for code. What hides code is often a small part of a large script, such as a few lines that were added to a library on a web site. A script of more than 3,000 words is read in stretches of 2,000 words, each of which starts 1,000 words after the one before, and a technique is reported if one stretch shows it, with the line where the stretch starts. Every count has a least number and a least share of the stretch, so that a long ordinary script does not come to it by its length. Of one script 400,000 words are read.
+
+Text that was unpacked is often data and not a script, and data reads as names without sense. It is read for the techniques only if it has three signs of JavaScript or more.
+
+Whether a script is JavaScript is told from its words. JavaScript has functions, `var`, braces after parentheses and the like. A script in another language has names that stand side by side on a line (`Dim total`, `End Function`, `echo off`, `Write-Host "text"`), which JavaScript does not allow. A script with three times as much of the first as of the second is read as JavaScript, and is called a JScript or JavaScript file in the report, also when it names `CreateObject` or a command of PowerShell as scripts in other languages do. Scripts in VBScript, PowerShell and batch are not read for these techniques.
+
+The techniques and the names for them follow Moog et al. (2021), who told ten techniques of obfuscation and minification apart in scripts of the web, and Zhou et al. (2026), who list twenty. Of these, the ones are told that leave marks in the words of a script. Those of the scripts that are sent as attachments were added from the scripts themselves: text in pieces and in small functions, lists that are picked from in place, values that are not used, and conditional compilation. The marks are counted directly; the classifiers of the papers are not used.
+
+The checks were made on a part of the files and then tried on files that were not looked at before. Of 3,989 scripts of 2016 that were sent as attachments to do harm (Petrak, n.d.) and were not looked at before, 3,937 show a technique. 2,095 of them were low or informational before (53 of 100) and 240 are now (6 of 100), and 680 were high before and 2,062 are now. Of the 4,192 scripts of the same collection that the checks were made on, 62 of 100 were low or informational before and 9 of 100 are now. Of 6,578 PDFs that do harm, 2,645 have a script with one of the techniques, and of 10,707 ordinary PDFs none has.
+
+The checks were also tried on scripts that were hidden with known settings of the tools that are used most (javascript-obfuscator, JSFuck, terser and UglifyJS), 200 files of libraries for each setting. These files were used to make the checks.
+
+| What the tool was set to do | Files of 200 with the indicator |
+|---|---|
+| Give every name a number as its name | 179 with `js_made_names` |
+| Split every text into pieces | 197 with `js_text_in_pieces` |
+| Write every text as codes | 198 with `js_text_as_codes` |
+| Keep the text in a table (as it is, as Base64, under RC4) | 164, 164 and 185 with `js_text_from_table` |
+| Flatten the control flow | 94 with `js_order_from_list`: every file in which the tool flattened a block |
+| Write numbers as sums | 85 with `js_numbers_as_sums`, of the 94 files that have 20 sums or more |
+| The default settings of the tool, and those it calls medium and high obfuscation | 199, 199 and 199 with one technique or more |
+| JSFuck (5 files) | 5 with `js_without_letters` |
+| Nothing: the files as they were written | 3 with one technique or more |
+| Only make the script small (terser, UglifyJS) | 1 and 1 with one technique or more |
+
+The other files of these two settings are small: the tool found no block in them to flatten, or they have few numbers.
+
+**Hidden code is not harm.** Moog et al. (2021) found that harmless sites change their scripts as well, most of them to make them small, and that a changed script is no sign of harm. Of 2,996 files of ordinary libraries, 17 show a technique, and of 113 libraries that were made small by a program, 3. Of 4,000 scripts of ordinary web sites that were not looked at before (Zhou et al., 2026), 412 show a technique: these sites hide their scripts with the same programs. Of the 4,000, 287 are medium and 32 high, where 113 and 21 were before. A script file that is hidden in several ways is medium or high by that alone; whether it does harm is told by the other indicators and by reading it.
+
+**In a page the techniques are reported and add nothing to the score.** Of 2,913 ordinary web pages (Nejati et al., 2026), 75 have a script with one of the techniques in them, and of 2,143 phishing pages, 75: the techniques do not tell the two well enough apart to count. Of 671 older pages of government sites, 3 have one. In an HTML application, which is run like a script file, the techniques have their weight.
+
+Of 2,000 scripts that the same data set took from web sites that do harm and that were not looked at before, 1,052 show a technique. 680 were low or informational before and 505 are now, and 246 were high before and 681 are now. Many of these files are large ordinary scripts to which a small part was added, and a part that is not hidden in one of these ways leaves no mark of these kinds.
 
 ### Packed text
 
@@ -671,6 +723,7 @@ Where this differs from YARA: `filesize` is the size of what the rule is matched
 - A message that breaks the rules is read in the ways that are listed under Email messages. A mail program may read it in yet another way, and what only that reading shows stays unseen
 - SPF, DKIM and DMARC are not checked by the program: it reports the results that the receiving server noted in the header lines, and a message without those lines is not judged. The HTML text of an Outlook message (`.msg`) is searched only for URLs
 - Script in a page is searched as text and not run, so what it builds while it runs stays unseen
+- The techniques that hide the code of a script are told for JavaScript and JScript only, and only those that leave marks in the words of the script. Code that is never run, checks that keep a script from being read in a debugger or made readable again, and names that were made short by a program are not told: a script that was only made small has none of the marks. A program that hides code in a way of its own, or with numbers below the least that is counted, is not found. A script that mixes two languages may be read as the wrong one. The line that the evidence names is where a stretch of 2,000 words starts, not where the technique is
 - Files in a ZIP archive that are protected with a password are read only if the password was given or is a word of the message that the archive is attached to. A password that the message shows in a picture, or puts together from a hint, is not found. RAR, 7-Zip and Cabinet archives and VHD and VHDX images are not unpacked. Of an ISO image the ISO 9660 and Joliet lists of files are read, not a UDF list alone. At most 1,000 files and 128 MB are read from one archive
 - The embedded files, the JavaScript and the links of an encrypted PDF that could not be opened are not read
 - A ZIP file of more than 4 GB (ZIP64), entries that are packed in another way than Deflate, and archives in several volumes are not read
@@ -776,7 +829,7 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/pcode.rs` for their compiled form, `src/xlm.rs` for the formulas of Excel 4.0 macros and `src/cells.rs` for what they build and for text in the cells of a sheet, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/decode.rs` for packed text, `src/fold.rs` for what scripts build from their constants, `src/shellcode.rs` for shellcode, `src/emulate.rs` for running it, `src/archive.rs` for archives and disk images, `src/rules.rs` for the rules of the user, `src/attack.rs` for the techniques of ATT&CK, `src/similar.rs` for what files have in common, `src/qr.rs` for QR codes in pictures, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. `tests/data/pcode_project.bin` is the VBA project of a harmless workbook from the test files of Apache POI (Apache License 2.0), which Excel compiled. The pictures `tests/data/qr_*` are QR codes that were made for these tests with the Python package `qrcode`. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/pcode.rs` for their compiled form, `src/xlm.rs` for the formulas of Excel 4.0 macros and `src/cells.rs` for what they build and for text in the cells of a sheet, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/obfuscation.rs` for the techniques that hide the code of a script, `src/decode.rs` for packed text, `src/fold.rs` for what scripts build from their constants, `src/shellcode.rs` for shellcode, `src/emulate.rs` for running it, `src/archive.rs` for archives and disk images, `src/rules.rs` for the rules of the user, `src/attack.rs` for the techniques of ATT&CK, `src/similar.rs` for what files have in common, `src/qr.rs` for QR codes in pictures, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. `tests/data/pcode_project.bin` is the VBA project of a harmless workbook from the test files of Apache POI (Apache License 2.0), which Excel compiled. The pictures `tests/data/qr_*` are QR codes that were made for these tests with the Python package `qrcode`. No malware samples are in this repository.
 
 ## License
 
@@ -801,12 +854,13 @@ The techniques of this program were taken from the books and papers below, and f
 | Reading a ZIP file from its directory and from its entries, and a document whose start is damaged | ANY.RUN (2024); Jana and Shmatikov (2012); You et al. (2025) |
 | Reading a file as every kind of file that it is | Jana and Shmatikov (2012); Koch et al. (2022) |
 | The signs of a PDF that is a lure, and of one that is made to be found by search engines | Stivala et al. (2023, 2024) |
+| The techniques that hide the code of a script | Moog et al. (2021); Zhou et al. (2026) |
 | Reading a PDF as a reader reads it, and testing the program with files that a reader and a scanner read in different ways | Carmony et al. (2016); Ehteshamifar et al. (2019); Jana and Shmatikov (2012) |
 | Following Excel 4.0 macros from their start | Ruaro et al. (2022); Yang et al. (2025) |
 | Loops, bytes and layers in PowerShell | Chai et al. (2022); Xiong et al. (2022) |
 | QR codes in pictures, messages and PDFs | Ford and Berry (2024); Yong et al. (2019) |
 | Measuring every check on files that are known to be harmful or ordinary | Roddie et al. (2023, Chapter 11); Saha et al. (2024); Saxe and Sanders (2018, Chapter 7) |
-| The files that the checks were measured on | Garfinkel et al. (2009); Hidden (n.d.); InQuest (n.d.-a, n.d.-b); Nejati et al. (2026) |
+| The files that the checks were measured on | Garfinkel et al. (2009); Hidden (n.d.); InQuest (n.d.-a, n.d.-b); Nejati et al. (2026); Petrak (n.d.); Zhou et al. (2026) |
 
 
 
@@ -842,7 +896,11 @@ MITRE Corporation. (n.d.). *MITRE ATT&CK*. https://attack.mitre.org/
 
 Mohanta, A., & Saldanha, A. (2020). *Malware analysis and detection engineering: A comprehensive approach to detect and analyze modern malware*. Apress. https://doi.org/10.1007/978-1-4842-6193-4
 
+Moog, M., Demmel, M., Backes, M., & Fass, A. (2021). Statically detecting JavaScript obfuscation and minification techniques in the wild. In *2021 51st Annual IEEE/IFIP International Conference on Dependable Systems and Networks (DSN)*. IEEE. https://doi.org/10.1109/DSN48987.2021.00065
+
 Nejati, F., Rabbani, M., Eskandarian, M., Mirani, M., Piya, G., Opushnyev, I., Ghorbani, A. A., & Dadkhah, S. (2026). *CIC-Trap4Phish: A unified multi-format dataset for phishing and quishing attachment detection*. arXiv. https://doi.org/10.48550/arXiv.2602.09015
+
+Petrak, H. (n.d.). *javascript-malware-collection* [Data set]. GitHub. https://github.com/HynekPetrak/javascript-malware-collection
 
 Roddie, M., Deyalsingh, J., & Katz, G. J. (2023). *Practical threat detection engineering: A hands-on guide to planning, developing, and validating detection capabilities*. Packt Publishing.
 
@@ -867,3 +925,5 @@ Yong, K. S. C., Chiew, K. L., & Tan, C. L. (2019). A survey of the QR code phish
 You, Y., Chen, J., Wang, Q., & Duan, H. (2025). My ZIP isn't your ZIP: Identifying and exploiting semantic gaps between ZIP parsers. In *Proceedings of the 34th USENIX Security Symposium*. USENIX Association. https://www.usenix.org/conference/usenixsecurity25/presentation/you
 
 Zhang, J., Chen, J., Wang, Q., Zhang, H., Wang, C., Zhuge, J., & Duan, H. (2024). Inbox invasion: Exploiting MIME ambiguities to evade email attachment detectors. In *Proceedings of the 2024 ACM SIGSAC Conference on Computer and Communications Security* (pp. 467–481). Association for Computing Machinery. https://doi.org/10.1145/3658644.3670386
+
+Zhou, D., Ying, L., Chai, H., & Wang, D. (2026). From obfuscated to obvious: A comprehensive JavaScript deobfuscation tool for security analysis. In *Network and Distributed System Security (NDSS) Symposium 2026*. Internet Society. https://doi.org/10.14722/ndss.2026.242198

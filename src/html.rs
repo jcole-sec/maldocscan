@@ -15,6 +15,12 @@ const MOST_PACKED: usize = 5;
 pub fn checks(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: usize) {
     crate::qr::note_text(features, name, &String::from_utf8_lossy(bytes), true);
     let text = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+    crate::obfuscation::page_checks(
+        features,
+        name,
+        &String::from_utf8_lossy(bytes),
+        text.contains("<hta:application"),
+    );
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
 
     // Names that the page puts together from pieces, as in window["at" + "ob"]: a page has
@@ -548,9 +554,13 @@ mod tests {
     fn names_that_a_page_puts_together_from_pieces_are_found() {
         let page = br#"<html><script>var w = window; var d = w["at" + "ob"]("TVqQAA=="); var b = new w["Bl" + "ob"]([d]); var k = "cre" + "ateObj" + "ectURL"; var a = document.createElement("a"); a.href = w.URL[k](b); a["down" + "load"] = "x.iso"; a.click();</script></html>"#;
         let features = examine(page);
-        assert_eq!(ids(&features), ["html_smuggling"]);
+        assert_eq!(ids(&features), ["js_text_in_pieces", "html_smuggling"]);
         assert_eq!(
             features.indicators[0].evidence,
+            ["the page, script 1: the names of 3 parts of objects are written in two pieces"]
+        );
+        assert_eq!(
+            features.indicators[1].evidence,
             ["the page: the page puts the names createobjecturl and atob together from pieces"]
         );
         // A page that joins other text builds no names

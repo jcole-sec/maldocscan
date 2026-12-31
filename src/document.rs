@@ -100,7 +100,8 @@ pub struct DocumentFeatures {
 }
 
 impl DocumentFeatures {
-    /// Notes an indicator. Found again, it is counted and its evidence is added.
+    /// Notes an indicator. Found again, it is counted and its evidence is added. It keeps the
+    /// weight with which it was first found, but for one that was found without weight.
     pub fn found(&mut self, id: &str, description: &str, weight: i64, evidence: &str) {
         let evidence: String = evidence.chars().take(LONGEST_EVIDENCE).collect();
         let at = match self
@@ -123,6 +124,10 @@ impl DocumentFeatures {
         };
         let indicator = &mut self.indicators[at];
         indicator.count += 1;
+        // What was only reported in one place and counts in another counts
+        if indicator.weight == 0 {
+            indicator.weight = weight;
+        }
         if !evidence.is_empty()
             && indicator.evidence.len() < MOST_EVIDENCE
             && !indicator.evidence.contains(&evidence)
@@ -449,6 +454,17 @@ mod tests {
         assert_eq!(features.indicators[0].evidence, ["first", "second"]);
         assert!(features.indicators[1].evidence.is_empty());
         assert!(features.has("thing") && !features.has("missing"));
+        // What was found without weight takes the weight of a later finding, and what has
+        // a weight keeps it
+        features.found("noted", "Only noted", 0, "in a page");
+        features.found("noted", "Only noted", 2, "in a script");
+        features.found("noted", "Only noted", 0, "in a page again");
+        features.found("thing", "A thing", 5, "third");
+        assert_eq!(
+            (features.indicators[2].count, features.indicators[2].weight),
+            (3, 2)
+        );
+        assert_eq!(features.indicators[0].weight, 3);
     }
 
     #[test]
