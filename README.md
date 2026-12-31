@@ -85,8 +85,17 @@ flowchart LR
 | JavaScript | What stands under `/JS`, as a string or in a stream that is decoded. It is reported with its source and searched |
 | Links to click | The place of every link on its page is compared with the places of the pictures on that page |
 | Actions | `/S /JavaScript`, `/Launch`, `/SubmitForm`, `/GoToR` and others, and action dictionaries that are unusual |
-| Structure | Several `%%EOF` markers, data after the last one, `startxref` values outside the file, and a file with neither a cross-reference table nor a cross-reference stream |
+| Structure | Data after the last `%%EOF` marker, `startxref` values outside the file, and a file with neither a cross-reference table nor a cross-reference stream. The number of `%%EOF` markers is in the report and adds nothing to the score: a file that was saved again after a change has several |
 | Encryption | The security handler, version, revision, key length and permissions that the file states. A file that opens without a password, or with one that was given, is decrypted and read |
+
+#### What an ordinary PDF has as well
+
+Some things are in the report and add nothing to the score, because ordinary files have them more often than harmful ones. They were measured on 2,500 malicious PDFs and 10,705 ordinary ones of two public sets (CIC-Trap4Phish 2025 and Govdocs1):
+
+- **Several `%%EOF` markers**: 78% of the ordinary files, 2% of the malicious ones
+- **Links**: 73% of the ordinary files, 14% of the malicious ones. What a link leads to, and whether it lies over a picture, is scored
+- **High entropy**: a file with compressed pictures has it
+- **An action on open** has a weight of 1 and not of 4 if the file has no script, no program to start, no embedded file, no form of the XFA kind and no hidden name: such an action can only show a place in the file or follow a link
 
 #### JavaScript in a PDF
 
