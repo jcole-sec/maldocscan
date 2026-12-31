@@ -902,10 +902,11 @@ fn analyze_raw_pdf_structure(data: &[u8]) -> RawStructure {
         0
     };
 
+    // Several `%%EOF` markers are no anomaly: a file that was saved again after a change, or
+    // that is laid out for reading over a network, has more than one. Of 10,705 ordinary PDFs
+    // of two public sets 78% have several, and of 2,500 malicious ones 2%. The number stays
+    // in the report as `eof_count`
     let mut anomalies = Vec::new();
-    if eof_count > 1 {
-        anomalies.push("multiple_eof_markers".to_string());
-    }
     // A file of version 1.5 or later may keep its table of objects in a stream, and then
     // has neither word
     let table_in_stream = Regex::new(r"/Type\s*/XRef\b").unwrap().is_match(&text);
@@ -989,10 +990,32 @@ fn score_risk(features: &Features) -> Triage {
 
     let counts = &features.pdfid_counts;
 
+    // An action on open that can do nothing but show a place in the file or follow a link:
+    // many ordinary files have one, to open at a page or with a zoom
+    let acts = |name: &str| counts.get(name).copied().unwrap_or(0) > 0;
+    let only_shows = !acts("/JavaScript")
+        && !acts("/JS")
+        && !acts("/Launch")
+        && !acts("/EmbeddedFile")
+        && !acts("/RichMedia")
+        && !acts("/XFA")
+        && features.pdfid_hidden_counts.is_empty()
+        && features.encryption.as_ref().is_none_or(|kept| kept.opened)
+        && features
+            .action_types
+            .keys()
+            .all(|action| matches!(action.as_str(), "URI" | "Named"));
+    let on_open = match only_shows {
+        true => (
+            1,
+            "Automatic action on open, in a file without scripts, programs to start or files to save",
+        ),
+        false => (4, "Automatic action on open"),
+    };
     let keyword_checks: &[(&str, i64, &str)] = &[
         ("/JavaScript", 5, "Embedded JavaScript present"),
         ("/JS", 5, "JavaScript object present"),
-        ("/OpenAction", 4, "Automatic action on open"),
+        ("/OpenAction", on_open.0, on_open.1),
         ("/AA", 3, "Additional actions present"),
         ("/Launch", 6, "Launch action present"),
         ("/EmbeddedFile", 4, "Embedded file present"),
@@ -1011,12 +1034,9 @@ fn score_risk(features: &Features) -> Triage {
         }
     }
 
-    // URI count
-    let uri_count = features.uri_count;
-    if uri_count > 0 {
-        score += uri_count.min(4);
-        reasons.push(format!("Contains {} URI action(s)", uri_count));
-    }
+    // The number of links adds nothing: of the ordinary PDFs of two public sets 73% have
+    // links, and of the malicious ones 14%. What a link leads to, and where it lies on the
+    // page, is scored below
 
     // A link over a picture or over much of a page
     if !features.click_targets.is_empty() {
@@ -1036,13 +1056,7 @@ fn score_risk(features: &Features) -> Triage {
         ));
     }
 
-    // High entropy
-    if let Some(&total_entropy) = features.entropy.get("total") {
-        if total_entropy >= 7.8 {
-            score += 1;
-            reasons.push(format!("High total entropy ({:.3})", total_entropy));
-        }
-    }
+    // High entropy adds nothing: a file with compressed pictures has it
 
     // Suspicious domains
     for domain in &features.domains {

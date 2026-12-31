@@ -913,11 +913,59 @@ fn one_link_is_counted_once() {
         .unwrap();
     assert!(output.status.success(), "{}", text(&output));
     let report = json(&saved(&reports, ".json")[0]);
+    assert_eq!(report["features"]["uri_count"], 1);
+    // A link alone is no reason
+    assert_eq!(report["triage"]["reasons"], serde_json::json!([]));
+    assert_eq!(report["triage"]["severity"], "informational");
+    assert_eq!(report["features"]["click_targets"], serde_json::json!([]));
+}
+
+#[test]
+fn what_ordinary_pdfs_have_is_not_scored() {
+    let folder = folder("pdf_ordinary");
+    let reports = folder.join("reports");
+    let scan = |name: &str, data: Vec<u8>| {
+        let file = folder.join(name);
+        fs::write(&file, data).unwrap();
+        let output = analyzer()
+            .arg(&file)
+            .arg("--json")
+            .arg("-o")
+            .arg(&reports)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+
+    // A file that was saved again after a change has two end markers, and opens at a page
+    let mut objects = vec![(
+        1,
+        "<< /Type /Catalog /Pages 2 0 R /OpenAction [3 0 R /Fit] >>",
+    )];
+    objects.extend(PAGES);
+    let mut saved_twice = pdf(&objects);
+    saved_twice.extend(b"4 0 obj\n<< /Producer (x) >>\nendobj\nstartxref\n9\n%%EOF\n");
+    let report = scan("saved_twice.pdf", saved_twice);
+    assert_eq!(report["features"]["raw_structure"]["eof_count"], 2);
+    assert_eq!(
+        report["features"]["raw_structure"]["anomalies"],
+        serde_json::json!([])
+    );
+    assert_eq!(report["triage"]["score"], 1);
     assert_eq!(
         report["triage"]["reasons"],
-        serde_json::json!(["Contains 1 URI action(s)"])
+        serde_json::json!([
+            "Automatic action on open, in a file without scripts, programs to start or files to save"
+        ])
     );
-    assert_eq!(report["features"]["click_targets"], serde_json::json!([]));
+
+    // With a script in the file, the action on open counts in full
+    objects.push((4, "<< /S /JavaScript /JS (var a = 1;) >>"));
+    let report = scan("with_script.pdf", pdf(&objects));
+    let reasons = report["triage"]["reasons"].as_array().unwrap();
+    assert!(reasons.contains(&serde_json::json!("Automatic action on open")));
+    assert_eq!(report["triage"]["severity"], "high");
 }
 
 #[test]
