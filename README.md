@@ -81,7 +81,7 @@ flowchart LR
 | Entropy | Of the whole file, inside streams and outside streams |
 | Objects | Every `N G obj ... endobj` from the first byte to the last, without trusting the cross-reference table. Objects that nothing refers to are counted, with the references that the objects inside object streams make. If an object stream could not be read, they are not counted |
 | Object streams | Decoded (Flate, LZW, ASCII85, ASCIIHex, run-length, also in a chain) and searched |
-| URIs | Objects with a `/URI` key, also inside object streams, and addresses that are written in hex digits. URLs are checked for an IP address as host, user details in the URL, punycode, many subdomains, suspicious endings, long tokens and lure words |
+| URIs | Objects with a `/URI` key, also inside object streams, and addresses that are written in hex digits. URLs are checked for an IP address as host, user details that look like a host or hold a password, punycode, a suspicious ending, three or more subdomains, a very long host, long tokens and lure words. The first four add 2 each, once, however many addresses have them. The others add 1 for every address that has one if the file has 20 addresses or fewer, and 1 together if it has more: a page with dozens of addresses has long tokens and words like `login` among them by chance. The most that URLs add is 6 |
 | JavaScript | What stands under `/JS`, as a string or in a stream that is decoded. It is reported with its source and searched |
 | Links to click | The place of every link on its page is compared with the places of the pictures on that page |
 | Actions | `/S /JavaScript`, `/Launch`, `/SubmitForm`, `/GoToR` and others, and action dictionaries that are unusual |
@@ -240,18 +240,23 @@ The target is read from the path on a disk or from the path with variables (`%wi
 
 | Indicator | What it says |
 |---|---|
-| `html_smuggling` | The page unpacks data and offers it as a download, which carries a file past scanners. Names that the page puts together from pieces to keep them from being found, as in `window["at" + "ob"]`, are worked out and counted |
+| `html_smuggling` | The page unpacks data, makes a file of it (`new Blob`) and hands it to the browser as an address or a download, which carries a file past scanners. Names that the page puts together from pieces to keep them from being found, as in `window["at" + "ob"]`, are worked out and counted |
 | `html_packed_file` | A file is packed into the text of the page as base64. It is unpacked, reported with its SHA-256 and examined |
 | `credential_form` | The page asks for a password |
+| `login_page_alone` | A page that asks for a password has fewer than 8 links: it is little more than the form. The login page of a site has its menus and its footers |
+| `login_sent_to_script` | What is typed into a page that asks for a password is sent to a PHP script |
+| `login_names_service` | A page that asks for a password has the name of a well-known service in its title, such as PayPal, Microsoft, DHL or a webmail. The real login page of such a service does not come as a file |
 | `html_application` | The file is an HTML application (`<hta:application>`), which runs with the rights of a program |
-| `html_runs_program` | Script reaches for `WScript.Shell`, `Shell.Application` or `ActiveXObject` |
-| `svg_script` | An SVG picture with script in it |
-| `html_obfuscation`, `html_redirect` | A page that writes itself from packed text, or sends the browser on to another address |
+| `html_runs_program` | Script reaches for an object that starts programs or writes files: `WScript.Shell`, `Shell.Application`, `Scripting.FileSystemObject`, `ADODB.Stream`, `winmgmts` and others. `ActiveXObject` alone is counted only in an HTML application: old pages make their requests to the server with it |
+| `svg_script` | An SVG picture with script inside it. A page that has a picture and a script next to each other is not counted |
+| `html_obfuscation`, `html_redirect` | A page that writes itself from packed text, or sends the browser on to another address: a refresh with an address, or the place of the window set to an address that is written out or unpacked. A page that only reads where it is is not counted |
 | `clipboard_lure` | The page fills the clipboard and tells the reader to press Windows+R and paste ("ClickFix", fake CAPTCHA pages), or fills it with a command |
 | `paste_and_run_lure` | The page tells the reader to press Windows+R and paste, and nothing in it is seen to fill the clipboard |
 | `clipboard_write` | The page writes to the clipboard. Many harmless pages do, so this has a low weight |
 
 The same checks are made for pages that are attached to a message or inside another file.
+
+The three `login_` indicators were chosen by measuring. Of 5,839 phishing pages and 10,253 ordinary pages of two public sets (CIC-Trap4Phish 2025 and Govdocs1), a password field is on 46% of the phishing pages and 13% of the ordinary ones. A password field with fewer than 8 links is on 16% and 0.5%, one that is sent to a PHP script on 28% and 2.4%, and one under the name of a well-known service on 15% and 0.7%.
 
 ### Script files
 
@@ -291,7 +296,7 @@ Every result is listed in the report under `decoded` with the layers it was unde
 |---|---|
 | `packed_text` | Text was unpacked. This has no weight by itself |
 | `layered_packing` | Text was packed in two or more layers |
-| `hidden_url` | An address is in the file only as packed text |
+| `hidden_url` | An address is in the file only as packed text. The names of formats that packed pictures and documents hold, such as `http://www.w3.org/2000/svg`, are not counted. Neither is an address that a script joins from a scheme and the rest, as pages do to load the scripts of other sites over `http` or `https`: the rest stands in the file for everyone to see |
 | `packed_file` | A file was unpacked from text |
 
 #### What a script builds from its constants
