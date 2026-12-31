@@ -206,7 +206,7 @@ An `.eml` file and an `.mht` file are text in the MIME format: header lines, and
 
 | What is examined | How |
 |---|---|
-| Parts | Parts inside parts and messages inside messages are followed. Base64 and quoted-printable are decoded, as are file names in other character sets |
+| Parts | Parts inside parts and messages inside messages are followed, up to 50 deep and 10,000 parts. Base64, quoted-printable and uuencode are decoded, as are file names in other character sets and text in UTF-16 and UTF-7. A message that can be read in two ways is read in both, see below |
 | Text | The plain and the HTML text of the message is searched for URLs |
 | Attachments | Every attachment with its name, size, SHA-256 and kind. An attachment of a kind that runs when it is opened is an indicator. An attachment that is a document, a PDF or another message is examined |
 | Passwords | The words of the subject and of the text are tried as the password of protected attachments, see below |
@@ -226,6 +226,29 @@ An `.eml` file and an `.mht` file are text in the MIME format: header lines, and
 | `return_path_differs` | The `Return-Path` is in another domain than `From`. Mailing services do this as well, so the weight is small |
 | `reply_to_differs` | Answers go to another domain |
 | `origin_address` | The address in the last `Received` line and in `X-Originating-IP`. No weight |
+| `mime_ambiguity` | The message says two different things about one of its parts. The evidence says which |
+| `message_not_read_in_full` | The message has more than 10,000 parts, or parts more than 50 deep inside each other. What is beyond was not examined |
+
+#### A message that mail programs read in different ways
+
+The rules for the parts of a message leave open what a program does with a message that breaks them, and mail programs differ: one takes the first of two `Content-Type` lines and another the last. A message can so be written that the scanner at the gateway sees a harmless text and the mail program of the reader shows an attachment (Zhang et al., 2024). The program does not choose one reading. It reads every part in each way that a mail program may read it, and it reports the ambiguity itself as `mime_ambiguity`, since an ordinary mail program does not write such a message. Each line of the table was tested with a harmless message that hides a page with a password form in that way, 66 messages in all.
+
+| What a message does | How it is read |
+|---|---|
+| Two `Content-Type` lines that name different kinds | The line for a part made of parts is taken, as there is more to find in that reading. Reported |
+| Two `boundary` values, a boundary in pieces (`boundary*0`, `boundary*1`) or in the form for other character sets, a comment in brackets in the line | The parts are divided at every boundary that is named. Two boundaries are reported |
+| No boundary is named, or another one than the body has | The boundary is taken from the body: the first line that starts with `--` and is seen again. Reported |
+| A boundary in the middle of a line, or text after the line that ends the parts and then more parts | A boundary counts only at the start of a line. Parts after the end line are read |
+| Two `Content-Transfer-Encoding` lines | The body is decoded as the line says that packs it, and searched as it is as well. Reported |
+| The encoding is written `"base64"`, `BASE64`, `base64 (comment)`, `base64; x=y` or on the next line | The plain name is taken |
+| Base64 with `=` in the middle, where one program stops and another reads on | Every piece is decoded |
+| Quoted-printable with blanks after the `=` that joins two lines, and lines that end with a carriage return alone | Read as the lenient programs read it |
+| A part made of parts that is packed as a whole in base64, which the rules forbid | Unpacked and divided. Reported |
+| A line of blanks among the header lines of a part, which some programs take as the end of the header and some do not | A `Content-` line after it is still taken as a header line. Reported |
+| A file written into the text in the uuencode way (`begin 644 name`) | Decoded and examined as an attachment |
+| HTML text in UTF-16 or UTF-7, which is not readable as bytes | Turned into text and searched |
+
+Of 426 ordinary messages five have such an ambiguity: old messages and test messages that break the rules. The indicator alone gives a score of 3, which is low. None of 2,500 phishing messages of the last years has one: the technique is for getting an attachment past a gateway, which those messages did not need.
 
 #### The password that the message names
 
@@ -576,6 +599,7 @@ Where this differs from YARA: `filesize` is the size of what the rule is matched
 - Text in the cells of a sheet is found only if it is kept in one of the three ways listed. Addresses that a text of shifted letters gives without their start (`host/path`) are in the report as text and not among the URLs
 - In the older Word, Excel and PowerPoint files the text is searched as bytes. Their structure is read only as far as the tables above say
 - Of a OneNote section only the attached files and the text are read, not the structure of its pages. Notebooks that are packed into one file (`.onepkg`) are not read
+- A message that breaks the rules is read in the ways that are listed under Email messages. A mail program may read it in yet another way, and what only that reading shows stays unseen
 - SPF, DKIM and DMARC are not checked by the program: it reports the results that the receiving server noted in the header lines, and a message without those lines is not judged. The HTML text of an Outlook message (`.msg`) is searched only for URLs
 - Script in a page is searched as text and not run, so what it builds while it runs stays unseen
 - Files in a ZIP archive that are protected with a password are read only if the password was given or is a word of the message that the archive is attached to. A password that the message shows in a picture, or puts together from a hint, is not found. RAR, 7-Zip and Cabinet archives and VHD and VHDX images are not unpacked. Of an ISO image the ISO 9660 and Joliet lists of files are read, not a UDF list alone. At most 1,000 files and 128 MB are read from one archive
@@ -701,6 +725,7 @@ The techniques of this program were taken from the books and papers below, and f
 | The compiled form of VBA macros (p-code) and VBA stomping | Kleymenov and Thabet (2022, Chapter 10); Bontchev (n.d.) |
 | Files that are alike | Saxe and Sanders (2018, Chapter 5) |
 | Techniques of MITRE ATT&CK on the indicators | MITRE Corporation (n.d.) |
+| Reading a message in every way a mail program reads it | Zhang et al. (2024) |
 | Reading a PDF as a reader reads it, and testing the program with files that a reader and a scanner read in different ways | Carmony et al. (2016); Ehteshamifar et al. (2019); Jana and Shmatikov (2012) |
 | Following Excel 4.0 macros from their start | Ruaro et al. (2022); Yang et al. (2025) |
 | Loops, bytes and layers in PowerShell | Chai et al. (2022); Xiong et al. (2022) |
@@ -755,3 +780,5 @@ Xiong, C., Li, Z., Chen, Y., Zhu, T., Wang, J., Yang, H., & Ruan, W. (2022). Gen
 Yang, X., Chen, Y., Chen, C., Yao, D., Li, C., Zhou, Y., Wang, C., Ouyang, Z., & Peng, G. (2025). XLM4Detector: Multistage deobfuscation and semantic-driven Excel 4.0 macro malware detection. *IEEE Internet of Things Journal, 12*(16), 33271–33292. https://doi.org/10.1109/JIOT.2025.3574724
 
 Yong, K. S. C., Chiew, K. L., & Tan, C. L. (2019). A survey of the QR code phishing: The current attacks and countermeasures. In *2019 7th International Conference on Smart Computing & Communications (ICSCC)* (pp. 1–5). IEEE. https://doi.org/10.1109/ICSCC.2019.8843688
+
+Zhang, J., Chen, J., Wang, Q., Zhang, H., Wang, C., Zhuge, J., & Duan, H. (2024). Inbox invasion: Exploiting MIME ambiguities to evade email attachment detectors. In *Proceedings of the 2024 ACM SIGSAC Conference on Computer and Communications Security* (pp. 467–481). Association for Computing Machinery. https://doi.org/10.1145/3658644.3670386
