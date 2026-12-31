@@ -982,7 +982,7 @@ fn attached(
         features.text.push('\n');
         crate::html::checks(features, shown, bytes, depth);
     }
-    if let Some(inner) = ole::inside(bytes, depth) {
+    if let Some(inner) = ole::inside_file(bytes, depth) {
         features.absorb(inner, shown);
     }
 }

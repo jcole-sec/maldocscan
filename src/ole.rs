@@ -104,13 +104,25 @@ pub fn inside(bytes: &[u8], depth: usize) -> Option<DocumentFeatures> {
         _ if ooxml::is_flat(bytes) => Some(ooxml::examine_flat(bytes, depth + 1)),
         _ if mime::is_message(bytes) => Some(mime::examine_inside(bytes, depth + 1)),
         "script" | "HTML application" => Some(crate::script::examine(bytes)),
-        // A ZIP file is read from its end: one with other bytes before it is still one
-        "picture" => None,
-        _ if zip::has_directory(bytes) => match ooxml::is_document(&zip::entries(bytes)) {
-            true => Some(ooxml::examine_inside(bytes, depth + 1)),
-            false => Some(archive::examine_inside(bytes, depth + 1)),
-        },
         _ => None,
+    }
+}
+
+/// Looks at a file that is attached to a message or packed into an archive, as `inside`
+/// does, and reads it as a ZIP file as well if it ends as one: a ZIP file is read from its
+/// end, so one with other bytes before it is still one. This is for whole files only. A
+/// stream of an OLE file can hold a ZIP file among other data, as the table stream of a
+/// Word file holds its theme, and is no ZIP file for that.
+pub fn inside_file(bytes: &[u8], depth: usize) -> Option<DocumentFeatures> {
+    if let Some(found) = inside(bytes, depth) {
+        return Some(found);
+    }
+    if depth >= DEEPEST || kind_of(bytes) == "picture" || !zip::has_directory(bytes) {
+        return None;
+    }
+    match ooxml::is_document(&zip::entries(bytes)) {
+        true => Some(ooxml::examine_inside(bytes, depth + 1)),
+        false => Some(archive::examine_inside(bytes, depth + 1)),
     }
 }
 
@@ -1058,6 +1070,28 @@ mod tests {
         record.extend((data.len() as u16).to_le_bytes());
         record.extend(data);
         record
+    }
+
+    #[test]
+    fn a_zip_file_among_the_data_of_a_stream_makes_no_zip_file_of_it() {
+        // The table stream of a Word file holds the theme of the document as a ZIP file
+        let theme = crate::zip::samples::zip(&[("theme/theme1.xml", b"<a:theme/>")], false);
+        let mut table = vec![3u8; 2000];
+        table.extend(&theme);
+        assert!(crate::zip::has_directory(&table));
+        assert!(inside(&table, 0).is_none());
+        let file = ole(&[("WordDocument", &[0u8; 64][..]), ("1Table", &table)]);
+        assert_eq!(ids(&examine(&file)), Vec::<&str>::new());
+
+        // A whole file that is attached or packed is read from its end as a ZIP file is
+        let mut attached = vec![3u8; 2000];
+        attached.extend(crate::zip::samples::zip(
+            &[("run.vbs", b"CreateObject(\"WScript.Shell\").Run \"calc\"")],
+            false,
+        ));
+        let found = inside_file(&attached, 0).unwrap();
+        assert!(found.has("archive_ambiguity") && found.has("script_runs_program"));
+        assert!(inside_file(b"nothing that is known", 0).is_none());
     }
 
     #[test]

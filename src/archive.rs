@@ -53,7 +53,7 @@ pub fn kind(data: &[u8]) -> Option<&'static str> {
 pub fn file(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: usize) {
     features.embed(name, bytes);
     // A document is read as what it is. The bytes of any other file are searched as they are
-    match ole::inside(bytes, depth) {
+    match ole::inside_file(bytes, depth) {
         Some(inner) => features.absorb(inner, name),
         None => features.search(bytes),
     }
