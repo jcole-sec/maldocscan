@@ -623,6 +623,18 @@ pub fn examine(features: &mut DocumentFeatures, within: &str, file: &cfb::File, 
     let hidden = Regex::new(r"(?i)\b(?:chrw?|chrb)\$?[ \t]*\(").expect("a fixed pattern");
     let reversed = Regex::new(r"(?i)\b(strreverse|callbyname)\b").expect("a fixed pattern");
     let packed = Regex::new(r"[A-Za-z0-9+/=]{300,}").expect("a fixed pattern");
+    // A line that ends in a space and an underscore goes on in the next line
+    let continued = Regex::new(r"[ \t]_[ \t]*\r?\n[ \t]*").expect("a fixed pattern");
+    // `Sub` or `Function` with the name on the next line: no editor and no person writes that
+    let split = Regex::new(
+        r"(?im)^[ \t]*(?:(?:public|private|friend|static)[ \t]+)*(?:sub|function)[ \t]+_[ \t]*\r?\n",
+    )
+    .expect("a fixed pattern");
+    // One or two characters taken out of a text at a place that is written as a number
+    let picked = Regex::new(
+        r"(?i)\bmid\$?[ \t]*\((?:[^(),\r\n]|\([^()\r\n]*\)){1,120},[ \t]*\d+[ \t]*,[ \t]*[12][ \t]*\)",
+    )
+    .expect("a fixed pattern");
 
     for (name, source) in found {
         let listing = taken
@@ -642,8 +654,12 @@ pub fn examine(features: &mut DocumentFeatures, within: &str, file: &cfb::File, 
         if is_empty(&source) && listing.is_empty() {
             continue;
         }
+        // The source is searched as Office reads it: with the lines that go on in the next
+        // line put together. A macro that has `Sub _` in one line and `Document_Open()` in
+        // the next runs when the file is opened like any other
+        let joined = continued.replace_all(&source, " ");
         for (searched, pattern) in SEARCHED.iter().zip(patterns) {
-            for captured in pattern.captures_iter(&source) {
+            for captured in pattern.captures_iter(&joined) {
                 let what = captured.get(1).map_or("", |group| group.as_str());
                 let what = what.split_whitespace().collect::<Vec<_>>().join(" ");
                 features.found(
@@ -662,6 +678,18 @@ pub fn examine(features: &mut DocumentFeatures, within: &str, file: &cfb::File, 
             ways.push(format!("{characters} calls of Chr"));
         }
         ways.extend(reversed.find(&source).map(|way| way.as_str().to_string()));
+        let declarations = split.find_iter(&source).count();
+        if declarations > 0 {
+            ways.push(format!(
+                "{declarations} procedure(s) with the name on the line after Sub or Function"
+            ));
+        }
+        let picks = picked.find_iter(&joined).count();
+        if picks >= 20 {
+            ways.push(format!(
+                "{picks} pieces of one or two characters taken with Mid"
+            ));
+        }
         if let Some(long) = packed.find(&source) {
             ways.push(format!("a packed text of {} characters", long.len()));
         }
@@ -1100,6 +1128,48 @@ End Sub
             features.indicators[2].evidence,
             ["M: 25 calls of Chr, StrReverse"]
         );
+    }
+
+    #[test]
+    fn a_declaration_over_two_lines_is_read_as_one() {
+        // As the Emotet documents of 2020 have it
+        let source = "Private Sub _\r\nDocument_open()\r\nA.B\r\nEnd Sub\r\n";
+        let features = examined(&[("ThisDocument", source)]);
+        assert_eq!(ids(&features), ["auto_run_macro", "macro_obfuscation"]);
+        assert_eq!(
+            features.indicators[0].evidence,
+            ["ThisDocument: Document_open"]
+        );
+        assert_eq!(
+            features.indicators[1].evidence,
+            ["ThisDocument: 1 procedure(s) with the name on the line after Sub or Function"]
+        );
+        // A call that goes on in the next line is found as well
+        let source = "Sub A()\r\nx = _\r\n  Shell _\r\n (\"calc\")\r\nEnd Sub\r\n";
+        let features = examined(&[("M", source)]);
+        assert_eq!(ids(&features), ["macro_runs_program"]);
+        // An underscore in a name and a long line that goes on are nothing
+        let source = "Sub A_()\r\nx = MsgBox(\"a\", _\r\n vbOKOnly)\r\nEnd Sub\r\n";
+        assert!(ids(&examined(&[("M", source)])).is_empty());
+    }
+
+    #[test]
+    fn characters_taken_with_mid_are_noted() {
+        let mut source = String::from("Function F()\r\n");
+        for at in 0..20 {
+            source += &format!("c{at} = Mid _\r\n(Kq{at}x, {}, 1)\r\n", at * 7 + 3);
+        }
+        // The text can be put together first, and two characters can be taken
+        source += "d = Mid(CStr(Ab1 + Cd2), 255, 2)\r\nEnd Function\r\n";
+        let features = examined(&[("M", &source)]);
+        assert_eq!(ids(&features), ["macro_obfuscation"]);
+        assert_eq!(
+            features.indicators[0].evidence,
+            ["M: 21 pieces of one or two characters taken with Mid"]
+        );
+        // A loop over a text takes its characters at a place that is not a number
+        let source = "Sub A()\r\nFor i = 1 To Len(s)\r\nc = Mid(s, i, 1)\r\nNext\r\nEnd Sub\r\n";
+        assert!(ids(&examined(&[("M", source)])).is_empty());
     }
 
     #[test]
