@@ -153,11 +153,11 @@ A PDF can carry other files, and a reader can be made to save or open them. Ever
 
 ### Office Open XML files
 
-A `.docx`, `.xlsx` or `.pptx` file, and their macro, template and add-in variants, is a ZIP file of XML parts. The ZIP file is read by the program itself, and the sizes that it states are not trusted.
+A `.docx`, `.xlsx` or `.pptx` file, and their macro, template and add-in variants, is a ZIP file of XML parts. The ZIP file is read by the program itself, and the sizes that it states are not trusted. A document that is kept as one XML file is read as well: a package with its parts in it (Flat OPC), and a Word 2003 XML file, whose macros are in an ActiveMime part. Word opens both whatever the file is named.
 
 | What is examined | How |
 |---|---|
-| Macros | The VBA project (`vbaProject.bin`) is read as described under [VBA macros](#vba-macros). Excel 4.0 macro sheets, whose formulas are read as described under [Excel 4.0 macros](#excel-40-macros), and a ribbon that runs a macro when the file is loaded |
+| Macros | The VBA project is read as described under [VBA macros](#vba-macros). It is found by what it is and not by its name: Office finds the part through the relationships, so it can be named `image1.png` (`disguised_part`). Excel 4.0 macro sheets, whose formulas are read as described under [Excel 4.0 macros](#excel-40-macros), and a ribbon that runs a macro when the file is loaded |
 | Content from outside | Relationships that point outside the file: a template that is loaded from an address (template injection), a linked OLE object, an `mhtml:` link as in the exploit of CVE-2021-40444, links to handlers such as `ms-msdt:` as in the exploit of CVE-2022-30190, frames and imported documents. A template or object on the reader's own disk is not counted as a risk |
 | File shares | A picture, media file or link that points to a file share, which sends the reader's Windows login to that server |
 | Fields and formulas | DDE fields in Word, also when the field is split over several runs, DDE links and DDE formulas in Excel, and fields that include content from an address |
@@ -167,6 +167,27 @@ A `.docx`, `.xlsx` or `.pptx` file, and their macro, template and add-in variant
 | Settings shortcuts | An embedded `.SettingContent-ms` file, whose `DeepLink` names a command that Windows runs when the file is opened (`setting_content_command`). Such a file is read on its own as well |
 | Documents inside | An RTF file, an OLE object or another Office file inside the file is examined in the same way, three levels deep, and what is found is reported with the name of the part it is in |
 | URLs | In all parts, without the addresses of the XML schemas, with the same checks as for a PDF |
+
+#### A ZIP file that programs read in different ways
+
+A ZIP file lists its files twice: in a directory at its end, and with a header before the data of each file. The two lists can say different things, and programs differ in which they go by (Jana & Shmatikov, 2012; You et al., 2025). A file can so be written that a scanner sees a harmless document and Office, or the program that unpacks an archive, another one. Both lists are read, and every file that either of them has is examined. Each line of the table was tested with a harmless file, 29 files in all. Before this was done, 11 of them hid their macro or their script.
+
+| What a file does | How it is read |
+|---|---|
+| Bytes stand before the ZIP file, with the places in the directory moved or not, or the first bytes of the file are overwritten, which Office offers to recover | The file is read from its end. A ZIP file is known by its directory, not by its first bytes. Reported |
+| Two ZIP files stand one after the other, or a file has no line in the directory. One unpacking program shows the first archive, another the last | The files of the directory and the files that are found by their headers are all read. Reported |
+| A name is listed twice, or the header at the data has another name than the directory | Both files are read. Reported |
+| The end record counts fewer entries than the directory has, or the comment of the file holds a second end record | Every entry of the directory is taken, and the last end record that leads to a directory |
+| Sizes are written after the data, or the headers give sizes of zero | The sizes are not needed: packed data is read until it ends |
+| Part names in capital letters or with `\` for `/`, a `[content_types].xml` in small letters, folders of other names than `word`, `xl` and `ppt` | Names are compared without their case, and a ZIP file with a list of types and relationships is an Office document |
+| The macros are in a part of another name | A part that is named as a picture or as other data is read if it starts as an OLE file or a program does. Reported as `disguised_part` |
+
+| Indicator | Meaning |
+| --- | --- |
+| `archive_ambiguity` | The directory and the entries of the ZIP file do not say the same. The evidence says what differs. For an Office document also: the file does not start as a ZIP file starts |
+| `disguised_part` | A part is named as a picture or as other data, and is an OLE file or a program |
+| `macros_in_xml_document` | Macros are in a document that is one XML file (Flat OPC) |
+| `activemime_object` | Macros are in an ActiveMime part, of a Word 2003 XML file or of an MHTML document |
 
 #### Binary workbooks
 
@@ -421,6 +442,9 @@ Documents and programs are sent packed, often with a password that the message g
 | `password_in_message` | The protected files open with a word of the message that the archive is attached to. They were decrypted and read |
 | `decrypted` | The protected files open with a password that was given. They were decrypted and read |
 | `starter_with_program` | A shortcut or script is packed together with a program |
+| `archive_ambiguity` | The directory and the entries of a ZIP archive do not say the same: see under Office Open XML files |
+
+A ZIP archive is read from its end and from its entries, so files of a second archive in the same file, and files that the directory does not list, are examined as well.
 
 The names of an ISO image are taken from its long-name (Joliet) list when it has one. RAR, 7-Zip and Cabinet archives and VHD and VHDX images are named as what they are and not unpacked.
 
@@ -604,6 +628,7 @@ Where this differs from YARA: `filesize` is the size of what the rule is matched
 - Script in a page is searched as text and not run, so what it builds while it runs stays unseen
 - Files in a ZIP archive that are protected with a password are read only if the password was given or is a word of the message that the archive is attached to. A password that the message shows in a picture, or puts together from a hint, is not found. RAR, 7-Zip and Cabinet archives and VHD and VHDX images are not unpacked. Of an ISO image the ISO 9660 and Joliet lists of files are read, not a UDF list alone. At most 1,000 files and 128 MB are read from one archive
 - The embedded files, the JavaScript and the links of an encrypted PDF that could not be opened are not read
+- A ZIP file of more than 4 GB (ZIP64), entries that are packed in another way than Deflate, and archives in several volumes are not read
 - A file that is none of the kinds that are read is refused. A file is read as a PDF if it is named `.pdf` or has a mark of a PDF (`%PDF` near its start, `endobj` or `startxref`)
 - The score is a help for sorting files, not a verdict. A low score does not show that a file is harmless
 
@@ -726,6 +751,7 @@ The techniques of this program were taken from the books and papers below, and f
 | Files that are alike | Saxe and Sanders (2018, Chapter 5) |
 | Techniques of MITRE ATT&CK on the indicators | MITRE Corporation (n.d.) |
 | Reading a message in every way a mail program reads it | Zhang et al. (2024) |
+| Reading a ZIP file from its directory and from its entries | Jana and Shmatikov (2012); You et al. (2025) |
 | Reading a PDF as a reader reads it, and testing the program with files that a reader and a scanner read in different ways | Carmony et al. (2016); Ehteshamifar et al. (2019); Jana and Shmatikov (2012) |
 | Following Excel 4.0 macros from their start | Ruaro et al. (2022); Yang et al. (2025) |
 | Loops, bytes and layers in PowerShell | Chai et al. (2022); Xiong et al. (2022) |
@@ -780,5 +806,7 @@ Xiong, C., Li, Z., Chen, Y., Zhu, T., Wang, J., Yang, H., & Ruan, W. (2022). Gen
 Yang, X., Chen, Y., Chen, C., Yao, D., Li, C., Zhou, Y., Wang, C., Ouyang, Z., & Peng, G. (2025). XLM4Detector: Multistage deobfuscation and semantic-driven Excel 4.0 macro malware detection. *IEEE Internet of Things Journal, 12*(16), 33271–33292. https://doi.org/10.1109/JIOT.2025.3574724
 
 Yong, K. S. C., Chiew, K. L., & Tan, C. L. (2019). A survey of the QR code phishing: The current attacks and countermeasures. In *2019 7th International Conference on Smart Computing & Communications (ICSCC)* (pp. 1–5). IEEE. https://doi.org/10.1109/ICSCC.2019.8843688
+
+You, Y., Chen, J., Wang, Q., & Duan, H. (2025). My ZIP isn't your ZIP: Identifying and exploiting semantic gaps between ZIP parsers. In *Proceedings of the 34th USENIX Security Symposium*. USENIX Association. https://www.usenix.org/conference/usenixsecurity25/presentation/you
 
 Zhang, J., Chen, J., Wang, Q., Zhang, H., Wang, C., Zhuge, J., & Duan, H. (2024). Inbox invasion: Exploiting MIME ambiguities to evade email attachment detectors. In *Proceedings of the 2024 ACM SIGSAC Conference on Computer and Communications Security* (pp. 467–481). Association for Computing Machinery. https://doi.org/10.1145/3658644.3670386

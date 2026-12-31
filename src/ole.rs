@@ -101,8 +101,15 @@ pub fn inside(bytes: &[u8], depth: usize) -> Option<DocumentFeatures> {
         "HTML application" | "script" | "markup text" if html::is_page(bytes) => {
             Some(html::examine_inside(bytes, depth + 1))
         }
+        _ if ooxml::is_flat(bytes) => Some(ooxml::examine_flat(bytes, depth + 1)),
         _ if mime::is_message(bytes) => Some(mime::examine_inside(bytes, depth + 1)),
         "script" | "HTML application" => Some(crate::script::examine(bytes)),
+        // A ZIP file is read from its end: one with other bytes before it is still one
+        "picture" => None,
+        _ if zip::has_directory(bytes) => match ooxml::is_document(&zip::entries(bytes)) {
+            true => Some(ooxml::examine_inside(bytes, depth + 1)),
+            false => Some(archive::examine_inside(bytes, depth + 1)),
+        },
         _ => None,
     }
 }

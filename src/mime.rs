@@ -872,24 +872,7 @@ fn read(
     }
     // Macros that are packed in the ActiveMime format: a header, then a packed OLE file
     if bytes.starts_with(b"ActiveMime") {
-        features.found(
-            "activemime_object",
-            "Macros are kept in an ActiveMime part, which Word reads and many scanners do not",
-            4,
-            &shown,
-        );
-        let unpacked = bytes
-            .get(50..)
-            .and_then(|packed| filters::inflate(packed, LARGEST_UNPACKED, true));
-        match unpacked
-            .as_deref()
-            .and_then(|file| ole::inside(file, depth))
-        {
-            Some(inner) => features.absorb(inner, &shown),
-            None => features.analysis_notes.push(format!(
-                "{shown}: the ActiveMime part could not be unpacked"
-            )),
-        }
+        activemime(features, &shown, &bytes, depth);
         return;
     }
 
@@ -936,6 +919,30 @@ fn read(
     }
 
     attached(features, &shown, &name, is_html, &bytes, depth);
+}
+
+/// Unpacks macros that are packed in the ActiveMime format, which is a header and then a
+/// packed OLE file, and reads them. An MHTML document and a Word 2003 XML file keep their
+/// macros so.
+pub fn activemime(features: &mut DocumentFeatures, shown: &str, bytes: &[u8], depth: usize) {
+    features.found(
+        "activemime_object",
+        "Macros are kept in an ActiveMime part, which Word reads and many scanners do not",
+        4,
+        shown,
+    );
+    let unpacked = bytes
+        .get(50..)
+        .and_then(|packed| filters::inflate(packed, LARGEST_UNPACKED, true));
+    match unpacked
+        .as_deref()
+        .and_then(|file| ole::inside(file, depth))
+    {
+        Some(inner) => features.absorb(inner, shown),
+        None => features.analysis_notes.push(format!(
+            "{shown}: the ActiveMime part could not be unpacked"
+        )),
+    }
 }
 
 /// Notes that a message can be read in two ways.

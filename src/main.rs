@@ -481,7 +481,7 @@ fn file_kind(path: &Path, data: &[u8]) -> FileKind {
         .unwrap_or(0)..];
     if start.starts_with(b"{\\rt") {
         FileKind::Rtf
-    } else if data.starts_with(b"PK\x03\x04") {
+    } else if data.starts_with(b"PK\x03\x04") && !zip::entries(data).is_empty() {
         match ooxml::is_document(&zip::entries(data)) {
             true => FileKind::Ooxml,
             false => FileKind::Archive,
@@ -490,10 +490,23 @@ fn file_kind(path: &Path, data: &[u8]) -> FileKind {
         FileKind::Ole
     } else if data.starts_with(&onenote::MAGIC) {
         FileKind::OneNote
-    } else if archive::kind(data).is_some() {
+    } else if archive::kind(data).is_some_and(|kind| kind != "ZIP archive") {
         FileKind::Archive
     } else if data.starts_with(&lnk::MAGIC) {
         FileKind::Lnk
+    } else if ooxml::is_flat(data) {
+        FileKind::Ooxml
+    } else if !data[..data.len().min(1024)]
+        .windows(4)
+        .any(|mark| mark == b"%PDF")
+        && zip::has_directory(data)
+    {
+        // A ZIP file is read from its end. It stays one with other bytes before it, or with
+        // a first entry that is damaged, which Office offers to recover
+        match ooxml::is_document(&zip::entries(data)) {
+            true => FileKind::Ooxml,
+            false => FileKind::Archive,
+        }
     } else if mime::is_message(data) {
         FileKind::Mime
     } else if html::is_page(data) {
@@ -514,7 +527,11 @@ fn file_kind(path: &Path, data: &[u8]) -> FileKind {
             || has(start, b"%PDF")
             || has(data, b"endobj")
             || has(data, b"startxref");
+        // What starts as a ZIP file and has no entries is an archive that cannot be read,
+        // unless it has the mark of a PDF, which a reader takes anywhere in the first bytes
+        let is_zip = data.starts_with(b"PK\x03\x04") || data.starts_with(b"PK\x05\x06");
         match is_pdf {
+            false if is_zip => FileKind::Archive,
             false => FileKind::Other("the file is none of the kinds of documents that are read"),
             true => FileKind::Pdf,
         }
