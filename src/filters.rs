@@ -3,20 +3,40 @@
 //! The filters that pack text are here: Flate, LZW, ASCII85, ASCIIHex and run-length. Those for
 //! pictures (DCT, JPX, JBIG2, CCITT fax) are not, as their result is not text to search in.
 
+/// What a stream tells one of its filters under `/DecodeParms`. A value that is not given
+/// is zero here, and the filter takes what the format says for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Parms {
+    /// 2: every byte is the difference to the one before it in its row. 10 to 15: the rows
+    /// are written as PNG writes them. Other values: the data is as it is.
+    pub predictor: u32,
+    /// The points of one row. 1 if not given.
+    pub columns: u32,
+    /// The values of one point. 1 if not given.
+    pub colors: u32,
+    /// The bits of one value. 8 if not given.
+    pub bits: u32,
+    /// For LZW: `Some(0)` if the codes grow longer one code later than usual.
+    pub early_change: Option<u32>,
+}
+
 /// Undoes the named filters in their order. `limit` is the most bytes that any step may give.
 /// The error says which filter could not be undone.
 pub fn decode(data: &[u8], filters: &[String], limit: usize) -> Result<Vec<u8>, String> {
+    decode_with(data, filters, &[], limit)
+}
+
+/// Undoes the named filters in their order, each with what the stream tells it. `parms` has
+/// an entry for each filter, or fewer.
+pub fn decode_with(
+    data: &[u8],
+    filters: &[String],
+    parms: &[Parms],
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let mut decoded = data.to_vec();
-    for filter in filters {
-        decoded = match filter.as_str() {
-            "/FlateDecode" | "/Fl" => flate(&decoded, limit),
-            "/LZWDecode" | "/LZW" => lzw(&decoded, limit),
-            "/ASCII85Decode" | "/A85" => ascii85(&decoded),
-            "/ASCIIHexDecode" | "/AHx" => Some(ascii_hex(&decoded)),
-            "/RunLengthDecode" | "/RL" => Some(run_length(&decoded, limit)),
-            _ => return Err(format!("filter {filter} is not read")),
-        }
-        .ok_or_else(|| format!("the data of filter {filter} is damaged"))?;
+    for (at, filter) in filters.iter().enumerate() {
+        decoded = step(&decoded, filter, parms.get(at), limit)?;
         if decoded.len() > limit {
             return Err(format!(
                 "the data of filter {filter} is larger than {limit} bytes"
@@ -24,6 +44,184 @@ pub fn decode(data: &[u8], filters: &[String], limit: usize) -> Result<Vec<u8>, 
         }
     }
     Ok(decoded)
+}
+
+/// Undoes one filter.
+fn step(data: &[u8], filter: &str, parms: Option<&Parms>, limit: usize) -> Result<Vec<u8>, String> {
+    let told = parms.copied().unwrap_or_default();
+    let decoded = match filter {
+        "/FlateDecode" | "/Fl" => flate(data, limit).and_then(|data| predicted(data, &told)),
+        "/LZWDecode" | "/LZW" => {
+            lzw(data, limit, told.early_change != Some(0)).and_then(|data| predicted(data, &told))
+        }
+        "/ASCII85Decode" | "/A85" => ascii85(data),
+        "/ASCIIHexDecode" | "/AHx" => Some(ascii_hex(data)),
+        "/RunLengthDecode" | "/RL" => Some(run_length(data, limit)),
+        // The data of an encrypted file is decrypted before it comes here, and the filter
+        // with the name Identity changes nothing
+        "/Crypt" => Some(data.to_vec()),
+        _ => return Err(format!("filter {filter} is not read")),
+    };
+    decoded.ok_or_else(|| format!("the data of filter {filter} is damaged"))
+}
+
+/// Undoes the named filters for text that is only searched. Where the last filter is Flate
+/// and gives more than the limit, its data is unpacked again with every long run of one
+/// byte cut short: a script that stands after 40 MB of spaces runs like any other, and is
+/// found this way. The second value says whether runs were cut.
+pub fn decode_text(
+    data: &[u8],
+    filters: &[String],
+    parms: &[Parms],
+    limit: usize,
+) -> Result<(Vec<u8>, bool), String> {
+    let error = match decode_with(data, filters, parms, limit) {
+        Ok(decoded) => return Ok((decoded, false)),
+        Err(error) => error,
+    };
+    let Some((last, before)) = filters.split_last() else {
+        return Err(error);
+    };
+    let plain_flate = matches!(last.as_str(), "/FlateDecode" | "/Fl")
+        && parms
+            .get(before.len())
+            .is_none_or(|told| told.predictor < 2);
+    if !plain_flate {
+        return Err(error);
+    }
+    let Ok(packed) = decode_with(data, before, parms, limit) else {
+        return Err(error);
+    };
+    match inflate_cut(&packed, limit) {
+        Some(decoded) if decoded.len() <= limit => Ok((decoded, true)),
+        _ => Err(error),
+    }
+}
+
+/// The longest run of one byte that is kept where runs are cut.
+const LONGEST_RUN: usize = 64;
+/// The most bytes that are unpacked where runs are cut.
+const MOST_UNPACKED: usize = 1 << 30;
+
+/// Inflates zlib data and keeps at most `LONGEST_RUN` of every run of one byte. The memory
+/// it takes does not grow with what was cut.
+fn inflate_cut(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
+    use miniz_oxide::inflate::TINFLStatus;
+
+    let mut state = Box::<DecompressorOxide>::default();
+    // The inflater writes round and round in this window and reads its own output from it
+    let mut window = vec![0u8; 32768];
+    let (mut read, mut at, mut unpacked) = (0, 0, 0usize);
+    let mut kept: Vec<u8> = Vec::new();
+    let (mut last, mut run) = (0u8, 0usize);
+    loop {
+        let (status, used, given) = decompress(
+            &mut state,
+            &data[read..],
+            &mut window,
+            at,
+            inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER,
+        );
+        read += used;
+        for &byte in &window[at..at + given] {
+            run = match byte == last {
+                true => run + 1,
+                false => 1,
+            };
+            last = byte;
+            if run <= LONGEST_RUN {
+                kept.push(byte);
+            }
+        }
+        unpacked += given;
+        at = (at + given) & (window.len() - 1);
+        match status {
+            TINFLStatus::HasMoreOutput if unpacked < MOST_UNPACKED && kept.len() <= limit => {}
+            _ => break,
+        }
+    }
+    (!kept.is_empty()).then_some(kept)
+}
+
+/// Undoes the way in which a filter was told to write its rows as differences.
+fn predicted(data: Vec<u8>, told: &Parms) -> Option<Vec<u8>> {
+    let colors = told.colors.max(1) as usize;
+    let bits = match told.bits {
+        0 => 8,
+        bits => bits as usize,
+    };
+    let columns = told.columns.max(1) as usize;
+    let row = (columns * colors * bits).div_ceil(8);
+    let step = (colors * bits / 8).max(1);
+    match told.predictor {
+        2 if bits == 8 => {
+            let mut plain = data;
+            for line in plain.chunks_mut(row) {
+                for at in step..line.len() {
+                    line[at] = line[at].wrapping_add(line[at - step]);
+                }
+            }
+            Some(plain)
+        }
+        10..=15 => without_differences(&data, row, step),
+        _ => Some(data),
+    }
+}
+
+/// Undoes the way in which rows are written as differences (the PNG predictors), which a
+/// Flate or LZW filter can be told to use. `step` is the bytes of one point.
+pub fn without_differences(data: &[u8], row: usize, step: usize) -> Option<Vec<u8>> {
+    if row == 0 || step == 0 {
+        return None;
+    }
+    let mut plain: Vec<u8> = Vec::with_capacity(data.len());
+    for (number, line) in data.chunks(row + 1).enumerate() {
+        let (kind, line) = line.split_first()?;
+        let start = number * row;
+        for (at, byte) in line.iter().enumerate() {
+            let left = match at >= step {
+                true => plain[start + at - step],
+                false => 0,
+            };
+            let (up, up_left) = match number > 0 {
+                true => (
+                    plain[start - row + at],
+                    match at >= step {
+                        true => plain[start - row + at - step],
+                        false => 0,
+                    },
+                ),
+                false => (0, 0),
+            };
+            let guess = match kind {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((left as u16 + up as u16) / 2) as u8,
+                4 => {
+                    let estimate = left as i16 + up as i16 - up_left as i16;
+                    let (a, b, c) = (
+                        (estimate - left as i16).abs(),
+                        (estimate - up as i16).abs(),
+                        (estimate - up_left as i16).abs(),
+                    );
+                    if a <= b && a <= c {
+                        left
+                    } else if b <= c {
+                        up
+                    } else {
+                        up_left
+                    }
+                }
+                _ => return None,
+            };
+            plain.push(byte.wrapping_add(guess));
+        }
+        // A last row that is cut short is filled up
+        plain.resize(start + row, 0);
+    }
+    Some(plain)
 }
 
 /// Inflates zlib data. Data that is cut short or damaged gives what could be read before the
@@ -91,7 +289,9 @@ pub fn gunzip(data: &[u8], limit: usize) -> Option<Vec<u8>> {
     inflate(data.get(at..)?, limit, false)
 }
 
-fn lzw(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+fn lzw(data: &[u8], limit: usize, early: bool) -> Option<Vec<u8>> {
+    // The codes grow longer one code before the table is full, or when it is full
+    let late = usize::from(!early);
     const CLEAR: usize = 256;
     const END: usize = 257;
     let mut table: Vec<Vec<u8>> = Vec::new();
@@ -149,9 +349,9 @@ fn lzw(data: &[u8], limit: usize) -> Option<Vec<u8>> {
             }
             previous = Some(entry);
             width = match table.len() {
-                length if length >= 2047 => 12,
-                length if length >= 1023 => 11,
-                length if length >= 511 => 10,
+                length if length >= 2047 + late => 12,
+                length if length >= 1023 + late => 11,
+                length if length >= 511 + late => 10,
                 _ => 9,
             };
         }
@@ -322,6 +522,56 @@ mod tests {
             .unwrap(),
             b"abcxxxx"
         );
+    }
+
+    #[test]
+    fn rows_written_as_differences_are_put_back() {
+        // TIFF: every byte is the difference to the one before it in its row
+        let told = Parms {
+            predictor: 2,
+            columns: 4,
+            ..Parms::default()
+        };
+        assert_eq!(
+            predicted(vec![1, 1, 1, 1, 10, 0, 0, 5], &told).unwrap(),
+            [1, 2, 3, 4, 10, 10, 10, 15]
+        );
+        // PNG: a byte before each row says how. 2 is the difference to the row above
+        let told = Parms {
+            predictor: 12,
+            columns: 3,
+            ..Parms::default()
+        };
+        assert_eq!(
+            predicted(vec![0, 1, 2, 3, 2, 1, 1, 1], &told).unwrap(),
+            [1, 2, 3, 2, 3, 4]
+        );
+        // No predictor: the data is as it is
+        assert_eq!(predicted(vec![7, 8], &Parms::default()).unwrap(), [7, 8]);
+    }
+
+    #[test]
+    fn a_filter_that_changes_nothing_is_passed() {
+        let filters = ["/Crypt".to_string(), "/AHx".to_string()];
+        assert_eq!(decode(b"6162>", &filters, 100).unwrap(), b"ab");
+    }
+
+    #[test]
+    fn text_that_is_too_large_is_read_with_its_runs_cut() {
+        let mut text = vec![b' '; 3000];
+        text.extend(b"found");
+        text.extend(vec![b'x'; 3000]);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&text, 6);
+        let filters = ["/FlateDecode".to_string()];
+        assert!(decode(&packed, &filters, 1000).is_err());
+        let (read, cut) = decode_text(&packed, &filters, &[], 1000).unwrap();
+        assert!(cut);
+        assert_eq!(read.len(), 2 * LONGEST_RUN + 5);
+        assert!(read.windows(5).any(|part| part == b"found"));
+        // Within the limit nothing is cut
+        let (read, cut) = decode_text(&packed, &filters, &[], 10_000).unwrap();
+        assert!(!cut);
+        assert_eq!(read, text);
     }
 
     #[test]
