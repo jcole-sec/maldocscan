@@ -256,7 +256,7 @@ The target is read from the path on a disk or from the path with variables (`%wi
 
 The same checks are made for pages that are attached to a message or inside another file.
 
-The three `login_` indicators were chosen by measuring. Of 2,492 phishing pages and 3,127 ordinary pages of two public sets (CIC-Trap4Phish 2025 and Govdocs1), a password field is on 50% of the phishing pages and 11% of the ordinary ones. A password field with fewer than 8 links is on 18% and 0.4%, one that is sent to a PHP script on 31% and 1.6%, and one under the name of a well-known service on 15% and 0.2%.
+The three `login_` indicators were chosen by measuring. Of 5,839 phishing pages and 10,253 ordinary pages of two public sets (CIC-Trap4Phish 2025 and Govdocs1), a password field is on 46% of the phishing pages and 13% of the ordinary ones. A password field with fewer than 8 links is on 16% and 0.5%, one that is sent to a PHP script on 28% and 2.4%, and one under the name of a well-known service on 15% and 0.7%.
 
 ### Script files
 
