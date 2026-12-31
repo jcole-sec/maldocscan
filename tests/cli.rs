@@ -1763,3 +1763,48 @@ fn what_hides_the_code_of_a_script_is_told_technique_by_technique() {
     let report = report_of(&folder, "e.vbs", other.as_bytes());
     assert_eq!(indicators(&report), Vec::<String>::new());
 }
+
+#[test]
+fn text_that_a_message_holds_and_does_not_show_is_reported() {
+    let folder = folder("hidden_text");
+    let message = |body: &str| {
+        format!(
+            "From: Support <support@example.test>\r\nTo: a@example.test\r\nSubject: Your parcel\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<html><body>{body}<p>Dear customer, your parcel is on its way.</p></body></html>\r\n"
+        )
+    };
+    // Letters without sense before the letter, as bulk senders put them
+    let noise: String = "fnNR319tF7iAt6TuKr9pZK8dCQKcLTkKgoBx1ssjBQ"
+        .chars()
+        .cycle()
+        .take(4_000)
+        .collect();
+    let report = report_of(
+        &folder,
+        "a.eml",
+        message(&format!("<div style=\"display:none\">{noise}</div>")).as_bytes(),
+    );
+    assert_eq!(indicators(&report), ["hidden_filler_text"]);
+    assert!(evidence(&report, "hidden_filler_text")[0].starts_with(
+        "the text of the message: 4000 characters, hidden with display:none, and 34 characters are shown"
+    ));
+    assert_eq!(report["triage"]["severity"], "medium");
+
+    // The line for the list of messages, as ordinary messages have it
+    let report = report_of(
+        &folder,
+        "b.eml",
+        message(&format!(
+            "<div style=\"display:none;max-height:0;overflow:hidden\">Track your parcel in the app.{}</div>",
+            "&zwnj;&nbsp;".repeat(200)
+        ))
+        .as_bytes(),
+    );
+    assert_eq!(indicators(&report), Vec::<String>::new());
+    assert_eq!(report["triage"]["severity"], "informational");
+
+    // A page that is not a message hides menus and the like, and is not read for this
+    let page =
+        format!("<html><body><div style=\"display:none\">{noise}</div><p>Menu</p></body></html>");
+    let report = report_of(&folder, "c.html", page.as_bytes());
+    assert_eq!(indicators(&report), Vec::<String>::new());
+}

@@ -897,6 +897,11 @@ fn read(
         // searched for as well: it can ask for a password or tell the reader to run a command
         if kind_name == "text/html" && features.description == "Email message" {
             crate::html::checks(features, "the text of the message", &bytes, depth);
+            crate::conceal::checks(
+                features,
+                "the text of the message",
+                &String::from_utf8_lossy(&bytes),
+            );
         } else if kind_name == "text/plain" {
             let text = String::from_utf8_lossy(&bytes);
             crate::qr::note_text(features, "the text of the message", &text, false);

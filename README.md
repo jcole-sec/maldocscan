@@ -294,6 +294,22 @@ An `.eml` file and an `.mht` file are text in the MIME format: header lines, and
 | `mime_ambiguity` | The message says two different things about one of its parts. The evidence says which |
 | `message_not_read_in_full` | The message has more than 10,000 parts, or parts more than 50 deep inside each other. What is beyond was not examined |
 
+#### Text that a message holds and does not show
+
+A filter reads the text of a message, and a person reads what the mail program shows. Text that is in the HTML of a message and is kept from view is there for the filter alone (Betts et al., 2024). The HTML text of a message is read with its styles, and the text that is not shown is taken out and judged.
+
+| Indicator | What it says |
+|---|---|
+| `hidden_filler_text` | 500 characters or more of letters and digits without sense are hidden: words of 30 letters and digits or more, which no language has. They make every copy of a message another one, so that a filter that knows one copy does not know the next |
+| `hidden_text` | 1,000 characters or more of other text are hidden: sentences from elsewhere that make the message look like an ordinary letter to a filter, or the whole text of a message that shows a picture. It can also be a part for another size of screen, so the weight is low |
+| `hidden_text_in_words` | Hidden text stands inside 3 words or more that are shown (`pass<span style="font-size:0">q7</span>word`), or 10 or more characters without width stand between Latin letters. The reader sees the word and a filter does not find it |
+
+Text counts as hidden if it is in an element with `display:none`, `visibility:hidden`, the attribute `hidden`, `opacity:0`, a font of 2 points or less, a box of no height or width that cuts off what is in it, an indent or a place that moves it off the page, or the colour of what is behind it. The style can be on the element or in a style sheet of the message, for a tag, a class or an id. Rules for some screens only (`@media`) are not counted. A font of no size, a colour and `visibility` are undone by an element further in that sets its own. Text in the colour of what is behind it is counted only where the message says what is behind it.
+
+An ordinary message hides text as well, so not every hidden text is reported. The line that is shown next to the subject in the list of messages is hidden in the message and padded with characters without width: it is short, and the padding is not counted. Parts for small screens are hidden by rules for those screens.
+
+The checks were made on 2,500 phishing messages (Hidden, n.d.) and tried on 3,000 other messages of the same collection. Of these 3,000, 562 have hidden letters without sense, 558 of them 50,000 characters or more, 153 have other hidden text and 41 have broken words: 738 messages have one of the three. 1,511 of the 3,000 were low or informational before and 1,338 are now, and 259 were high before and 579 are now. None of the three is found in 332 templates for ordinary messages of eleven public collections, in 426 ordinary messages, or in 2,750 ordinary and 1,396 spam messages of 2002 to 2005 (Apache SpamAssassin, n.d.). The spam of those years hid text mostly with colours (Betts et al., 2024), and in smaller amounts than are counted here.
+
 #### A message that mail programs read in different ways
 
 The rules for the parts of a message leave open what a program does with a message that breaks them, and mail programs differ: one takes the first of two `Content-Type` lines and another the last. A message can so be written that the scanner at the gateway sees a harmless text and the mail program of the reader shows an attachment (Zhang et al., 2024). The program does not choose one reading. It reads every part in each way that a mail program may read it, and it reports the ambiguity itself as `mime_ambiguity`, since an ordinary mail program does not write such a message. Each line of the table was tested with a harmless message that hides a page with a password form in that way, 66 messages in all.
@@ -721,6 +737,7 @@ Where this differs from YARA: `filesize` is the size of what the rule is matched
 - In the older Word, Excel and PowerPoint files the text is searched as bytes. Their structure is read only as far as the tables above say
 - Of a OneNote section only the attached files and the text are read, not the structure of its pages. Notebooks that are packed into one file (`.onepkg`) are not read
 - A message that breaks the rules is read in the ways that are listed under Email messages. A mail program may read it in yet another way, and what only that reading shows stays unseen
+- Text that a message hides is found by the styles that are listed. A style sheet rule with a longer selector (`div.a > p`), a style that a mail program takes from elsewhere, and text that is hidden behind a picture or made unreadable in another way are not followed. No set of ordinary messages of today with their HTML is public, so the ordinary side was measured on templates and on old mail: how many ordinary newsletters hide 1,000 characters or more is not known, and `hidden_text` has a low weight for that reason
 - SPF, DKIM and DMARC are not checked by the program: it reports the results that the receiving server noted in the header lines, and a message without those lines is not judged. The HTML text of an Outlook message (`.msg`) is searched only for URLs
 - Script in a page is searched as text and not run, so what it builds while it runs stays unseen
 - The techniques that hide the code of a script are told for JavaScript and JScript only, and only those that leave marks in the words of the script. Code that is never run, checks that keep a script from being read in a debugger or made readable again, and names that were made short by a program are not told: a script that was only made small has none of the marks. A program that hides code in a way of its own, or with numbers below the least that is counted, is not found. A script that mixes two languages may be read as the wrong one. The line that the evidence names is where a stretch of 2,000 words starts, not where the technique is
@@ -829,7 +846,7 @@ cargo clippy --all-targets
 cargo test
 ```
 
-The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/pcode.rs` for their compiled form, `src/xlm.rs` for the formulas of Excel 4.0 macros and `src/cells.rs` for what they build and for text in the cells of a sheet, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/obfuscation.rs` for the techniques that hide the code of a script, `src/decode.rs` for packed text, `src/fold.rs` for what scripts build from their constants, `src/shellcode.rs` for shellcode, `src/emulate.rs` for running it, `src/archive.rs` for archives and disk images, `src/rules.rs` for the rules of the user, `src/attack.rs` for the techniques of ATT&CK, `src/similar.rs` for what files have in common, `src/qr.rs` for QR codes in pictures, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. `tests/data/pcode_project.bin` is the VBA project of a harmless workbook from the test files of Apache POI (Apache License 2.0), which Excel compiled. The pictures `tests/data/qr_*` are QR codes that were made for these tests with the Python package `qrcode`. No malware samples are in this repository.
+The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (names, words, entropy, readable text), `src/objects.rs` (objects, object streams, URIs, JavaScript, encryption), `src/pdfcrypt.rs` (decryption), `src/links.rs` (links over pictures) and `src/filters.rs` (stream decoders) for PDFs, `src/rtf.rs` for RTF files, `src/zip.rs`, `src/ooxml.rs` and `src/xlsb.rs` for Office Open XML files, `src/cfb.rs` and `src/ole.rs` for OLE files, `src/crypt.rs` for decrypting them, `src/vba.rs` for VBA macros, `src/pcode.rs` for their compiled form, `src/xlm.rs` for the formulas of Excel 4.0 macros and `src/cells.rs` for what they build and for text in the cells of a sheet, `src/onenote.rs` for OneNote sections, `src/mime.rs` for email messages and MHTML documents, `src/lnk.rs` for shortcuts, `src/html.rs` for pages, `src/script.rs` for script files, `src/obfuscation.rs` for the techniques that hide the code of a script, `src/conceal.rs` for text that a message does not show, `src/decode.rs` for packed text, `src/fold.rs` for what scripts build from their constants, `src/shellcode.rs` for shellcode, `src/emulate.rs` for running it, `src/archive.rs` for archives and disk images, `src/rules.rs` for the rules of the user, `src/attack.rs` for the techniques of ATT&CK, `src/similar.rs` for what files have in common, `src/qr.rs` for QR codes in pictures, and `src/document.rs` (indicators, embedded files) for what all documents other than PDFs share. `tests/cli.rs` runs the program on files that it puts together itself. The encrypted PDFs in `tests/data` are harmless files of one page that were encrypted with another program (pypdf), so that the decryption is checked against work that is not its own. `tests/data/pcode_project.bin` is the VBA project of a harmless workbook from the test files of Apache POI (Apache License 2.0), which Excel compiled. The pictures `tests/data/qr_*` are QR codes that were made for these tests with the Python package `qrcode`. No malware samples are in this repository.
 
 ## License
 
@@ -855,16 +872,21 @@ The techniques of this program were taken from the books and papers below, and f
 | Reading a file as every kind of file that it is | Jana and Shmatikov (2012); Koch et al. (2022) |
 | The signs of a PDF that is a lure, and of one that is made to be found by search engines | Stivala et al. (2023, 2024) |
 | The techniques that hide the code of a script | Moog et al. (2021); Zhou et al. (2026) |
+| Text that a message holds and does not show | Betts et al. (2024) |
 | Reading a PDF as a reader reads it, and testing the program with files that a reader and a scanner read in different ways | Carmony et al. (2016); Ehteshamifar et al. (2019); Jana and Shmatikov (2012) |
 | Following Excel 4.0 macros from their start | Ruaro et al. (2022); Yang et al. (2025) |
 | Loops, bytes and layers in PowerShell | Chai et al. (2022); Xiong et al. (2022) |
 | QR codes in pictures, messages and PDFs | Ford and Berry (2024); Yong et al. (2019) |
 | Measuring every check on files that are known to be harmful or ordinary | Roddie et al. (2023, Chapter 11); Saha et al. (2024); Saxe and Sanders (2018, Chapter 7) |
-| The files that the checks were measured on | Garfinkel et al. (2009); Hidden (n.d.); InQuest (n.d.-a, n.d.-b); Nejati et al. (2026); Petrak (n.d.); Zhou et al. (2026) |
+| The files that the checks were measured on | Garfinkel et al. (2009); Hidden (n.d.); InQuest (n.d.-a, n.d.-b); Nejati et al. (2026); Petrak (n.d.); Zhou et al. (2026); Apache SpamAssassin (n.d.) |
 
 
 
 ANY.RUN. (2024, December). *Zero-day attack uses corrupted files to bypass detection: Technical analysis*. https://any.run/cybersecurity-blog/corrupted-files-attack/
+
+Apache SpamAssassin. (n.d.). *SpamAssassin public mail corpus* [Data set]. Apache Software Foundation. https://spamassassin.apache.org/old/publiccorpus/
+
+Betts, L., Biddle, R., Lottridge, D., & Russello, G. (2024). *Exploring content concealment in email*. arXiv. https://arxiv.org/abs/2410.11169
 
 Bontchev, V. (n.d.). *pcodedmp: A VBA p-code disassembler* [Computer software]. GitHub. https://github.com/bontchev/pcodedmp
 
