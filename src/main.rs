@@ -25,6 +25,7 @@ mod html;
 mod keywords;
 mod links;
 mod lnk;
+mod lure;
 mod mime;
 mod objects;
 mod ole;
@@ -170,6 +171,9 @@ struct Features {
     /// meant to click.
     #[serde(default)]
     click_targets: Vec<links::ClickTarget>,
+    /// What the pages show and where the links go: what tells a lure from a document.
+    #[serde(default)]
+    layout: lure::Layout,
     /// The files that are embedded in the file. They are reported under `document`.
     #[serde(skip)]
     attachments: Vec<objects::Attachment>,
@@ -1214,6 +1218,10 @@ fn exploit_signal_summary(features: &Features) -> ExploitSignals {
 
 // ---- Risk Scoring ----
 
+/// What one, two, three and four signs of a lure add to the score of a PDF: little for one,
+/// which ordinary documents have, and enough for medium from two on.
+const LURE_WEIGHTS: [i64; 4] = [2, 5, 8, 11];
+
 fn score_risk(features: &Features) -> Triage {
     let mut score: i64 = 0;
     let mut reasons: Vec<String> = Vec::new();
@@ -1268,12 +1276,29 @@ fn score_risk(features: &Features) -> Triage {
     // links, and of the malicious ones 14%. What a link leads to, and where it lies on the
     // page, is scored below
 
-    // A link over a picture or over much of a page
-    if !features.click_targets.is_empty() {
+    // A file that is made like a lure: one or two pages that are little more than a link.
+    // One sign alone is found in ordinary documents, two together in almost none
+    let signs = lure::signs(&features.layout);
+    if !signs.is_empty() {
+        score += LURE_WEIGHTS[signs.len().min(LURE_WEIGHTS.len()) - 1];
+        reasons.push(format!(
+            "The file is made like a lure, {} of 4 signs: {}",
+            signs.len(),
+            signs.join("; ")
+        ));
+    } else if !features.click_targets.is_empty() {
+        // A link over a picture or over much of a page, in a longer document
         score += 2;
         reasons.push(format!(
             "A link lies over a picture or covers much of a page: {}",
             features.click_targets[0].url
+        ));
+    }
+    if lure::is_search_bait(&features.layout) {
+        score += 5;
+        reasons.push(format!(
+            "The first page is a bait with a link, and {} links lead to PDF files on {} sites, as in files that are made to be found by search engines",
+            features.layout.pdf_links, features.layout.pdf_link_hosts
         ));
     }
 
@@ -1471,6 +1496,35 @@ fn write_text_report(path: &Path, report: &Report) {
         lines.push(format!("- {}", d));
     }
     lines.push(String::new());
+
+    let layout = &features.layout;
+    if layout.links > 0 {
+        lines.push("Pages And Links".into());
+        lines.push("---------------".into());
+        lines.push(format!(
+            "- {} page(s), {} link(s) out of the file to {} host(s)",
+            layout.pages,
+            layout.links,
+            layout.link_hosts.len()
+        ));
+        lines.push(format!(
+            "- The first pages show {} characters of text",
+            layout.text_length
+        ));
+        if !layout.asks.is_empty() {
+            lines.push(format!(
+                "- The text asks the reader to act: {}",
+                layout.asks.join(", ")
+            ));
+        }
+        if layout.pdf_links > 0 {
+            lines.push(format!(
+                "- {} link(s) lead to PDF files on {} host(s)",
+                layout.pdf_links, layout.pdf_link_hosts
+            ));
+        }
+        lines.push(String::new());
+    }
 
     if !features.click_targets.is_empty() {
         lines.push("Links The Reader Is Meant To Click".into());
@@ -2120,6 +2174,13 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
     if has_script {
         techniques.extend(attack::technique("T1059.007"));
     }
+    // A lure is there for its link to be followed
+    let is_lure = features.as_ref().is_some_and(|features| {
+        lure::signs(&features.layout).len() >= 2 || lure::is_search_bait(&features.layout)
+    });
+    if is_lure {
+        techniques.extend(attack::technique("T1204.001"));
+    }
     triage.attack = techniques.into_iter().collect();
 
     let ts = Utc::now().format("%Y%m%d_%H%M%SZ").to_string();
@@ -2497,6 +2558,7 @@ fn pdf_features(data: &[u8]) -> Features {
         encryption,
         analysis_notes,
         click_targets: found.click_targets,
+        layout: found.layout,
         attachments: found.attachments,
         qr_codes: found.qr_codes,
         qr_drawn: found.qr_drawn,
