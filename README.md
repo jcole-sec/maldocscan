@@ -660,3 +660,66 @@ The code is in `src/main.rs` (options, scoring, reports), `src/keywords.rs` (nam
 ## License
 
 The program is under the MIT license, except `src/pcode.rs`. That file is a translation of parts of [pcodedmp](https://github.com/bontchev/pcodedmp) by Vesselin Bontchev and is under the GNU General Public License, version 3 or later, see `LICENSE-GPL-3.0`. A program that is built with that file, as every build from this repository is, can be passed on only under the terms of the GNU General Public License.
+
+## References
+
+The techniques of this program were taken from the books and papers below, and from the public tools and data that are named with them. The table says which source a technique comes from. What is written there about how a check is kept exact is this program's own.
+
+| Technique | Source |
+|---|---|
+| What a script builds from its constants | Kleymenov and Thabet (2022, Chapter 10); Mohanta and Saldanha (2020, Chapter 20); Tiepolo and Sorensen (2026, Chapter 9) |
+| Actions in PowerPoint files, `.SettingContent-ms` files, encoded scripts (`.vbe`, `.jse`) | Kleymenov and Thabet (2022, Chapter 10) |
+| Scripts in XFA forms of a PDF, and code that is kept in annotations | Kleymenov and Thabet (2022, Chapter 8); Ligh et al. (2010, Chapter 6) |
+| The password of an archive that the message names, pages that fill the clipboard (ClickFix), HTML smuggling | Tiepolo and Sorensen (2026, Chapters 8 and 9) |
+| Programs hidden with XOR and ADD keys, and the emulation of shellcode | Ligh et al. (2010, Chapter 6) |
+| Rules in a part of the YARA language | Ligh et al. (2010, Chapter 3); Tiepolo and Sorensen (2026, Chapter 9) |
+| The compiled form of VBA macros (p-code) and VBA stomping | Kleymenov and Thabet (2022, Chapter 10); Bontchev (n.d.) |
+| Files that are alike | Saxe and Sanders (2018, Chapter 5) |
+| Techniques of MITRE ATT&CK on the indicators | MITRE Corporation (n.d.) |
+| Following Excel 4.0 macros from their start | Ruaro et al. (2022); Yang et al. (2025) |
+| Loops, bytes and layers in PowerShell | Chai et al. (2022); Xiong et al. (2022) |
+| QR codes in pictures, messages and PDFs | Ford and Berry (2024); Yong et al. (2019) |
+| Measuring every check on files that are known to be harmful or ordinary | Roddie et al. (2023, Chapter 11); Saha et al. (2024); Saxe and Sanders (2018, Chapter 7) |
+| The files that the checks were measured on | Garfinkel et al. (2009); Hidden (n.d.); InQuest (n.d.-a, n.d.-b); Nejati et al. (2026) |
+
+The list is in the style of the American Psychological Association, seventh edition.
+
+Bontchev, V. (n.d.). *pcodedmp: A VBA p-code disassembler* [Computer software]. GitHub. https://github.com/bontchev/pcodedmp
+
+Chai, H., Ying, L., Duan, H., & Zha, D. (2022). Invoke-Deobfuscation: AST-based and semantics-preserving deobfuscation for PowerShell scripts. In *2022 52nd Annual IEEE/IFIP International Conference on Dependable Systems and Networks (DSN)* (pp. 295–306). IEEE. https://doi.org/10.1109/DSN53405.2022.00039
+
+Ford, J., & Berry, H. S. (2024). Feasibility of machine learning-enhanced detection for QR code images in email-based threats. In *2024 Cyber Awareness and Research Symposium (CARS)* (pp. 1–9). IEEE. https://doi.org/10.1109/CARS61786.2024.10778732
+
+Garfinkel, S., Farrell, P., Roussev, V., & Dinolt, G. (2009). Bringing science to digital forensics with standardized forensic corpora. *Digital Investigation, 6*(Suppl.), S2–S11. https://doi.org/10.1016/j.diin.2009.06.016
+
+Hidden, C. (n.d.). *Phishing pot* [Data set]. GitHub. https://github.com/rf-peixoto/phishing_pot
+
+InQuest. (n.d.-a). *malware-samples* [Data set]. GitHub. https://github.com/InQuest/malware-samples
+
+InQuest. (n.d.-b). *microsoft-office-macro-clustering* [Data set]. GitHub. https://github.com/InQuest/microsoft-office-macro-clustering
+
+Kleymenov, A., & Thabet, A. (2022). *Mastering malware analysis: A malware analyst's practical guide to combating malicious software, APT, cybercrime, and IoT attacks* (2nd ed.). Packt Publishing.
+
+Ligh, M. H., Adair, S., Hartstein, B., & Richard, M. (2010). *Malware analyst's cookbook and DVD: Tools and techniques for fighting malicious code*. Wiley.
+
+MITRE Corporation. (n.d.). *MITRE ATT&CK*. https://attack.mitre.org/
+
+Mohanta, A., & Saldanha, A. (2020). *Malware analysis and detection engineering: A comprehensive approach to detect and analyze modern malware*. Apress. https://doi.org/10.1007/978-1-4842-6193-4
+
+Nejati, F., Rabbani, M., Eskandarian, M., Mirani, M., Piya, G., Opushnyev, I., Ghorbani, A. A., & Dadkhah, S. (2026). *CIC-Trap4Phish: A unified multi-format dataset for phishing and quishing attachment detection*. arXiv. https://doi.org/10.48550/arXiv.2602.09015
+
+Roddie, M., Deyalsingh, J., & Katz, G. J. (2023). *Practical threat detection engineering: A hands-on guide to planning, developing, and validating detection capabilities*. Packt Publishing.
+
+Ruaro, N., Pagani, F., Ortolani, S., Kruegel, C., & Vigna, G. (2022). SYMBEXCEL: Automated analysis and understanding of malicious Excel 4.0 macros. In *2022 IEEE Symposium on Security and Privacy (SP)* (pp. 1066–1081). IEEE. https://doi.org/10.1109/SP46214.2022.9833765
+
+Saha, A., Blasco, J., & Lindorfer, M. (2024). Exploring the malicious document threat landscape: Towards a systematic approach to detection and analysis. In *2024 IEEE European Symposium on Security and Privacy Workshops (EuroS&PW)* (pp. 533–544). IEEE. https://doi.org/10.1109/EuroSPW61312.2024.00065
+
+Saxe, J., & Sanders, H. (2018). *Malware data science: Attack detection and attribution*. No Starch Press.
+
+Tiepolo, G., & Sorensen, D. (2026). *Advanced cyber threat intelligence and hunting: Detect APTs and zero-day attacks using CTI, behavioral analytics, and AI techniques*. Packt Publishing.
+
+Xiong, C., Li, Z., Chen, Y., Zhu, T., Wang, J., Yang, H., & Ruan, W. (2022). Generic, efficient, and effective deobfuscation and semantic-aware attack detection for PowerShell scripts. *Frontiers of Information Technology & Electronic Engineering, 23*(3), 361–381. https://doi.org/10.1631/FITEE.2000436
+
+Yang, X., Chen, Y., Chen, C., Yao, D., Li, C., Zhou, Y., Wang, C., Ouyang, Z., & Peng, G. (2025). XLM4Detector: Multistage deobfuscation and semantic-driven Excel 4.0 macro malware detection. *IEEE Internet of Things Journal, 12*(16), 33271–33292. https://doi.org/10.1109/JIOT.2025.3574724
+
+Yong, K. S. C., Chiew, K. L., & Tan, C. L. (2019). A survey of the QR code phishing: The current attacks and countermeasures. In *2019 7th International Conference on Smart Computing & Communications (ICSCC)* (pp. 1–5). IEEE. https://doi.org/10.1109/ICSCC.2019.8843688
