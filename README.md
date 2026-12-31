@@ -80,9 +80,9 @@ flowchart LR
 | Names such as `/JS`, `/JavaScript`, `/OpenAction`, `/AA`, `/Launch`, `/EmbeddedFile`, `/XFA`, `/URI` | Counted in the bytes of the file, without following its structure, so a file that is broken on purpose is counted like any other. A name hidden behind `#xx` codes, as in `/J#61vaScript`, is counted under its plain spelling and reported as hidden. Bytes inside a stream count as a name only with text before or after them, as packed and encrypted data spells short names such as `/JS` and `/AA` by chance |
 | Entropy | Of the whole file, inside streams and outside streams |
 | Objects | Every `N G obj ... endobj` from the first byte to the last, without trusting the cross-reference table. Objects that nothing refers to are counted, with the references that the objects inside object streams make. If an object stream could not be read, they are not counted |
-| Object streams | Decoded (Flate, LZW, ASCII85, ASCIIHex, run-length, also in a chain) and searched |
+| Object streams | Decoded (Flate, LZW, ASCII85, ASCIIHex, run-length, also in a chain, with rows that are written as differences put back) and searched |
 | URIs | Objects with a `/URI` key, also inside object streams, and addresses that are written in hex digits. URLs are checked for an IP address as host, user details that look like a host or hold a password, punycode, a suspicious ending, three or more subdomains, a very long host, long tokens and lure words. The first four add 2 each, once, however many addresses have them. The others add 1 for every address that has one if the file has 20 addresses or fewer, and 1 together if it has more: a page with dozens of addresses has long tokens and words like `login` among them by chance. The most that URLs add is 6 |
-| JavaScript | What stands under `/JS`, as a string or in a stream that is decoded. It is reported with its source and searched |
+| JavaScript | What stands under `/JS`, as a string or in a stream that is decoded. It is reported with its source and searched. The file is read here as a reader reads it, see below |
 | Links to click | The place of every link on its page is compared with the places of the pictures on that page |
 | Actions | `/S /JavaScript`, `/Launch`, `/SubmitForm`, `/GoToR` and others, and action dictionaries that are unusual |
 | Structure | Data after the last `%%EOF` marker, `startxref` values outside the file, and a file with neither a cross-reference table nor a cross-reference stream. The number of `%%EOF` markers is in the report and adds nothing to the score: a file that was saved again after a change has several |
@@ -96,6 +96,25 @@ Some things are in the report and add nothing to the score, because ordinary fil
 - **Links**: 73% of the ordinary files, 14% of the malicious ones. What a link leads to, and whether it lies over a picture, is scored
 - **High entropy**: a file with compressed pictures has it
 - **An action on open** has a weight of 1 and not of 4 if the file has no script, no program to start, no embedded file, no form of the XFA kind and no hidden name: such an action can only show a place in the file or follow a link
+
+#### A file that a reader reads in another way than a scanner
+
+A PDF can be written so that the program that opens it finds a script and a program that scans it does not (Carmony et al., 2016; Ehteshamifar et al., 2019; Jana & Shmatikov, 2012). The file is not broken for the reader: it uses what the format allows, or what a reader puts right without a word. The table lists what is read as a reader reads it. Each line was tested with a harmless file that hides a script in that way, 106 files in all.
+
+| What a file does | How it is read |
+|---|---|
+| The key `/JS` or the name of a filter is written with `#xx` codes, or a comment stands between a key and its value, in the start of an object (`1 0 % x` `obj`) or between the names of a filter chain | Names are compared in their plain spelling and comments are passed over |
+| A text holds `%`, `endobj`, `stream` or the start of an object (`(5 0 obj)`) | A text in brackets or in hex digits is read as one piece. What is inside it starts and ends nothing |
+| The filter, the list of filters, their parameters or the length is a reference to another object | The reference is followed |
+| The stream is written with rows of differences (`/Predictor` 2 or 10 to 15, with `/Columns`, `/Colors` and `/BitsPerComponent`) | The rows are put back. This is done for script streams and embedded files as it is for object streams |
+| A filter that changes nothing is in the chain (`/Crypt` with the name `/Identity`) | It is passed |
+| The `/Length` is wrong, or the words `endstream` and `endobj` stand in the data | The length is used when `endstream` follows the data it gives. Otherwise the data ends at the first `endstream` that `endobj` follows |
+| Blanks, or a line end of another kind, stand after the word `stream` | They are passed over |
+| An object has no `endobj`, or the next object starts inside it | The object ends where the next one starts, or at the end of the file |
+| An object number is used twice, with a harmless object after the one with the script | Every object of that number is searched |
+| The script stands after tens of megabytes of one byte, more than is unpacked | The stream is read with every run of one byte cut to 64 bytes, and the report says so under `analysis_notes` |
+
+What is still not read is in Limits.
 
 #### JavaScript in a PDF
 
@@ -545,7 +564,8 @@ Where this differs from YARA: `filesize` is the size of what the rule is matched
 - Of the streams of a PDF, the object streams, the streams with JavaScript, the embedded files and the drawing commands of pages are decoded. Other streams are not searched
 - Only links with an address (`/URI`) are compared with pictures. A picture that is drawn in pieces, or a page that is one picture with text drawn as lines, may not be told from an ordinary page
 - Packed text is unpacked only in the forms listed above. Text that is encrypted with a longer key, or built by code that has to run and is not one of the forms that are followed (a loop in VBA or JavaScript, for example, or a PowerShell text that is protected with a key as a `SecureString`), stays unseen. Scripts are not run, and shellcode is run only in the machine that is described under Shellcode
-- A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. What was not read is listed in the report under `analysis_notes`
+- A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. A script stream that unpacks to more is read with its long runs of one byte cut short, up to 1 GB of unpacked data, and only if its last filter is Flate. What was not read is listed in the report under `analysis_notes`
+- A stream with a wrong `/Length` whose packed data holds the words `endstream` and `endobj` one after the other by design is cut there. Readers differ in where they end such a stream, and one reading is taken. The image filters (DCT, JPX, CCITT, JBIG2) are not decoded, so a script behind one of them is not read; a reader does not run such a script either
 - The compiled form of a macro is taken apart into instructions, not turned back into source, and it is not run. A stomped file is found if its compiled form has a text, or a call of a function of the list, that the source does not have. A source that was replaced with one that has all the same texts and calls is not found. For some versions of Office the names in the instructions are wrong, the texts are not. Forms and the cache that Office keeps for running (`__SRP_` streams) are not read
 - A program that is hidden under a key is found if the key is added to every byte or is an XOR key of up to 16 bytes that is used over and over. A key that changes from byte to byte, or one that leaves some bytes as they are, is not found
 - The machine that runs the shellcode reads 32-bit x86 only, not 64-bit, and knows the common instructions, not those for numbers with a point beyond what shellcode uses to find its place, nor those of later sets (SSE and the like). It knows a set list of the functions of Windows; a call to a function that is not in the list is written down by the name the code asks for but answered with a number only. It does not read or write files, reach the network or keep what a call changed on the computer, so code that goes on only if a real file or a real answer is there stops early. A run is bounded in its steps, so a decoder that needs very many rounds may not finish
@@ -681,6 +701,7 @@ The techniques of this program were taken from the books and papers below, and f
 | The compiled form of VBA macros (p-code) and VBA stomping | Kleymenov and Thabet (2022, Chapter 10); Bontchev (n.d.) |
 | Files that are alike | Saxe and Sanders (2018, Chapter 5) |
 | Techniques of MITRE ATT&CK on the indicators | MITRE Corporation (n.d.) |
+| Reading a PDF as a reader reads it, and testing the program with files that a reader and a scanner read in different ways | Carmony et al. (2016); Ehteshamifar et al. (2019); Jana and Shmatikov (2012) |
 | Following Excel 4.0 macros from their start | Ruaro et al. (2022); Yang et al. (2025) |
 | Loops, bytes and layers in PowerShell | Chai et al. (2022); Xiong et al. (2022) |
 | QR codes in pictures, messages and PDFs | Ford and Berry (2024); Yong et al. (2019) |
@@ -691,7 +712,11 @@ The techniques of this program were taken from the books and papers below, and f
 
 Bontchev, V. (n.d.). *pcodedmp: A VBA p-code disassembler* [Computer software]. GitHub. https://github.com/bontchev/pcodedmp
 
+Carmony, C., Zhang, M., Hu, X., Bhaskar, A. V., & Yin, H. (2016). Extract me if you can: Abusing PDF parsers in malware detectors. In *Proceedings of the 23rd Annual Network and Distributed System Security Symposium (NDSS 2016)*. Internet Society. https://www.cs.ucr.edu/~heng/pubs/pdfmalware_ndss16.pdf
+
 Chai, H., Ying, L., Duan, H., & Zha, D. (2022). Invoke-Deobfuscation: AST-based and semantics-preserving deobfuscation for PowerShell scripts. In *2022 52nd Annual IEEE/IFIP International Conference on Dependable Systems and Networks (DSN)* (pp. 295–306). IEEE. https://doi.org/10.1109/DSN53405.2022.00039
+
+Ehteshamifar, S., Barresi, A., Gross, T. R., & Pradel, M. (2019). *Easy to fool? Testing the anti-evasion capabilities of PDF malware scanners*. arXiv. https://arxiv.org/abs/1901.05674
 
 Ford, J., & Berry, H. S. (2024). Feasibility of machine learning-enhanced detection for QR code images in email-based threats. In *2024 Cyber Awareness and Research Symposium (CARS)* (pp. 1–9). IEEE. https://doi.org/10.1109/CARS61786.2024.10778732
 
@@ -702,6 +727,8 @@ Hidden, C. (n.d.). *Phishing pot* [Data set]. GitHub. https://github.com/rf-peix
 InQuest. (n.d.-a). *malware-samples* [Data set]. GitHub. https://github.com/InQuest/malware-samples
 
 InQuest. (n.d.-b). *microsoft-office-macro-clustering* [Data set]. GitHub. https://github.com/InQuest/microsoft-office-macro-clustering
+
+Jana, S., & Shmatikov, V. (2012). Abusing file processing in malware detectors for fun and profit. In *2012 IEEE Symposium on Security and Privacy* (pp. 80–94). IEEE. https://doi.org/10.1109/SP.2012.15
 
 Kleymenov, A., & Thabet, A. (2022). *Mastering malware analysis: A malware analyst's practical guide to combating malicious software, APT, cybercrime, and IoT attacks* (2nd ed.). Packt Publishing.
 
