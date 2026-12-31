@@ -875,11 +875,21 @@ fn the_script_and_the_link_to_click_of_a_pdf_are_reported() {
         .collect();
     assert!(
         reasons.contains(
-            &"A link lies over a picture or covers much of a page: https://landing.example.test/square"
+            &"The file is made like a lure, 2 of 4 signs: a link covers a picture; the file shows 0 characters of text and its links go to landing.example.test"
         ) && reasons.contains(&"Inside the PDF: A script starts a program or runs a command"),
         "{reasons:?}"
     );
+    let layout = &report["features"]["layout"];
+    assert_eq!(layout["pages"], 1);
+    assert_eq!(
+        layout["link_hosts"],
+        serde_json::json!(["landing.example.test"])
+    );
     let written = fs::read_to_string(&saved(&reports, ".txt")[0]).unwrap();
+    assert!(
+        written.contains("- 1 page(s), 1 link(s) out of the file to 1 host(s)"),
+        "{written}"
+    );
     assert!(
         written.contains("Links The Reader Is Meant To Click")
             && written.contains(
@@ -1567,4 +1577,94 @@ fn a_zip_file_with_bytes_before_it_and_a_document_in_one_xml_file_are_read() {
     assert_eq!(report["file_type"], "ooxml");
     assert_eq!(report["document"]["description"], "Word 2003 XML document");
     assert!(indicators(&report).contains(&"dde_field".to_string()));
+}
+
+/// A PDF of one page of 612 by 792 points with the given text, picture and links. A link is
+/// its place on the page and its address.
+fn page_with(text: &str, picture: bool, links: &[(&str, &str)]) -> Vec<u8> {
+    let mut content = String::new();
+    if picture {
+        content += "q 400 0 0 200 100 400 cm /I Do Q\n";
+    }
+    content += &format!("BT /F1 12 Tf 72 700 Td ({text}) Tj ET");
+    let content = format!(
+        "<< /Length {} >>\nstream\n{content}\nendstream",
+        content.len()
+    );
+    let annotations: String = (0..links.len())
+        .map(|number| format!("{} 0 R ", 10 + number))
+        .collect();
+    let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /I 5 0 R >> /Font << /F1 7 0 R >> >> /Contents 6 0 R /Annots [{annotations}] >>");
+    let made: Vec<String> = links
+        .iter()
+        .map(|(place, address)| {
+            format!("<< /Type /Annot /Subtype /Link /Rect [{place}] /A << /S /URI /URI ({address}) >> >>")
+        })
+        .collect();
+    let mut objects = vec![
+        (1, "<< /Type /Catalog /Pages 2 0 R >>"),
+        (2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        (3, page.as_str()),
+        (5, "<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 4 >>\nstream\nabcd\nendstream"),
+        (6, content.as_str()),
+        (7, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+    ];
+    for (number, link) in made.iter().enumerate() {
+        objects.push((10 + number as u32, link.as_str()));
+    }
+    pdf(&objects)
+}
+
+#[test]
+fn a_pdf_that_is_little_more_than_a_link_is_a_lure() {
+    let folder = folder("pdf_lure_signs");
+    let reason = |report: &Value| -> String {
+        report["triage"]["reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|reason| reason.as_str().unwrap().to_string())
+            .find(|reason| reason.starts_with("The file is made like a lure"))
+            .unwrap_or_default()
+    };
+
+    // A picture with a link over it, a few words, and a link shortener: all four signs
+    let all = page_with(
+        "VIEW DOCUMENT",
+        true,
+        &[("100 400 500 600", "https://bit.ly/3example")],
+    );
+    let report = report_of(&folder, "a.pdf", &all);
+    assert_eq!(
+        reason(&report),
+        "The file is made like a lure, 4 of 4 signs: a link covers a picture; the text asks the reader to act (\"view document\"); the file shows 13 characters of text and its links go to bit.ly; a link goes through a link shortener or a free hosting service (bit.ly)"
+    );
+    assert_eq!(report["triage"]["severity"], "high");
+    assert_eq!(report["features"]["layout"]["text"], "VIEW DOCUMENT");
+    assert!(report["triage"]["attack"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|technique| technique["id"] == "T1204.001"));
+
+    // A short letter with a small link: two signs, which is medium
+    let letter = page_with(
+        "Your account is on hold. Click here to confirm your details.",
+        false,
+        &[("72 650 200 664", "https://portal.example.test/confirm")],
+    );
+    let report = report_of(&folder, "b.pdf", &letter);
+    assert!(reason(&report).starts_with("The file is made like a lure, 2 of 4 signs: the text asks the reader to act (\"click here\"); the file shows 60 characters"));
+    assert_eq!(report["triage"]["severity"], "medium");
+
+    // A page of text with a link in a line of it has none of the signs
+    let ordinary = page_with(
+        &"The committee met in March and agreed on the plan for the year. ".repeat(12),
+        true,
+        &[("72 690 200 702", "https://www.example.test/minutes")],
+    );
+    let report = report_of(&folder, "c.pdf", &ordinary);
+    assert_eq!(reason(&report), "");
+    assert_eq!(report["triage"]["severity"], "informational");
+    assert_eq!(report["features"]["click_targets"], serde_json::json!([]));
 }

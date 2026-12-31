@@ -15,7 +15,7 @@ const MOST_PAGES: usize = 300;
 /// The most bytes of the content of one page that are read.
 const LARGEST_CONTENT: usize = 4 << 20;
 /// The most links that are reported.
-const MOST_REPORTED: usize = 20;
+pub(crate) const MOST_REPORTED: usize = 20;
 /// How deep pictures are followed into the forms that a page draws.
 const DEEPEST_FORM: usize = 3;
 
@@ -36,7 +36,7 @@ pub struct Parts<'a> {
     pub stream: &'a dyn Fn(u64) -> Option<Vec<u8>>,
 }
 
-type Box4 = (f64, f64, f64, f64);
+pub(crate) type Box4 = (f64, f64, f64, f64);
 type Matrix = [f64; 6];
 
 fn pattern(cell: &'static OnceLock<Regex>, text: &str) -> &'static Regex {
@@ -77,7 +77,7 @@ fn value_at(bytes: &[u8], key: &[u8]) -> Option<usize> {
 }
 
 /// The four numbers of a box that is the value of a key.
-fn box_of(bytes: &[u8], key: &[u8]) -> Option<Box4> {
+pub(crate) fn box_of(bytes: &[u8], key: &[u8]) -> Option<Box4> {
     let at = value_at(bytes, key)?;
     let rest = bytes.get(at..)?.strip_prefix(b"[")?;
     let end = rest.iter().position(|&byte| byte == b']')?;
@@ -94,7 +94,7 @@ fn box_of(bytes: &[u8], key: &[u8]) -> Option<Box4> {
 
 /// The value of a key as bytes: the array or dictionary that stands there, or the object
 /// that is named there.
-fn value_of<'a>(parts: &Parts<'a>, bytes: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+pub(crate) fn value_of<'a>(parts: &Parts<'a>, bytes: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     let at = value_at(bytes, key)?;
     let rest = &bytes[at..];
     let (open, close) = match rest.first()? {
@@ -128,7 +128,7 @@ fn value_of<'a>(parts: &Parts<'a>, bytes: &'a [u8], key: &[u8]) -> Option<&'a [u
     Some(rest)
 }
 
-fn references(bytes: &[u8]) -> Vec<u64> {
+pub(crate) fn references(bytes: &[u8]) -> Vec<u64> {
     reference()
         .captures_iter(bytes)
         .filter_map(|found| number(&found[1]))
@@ -146,25 +146,8 @@ fn joined(first: &Matrix, second: &Matrix) -> Matrix {
     ]
 }
 
-/// The dictionaries in which the names of the pictures of a page are looked up: the page,
-/// its resources, and those of the pages above it.
-fn resources<'a>(parts: &Parts<'a>, page: &'a [u8]) -> Vec<&'a [u8]> {
-    let mut texts = Vec::new();
-    let mut current = Some(page);
-    for _ in 0..6 {
-        let Some(bytes) = current else { break };
-        texts.push(bytes);
-        if let Some(resources) = value_of(parts, bytes, b"/Resources") {
-            texts.push(resources);
-            texts.extend(value_of(parts, resources, b"/XObject"));
-        }
-        current = value_of(parts, bytes, b"/Parent");
-    }
-    texts
-}
-
 /// The object that a name stands for in the resources.
-fn named(texts: &[&[u8]], name: &[u8]) -> Option<u64> {
+pub(crate) fn named(texts: &[&[u8]], name: &[u8]) -> Option<u64> {
     let name = regex::escape(&String::from_utf8_lossy(name));
     let found = Regex::new(&format!(r"(?-u){name}\s+(\d{{1,10}})\s+\d{{1,5}}\s+R\b")).ok()?;
     texts
@@ -177,7 +160,7 @@ fn is(bytes: &[u8], cell: &'static OnceLock<Regex>, text: &str) -> bool {
 }
 
 /// Goes through the drawing commands of a page or form and notes where each picture is put.
-fn pictures(
+pub(crate) fn pictures(
     parts: &Parts,
     content: &[u8],
     texts: &[&[u8]],
@@ -301,11 +284,11 @@ fn pictures(
     }
 }
 
-fn area(of: &Box4) -> f64 {
+pub(crate) fn area(of: &Box4) -> f64 {
     ((of.2 - of.0) * (of.3 - of.1)).max(0.0)
 }
 
-fn shared(first: &Box4, second: &Box4) -> f64 {
+pub(crate) fn shared(first: &Box4, second: &Box4) -> f64 {
     let width = first.2.min(second.2) - first.0.max(second.0);
     let height = first.3.min(second.3) - first.1.max(second.1);
     match width > 0.0 && height > 0.0 {
@@ -315,7 +298,7 @@ fn shared(first: &Box4, second: &Box4) -> f64 {
 }
 
 /// The commands that draw a page, from the streams that its `/Contents` names.
-fn content_of(parts: &Parts, bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn content_of(parts: &Parts, bytes: &[u8]) -> Vec<u8> {
     let mut content = Vec::new();
     if let Some(at) = value_at(bytes, b"/Contents") {
         let rest = &bytes[at..];
@@ -573,93 +556,36 @@ pub fn drawn_codes(parts: &Parts) -> Vec<(u64, String)> {
 }
 
 /// The links of a file that lie over a picture or over much of their page.
-pub fn click_targets(parts: &Parts) -> Vec<ClickTarget> {
-    static PAGE: OnceLock<Regex> = OnceLock::new();
+/// The links of a page: its annotations with a place and an address.
+pub(crate) fn page_links(parts: &Parts, page: &[u8]) -> Vec<(Box4, String)> {
     static LINK: OnceLock<Regex> = OnceLock::new();
-    let mut targets: Vec<ClickTarget> = Vec::new();
-    let pages = parts
-        .dictionaries
+    let Some(listed) = value_of(parts, page, b"/Annots") else {
+        return Vec::new();
+    };
+    let mut annotations: Vec<&[u8]> = references(listed)
         .iter()
-        .filter(|(_, bytes)| is(bytes, &PAGE, r"(?-u)/Type\s*/Page\b"))
-        .take(MOST_PAGES);
-    for (&page, &bytes) in pages {
-        // The links of the page: its annotations with a place and an address
-        let Some(listed) = value_of(parts, bytes, b"/Annots") else {
+        .filter_map(|number| parts.dictionaries.get(number).copied())
+        .collect();
+    if annotations.is_empty() {
+        annotations.push(listed);
+    }
+    let mut links: Vec<(Box4, String)> = Vec::new();
+    for annotation in annotations {
+        if !is(annotation, &LINK, r"(?-u)/Subtype\s*/Link\b") {
+            continue;
+        }
+        let Some(place) = box_of(annotation, b"/Rect") else {
             continue;
         };
-        let mut annotations: Vec<&[u8]> = references(listed)
-            .iter()
-            .filter_map(|number| parts.dictionaries.get(number).copied())
-            .collect();
-        if annotations.is_empty() {
-            annotations.push(listed);
-        }
-        let mut links: Vec<(Box4, String)> = Vec::new();
-        for annotation in annotations {
-            if !is(annotation, &LINK, r"(?-u)/Subtype\s*/Link\b") {
-                continue;
-            }
-            let Some(place) = box_of(annotation, b"/Rect") else {
-                continue;
-            };
-            let address = crate::objects::string_of(annotation, b"/URI").or_else(|| {
-                let action = value_of(parts, annotation, b"/A")?;
-                crate::objects::string_of(action, b"/URI")
-            });
-            if let Some(address) = address.filter(|address| !address.trim().is_empty()) {
-                links.push((place, address.trim().to_string()));
-            }
-        }
-        if links.is_empty() {
-            continue;
-        }
-
-        // The pictures of the page, from the commands that draw it
-        let texts = resources(parts, bytes);
-        let content = content_of(parts, bytes);
-        let mut drawn = Vec::new();
-        pictures(
-            parts,
-            &content[..content.len().min(LARGEST_CONTENT)],
-            &texts,
-            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            0,
-            &mut drawn,
-        );
-        let sheet = texts
-            .iter()
-            .find_map(|text| box_of(text, b"/MediaBox"))
-            .unwrap_or((0.0, 0.0, 612.0, 792.0));
-
-        for (place, url) in links {
-            let size = area(&place);
-            if size < 100.0 {
-                continue;
-            }
-            let over = drawn.iter().find(|picture| {
-                let smaller = size.min(area(picture));
-                smaller > 0.0 && shared(&place, picture) >= smaller * 0.5 && area(picture) >= 400.0
-            });
-            let why = match over {
-                Some(picture) => format!(
-                    "over a picture of {:.0} by {:.0} points",
-                    picture.2 - picture.0,
-                    picture.3 - picture.1
-                ),
-                None if area(&sheet) > 0.0 && shared(&place, &sheet) >= area(&sheet) * 0.3 => {
-                    format!(
-                        "covers {:.0}% of the page",
-                        shared(&place, &sheet) / area(&sheet) * 100.0
-                    )
-                }
-                None => continue,
-            };
-            if !targets.iter().any(|known| known.url == url) && targets.len() < MOST_REPORTED {
-                targets.push(ClickTarget { page, url, why });
-            }
+        let address = crate::objects::string_of(annotation, b"/URI").or_else(|| {
+            let action = value_of(parts, annotation, b"/A")?;
+            crate::objects::string_of(action, b"/URI")
+        });
+        if let Some(address) = address.filter(|address| !address.trim().is_empty()) {
+            links.push((place, address.trim().to_string()));
         }
     }
-    targets
+    links
 }
 
 #[cfg(test)]

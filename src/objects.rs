@@ -923,6 +923,8 @@ pub struct Findings {
     pub properties: BTreeMap<String, String>,
     /// The links that lie over a picture or over much of their page.
     pub click_targets: Vec<crate::links::ClickTarget>,
+    /// What the pages show and where the links go.
+    pub layout: crate::lure::Layout,
     /// What the QR codes in the pictures of the file say, with the number of the object
     /// of each picture.
     pub qr_codes: Vec<(i64, String)>,
@@ -2017,7 +2019,7 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
             }
         }
 
-        findings.click_targets = crate::links::click_targets(&crate::links::Parts {
+        (findings.layout, findings.click_targets) = crate::lure::layout(&crate::links::Parts {
             dictionaries: &dictionaries,
             stream: &stream_of,
         });

@@ -97,7 +97,8 @@ flowchart LR
 | Object streams | Decoded (Flate, LZW, ASCII85, ASCIIHex, run-length, also in a chain, with rows that are written as differences put back) and searched |
 | URIs | Objects with a `/URI` key, also inside object streams, and addresses that are written in hex digits. URLs are checked for an IP address as host, user details that look like a host or hold a password, punycode, a suspicious ending, three or more subdomains, a very long host, long tokens and lure words. The first four add 2 each, once, however many addresses have them. The others add 1 for every address that has one if the file has 20 addresses or fewer, and 1 together if it has more: a page with dozens of addresses has long tokens and words like `login` among them by chance. The most that URLs add is 6 |
 | JavaScript | What stands under `/JS`, as a string or in a stream that is decoded. It is reported with its source and searched. The file is read here as a reader reads it, see below |
-| Links to click | The place of every link on its page is compared with the places of the pictures on that page |
+| Links to click | The place of every link on its page is compared with the places of the pictures on that page. The link to click covers half of a picture or more, or a twentieth of its page |
+| Pages, links and text | How many pages the file has, which hosts its links lead to, how large the largest link is, how many links lead to other PDF files, and the text of the first two pages. This tells a lure from a document, see below |
 | Actions | `/S /JavaScript`, `/Launch`, `/SubmitForm`, `/GoToR` and others, and action dictionaries that are unusual |
 | Structure | Data after the last `%%EOF` marker, `startxref` values outside the file, and a file with neither a cross-reference table nor a cross-reference stream. The number of `%%EOF` markers is in the report and adds nothing to the score: a file that was saved again after a change has several |
 | Encryption | The security handler, version, revision, key length and permissions that the file states. A file that opens without a password, or with one that was given, is decrypted and read |
@@ -107,7 +108,7 @@ flowchart LR
 Some things are in the report and add nothing to the score, because ordinary files have them more often than harmful ones. They were measured on 2,500 malicious PDFs and 10,705 ordinary ones of two public sets (CIC-Trap4Phish 2025 and Govdocs1):
 
 - **Several `%%EOF` markers**: 78% of the ordinary files, 2% of the malicious ones
-- **Links**: 73% of the ordinary files, 14% of the malicious ones. What a link leads to, and whether it lies over a picture, is scored
+- **Links**: 73% of the ordinary files, 14% of the malicious ones. What a link leads to, and whether it covers a picture or much of a page, is scored
 - **High entropy**: a file with compressed pictures has it
 - **An action on open** has a weight of 1 and not of 4 if the file has no script, no program to start, no embedded file, no form of the XFA kind and no hidden name: such an action can only show a place in the file or follow a link
 
@@ -140,9 +141,38 @@ A PDF with a form in the XFA format keeps the scripts of the form in XML, in the
 
 A script may hold no code of its own and take it from an annotation (`getAnnots`, `syncAnnotScan`) or from the properties of the file (`this.info.Title`), where it is not found by looking at the scripts. If a script that runs text (`eval`, `unescape`, `fromCharCode`, `new Function`) names one of these, the text of the annotations (`/Subj`, `/Contents`) or of the property is taken out and searched like a script. The indicator is `pdf_script_takes_text`, with a weight of 5.
 
-#### The link the reader is meant to click
+#### A PDF that is a lure
 
-A PDF that is sent as a lure shows a picture, such as a button, a blurred document or a CAPTCHA, and puts a link over it. The same file may hold many more links in small print. A link that lies over a picture, or that covers 30% or more of its page, is reported in `click_targets` with its address, the page and the reason, and adds 2 to the score. The pictures are placed by reading the drawing commands of the page, also inside the forms that it draws.
+Most PDFs that are sent or put on the web to do harm today have no script and no program in them. They show a picture, such as a button, a blurred document or a CAPTCHA, or a short letter about an account, and they have a link. All they are for is that the reader follows the link (Stivala et al., 2023). The checks for scripts and exploits find nothing in such a file. What marks it is on its pages, and that is read: the number of pages, the hosts of the links, the place and size of each link, the pictures, and the text.
+
+The text of the first two pages is read from the commands that draw them, with the tables of the fonts (`/ToUnicode`), also inside the forms that a page draws. It is in the report under `layout`.
+
+**A file of one or two pages that has links is examined for four signs.**
+
+| Sign | What it is |
+|---|---|
+| A link covers a picture, or much of its page | A link covers half or more of a picture, or a twentieth or more of its page. A link on a line of text covers less than a hundredth of the page |
+| The text asks the reader to act | A phrase such as "click here", "view document", "verify your" or "shared with you", in English and in a few forms of other languages. Words that are broken up with blanks or with characters without a width are put together first. Counted if the links go to three hosts or fewer |
+| The file is little more than its link | The first pages show fewer than 600 characters of text, and the links go to one or two hosts |
+| The link goes through a way station | A link shortener (`bit.ly`, `ow.ly` and others) or a service on which anybody can put a page for nothing (`web.core.windows.net`, `pages.dev`, `weebly.com` and others) |
+
+One sign adds 2 to the score, two add 5, three add 8 and four add 11, so two signs are medium and four are high. The reason in the report names the signs: `The file is made like a lure, 3 of 4 signs: a link covers a picture; the text asks the reader to act ("view document"); ...`. A file with two signs or more gets the technique T1204.001 (Malicious Link). In a longer file a link over a picture or over much of a page is reported as before and adds 2.
+
+The measures were set on 28 PDFs that were attached to phishing messages (Hidden, n.d.), the malicious PDFs of Trap4Phish and 2,998 of its ordinary PDFs, and then checked on 6,982 ordinary PDFs that had not been looked at.
+
+| Set | Files | Two signs or more | One sign |
+|---|---|---|---|
+| PDFs attached to phishing messages | 28 | 16 (57%) | 5 |
+| Trap4Phish, malicious | 6,578 | 86 | 23 |
+| Trap4Phish, ordinary, used to set the measures | 2,998 | 0 | 15 |
+| Trap4Phish, ordinary, not looked at before | 6,982 | 1 | 31 |
+| Govdocs1 | 726 | 0 | 1 |
+
+Of the 28 attached PDFs none scored above low before, and 17 are medium now. Five of the 28 have no link at all. Of the malicious PDFs of Trap4Phish 96% were high before, for their scripts and exploits. Of the 181 that were low or informational, 85 are medium or high now. The one ordinary file with two signs is a page of 599 characters with "click here" and one link.
+
+The links to click are found with the same measures. Before, a link that lay anywhere over a picture was one, which made a link of every address on a scanned page: 453 of the 10,706 ordinary PDFs had such a link, and 26 have one now. The 16 of the 28 attached PDFs that had one still have it.
+
+**A file that is made to be found by search engines.** Stivala et al. (2023) found that most clickbait PDFs are not sent by mail. They are put on web sites in great numbers and found through search engines. Such a file shows a bait with a link on its first page, and has 13 to 30 links to other PDF files of its kind on other hosts, which lifts all of them in the results of a search (Stivala et al., 2024). A file whose first page has a link over a picture or over much of the page, and that has 10 or more links to PDF files on 5 or more hosts, adds 5. No file of this kind was at hand: the raw files of the two studies are not public. The check is made from what the papers describe and tried on files that were made for the tests, and one ordinary report of 10,706 has it by chance.
 
 #### Encrypted PDFs
 
@@ -623,6 +653,7 @@ Where this differs from YARA: `filesize` is the size of what the rule is matched
 
 - An encrypted PDF that needs a password that was not given is not decrypted. Its names and structure are examined as they are, the report says that it is encrypted, and what is inside its strings and streams stays unseen. PDFs that are encrypted with a certificate are not decrypted
 - Of the streams of a PDF, the object streams, the streams with JavaScript, the embedded files and the drawing commands of pages are decoded. Other streams are not searched
+- What a picture shows is not read. A lure whose words are all in its picture, with more than one or two pages and links to several hosts, has no sign that is counted. A flyer or an invoice of one page with a picture and one link has the signs of a lure: two signs are medium and no verdict. The lists of link shorteners and of free hosting services are short and grow old. The text of a page is read with the tables of its fonts, and a font without a table whose codes are not the characters they show gives no text
 - Only links with an address (`/URI`) are compared with pictures. A picture that is drawn in pieces, or a page that is one picture with text drawn as lines, may not be told from an ordinary page
 - Packed text is unpacked only in the forms listed above. Text that is encrypted with a longer key, or built by code that has to run and is not one of the forms that are followed (a loop in VBA or JavaScript, for example, or a PowerShell text that is protected with a key as a `SecureString`), stays unseen. Scripts are not run, and shellcode is run only in the machine that is described under Shellcode
 - A decoded stream may have at most 16 MB, and all object streams of a file together 64 MB. A script stream that unpacks to more is read with its long runs of one byte cut short, up to 1 GB of unpacked data, and only if its last filter is Flate. What was not read is listed in the report under `analysis_notes`
@@ -721,7 +752,8 @@ For a PDF, what was found is in `features`, and what was found in its JavaScript
 | `urls`, `domains`, `url_risks` | URLs found, and what is unusual about them |
 | `action_types`, `action_dictionary_anomalies` | Actions and what is unusual about them |
 | `suspicious_filter_chains`, `raw_structure`, `exploit_signals` | Exploit-related checks |
-| `click_targets` | The links that lie over a picture or over much of a page: `page`, `url` and `why` |
+| `click_targets` | The links that cover a picture or much of a page: `page`, `url` and `why` |
+| `layout` | What the pages show and where the links go: `pages`, `links`, `link_hosts`, `largest_link` (share of its page) with `largest_link_url`, `link_over_picture`, `pictures_on_first_page`, `bait_on_first_page`, `pdf_links`, `pdf_link_hosts`, `text_length`, `text` (the first 600 characters) and `asks` (what the text asks the reader to do) |
 | `properties` | What the file says about itself in its `/Info` dictionary: `author`, `application`, `producer`, `title`, `subject`, `created`, `modified` |
 | `encryption` | What the file states about its encryption, whether it was `opened` and with which `password`, or `null` |
 | `analysis_notes` | What could not be read, and why |
@@ -768,6 +800,7 @@ The techniques of this program were taken from the books and papers below, and f
 | Reading a message in every way a mail program reads it | Zhang et al. (2024) |
 | Reading a ZIP file from its directory and from its entries, and a document whose start is damaged | ANY.RUN (2024); Jana and Shmatikov (2012); You et al. (2025) |
 | Reading a file as every kind of file that it is | Jana and Shmatikov (2012); Koch et al. (2022) |
+| The signs of a PDF that is a lure, and of one that is made to be found by search engines | Stivala et al. (2023, 2024) |
 | Reading a PDF as a reader reads it, and testing the program with files that a reader and a scanner read in different ways | Carmony et al. (2016); Ehteshamifar et al. (2019); Jana and Shmatikov (2012) |
 | Following Excel 4.0 macros from their start | Ruaro et al. (2022); Yang et al. (2025) |
 | Loops, bytes and layers in PowerShell | Chai et al. (2022); Xiong et al. (2022) |
@@ -818,6 +851,10 @@ Ruaro, N., Pagani, F., Ortolani, S., Kruegel, C., & Vigna, G. (2022). SYMBEXCEL:
 Saha, A., Blasco, J., & Lindorfer, M. (2024). Exploring the malicious document threat landscape: Towards a systematic approach to detection and analysis. In *2024 IEEE European Symposium on Security and Privacy Workshops (EuroS&PW)* (pp. 533–544). IEEE. https://doi.org/10.1109/EuroSPW61312.2024.00065
 
 Saxe, J., & Sanders, H. (2018). *Malware data science: Attack detection and attribution*. No Starch Press.
+
+Stivala, G., Abdelnabi, S., Mengascini, A., Graziano, M., Fritz, M., & Pellegrino, G. (2023). From attachments to SEO: Click here to learn more about clickbait PDFs! In *Proceedings of the Annual Computer Security Applications Conference (ACSAC '23)*. Association for Computing Machinery. https://arxiv.org/abs/2308.01273
+
+Stivala, G., De Stefano, G., Mengascini, A., Graziano, M., & Pellegrino, G. (2024). Uncovering the role of support infrastructure in clickbait PDF campaigns. In *2024 IEEE European Symposium on Security and Privacy (EuroS&P)*. IEEE. https://arxiv.org/abs/2408.06133
 
 Tiepolo, G., & Sorensen, D. (2026). *Advanced cyber threat intelligence and hunting: Detect APTs and zero-day attacks using CTI, behavioral analytics, and AI techniques*. Packt Publishing.
 
