@@ -25,10 +25,13 @@ enum Class {
     Space,
     Regular,
     Delimiter,
+    /// A text string, written `(...)` or `<...>`, as one token.
+    Text,
 }
 
-/// A piece of the file: a run of white space, a run of regular characters, or a delimiter. A
-/// name with its slash and a comment up to its line end are each one delimiter token.
+/// A piece of the file: a run of white space, a run of regular characters, a text string or a
+/// delimiter. A name with its slash and a comment up to its line end are each one delimiter
+/// token.
 #[derive(Debug, Clone, Copy)]
 struct Token {
     class: Class,
@@ -98,11 +101,57 @@ fn class_of(byte: u8) -> Class {
     }
 }
 
+/// The most bytes of one text string that is read as one token.
+const LONGEST_TEXT: usize = 8 << 20;
+/// After this many opening brackets without their closing one, a bracket is a delimiter and
+/// nothing more. Each such bracket costs a search to the end of the data.
+const MOST_UNCLOSED: usize = 32;
+
+/// Where the text string ends that starts with the `(` at `start`: after the bracket that
+/// closes it. Brackets inside it that are in pairs belong to it, and so does any character
+/// after a backslash.
+fn literal_end(data: &[u8], start: usize) -> Option<usize> {
+    let most = start.saturating_add(LONGEST_TEXT).min(data.len());
+    let mut depth = 0usize;
+    let mut at = start;
+    while at < most {
+        match data[at] {
+            b'\\' => at += 1,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(at + 1);
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Where the text string ends that starts with the `<` at `start` and is written in hex
+/// digits: after its `>`.
+fn hex_end(data: &[u8], start: usize) -> Option<usize> {
+    let most = start.saturating_add(LONGEST_TEXT).min(data.len());
+    let close = data[start + 1..most]
+        .iter()
+        .position(|byte| !(byte.is_ascii_hexdigit() || class_of(*byte) == Class::Space))?;
+    (data[start + 1 + close] == b'>').then_some(start + close + 2)
+}
+
+fn is_comment(token: &Token, data: &[u8]) -> bool {
+    token.class == Class::Delimiter && data[token.start] == b'%'
+}
+
 /// Cuts bytes into tokens.
 struct Tokens<'a> {
     data: &'a [u8],
     at: usize,
     given_back: Vec<Token>,
+    /// How many opening brackets had no closing one.
+    unclosed: usize,
 }
 
 impl<'a> Tokens<'a> {
@@ -111,6 +160,7 @@ impl<'a> Tokens<'a> {
             data,
             at: 0,
             given_back: Vec::new(),
+            unclosed: 0,
         }
     }
 
@@ -125,7 +175,7 @@ impl<'a> Tokens<'a> {
         let data = self.data;
         let start = self.at;
         let first = *data.get(start)?;
-        let class = class_of(first);
+        let mut class = class_of(first);
         let mut end = start + 1;
         match class {
             Class::Space | Class::Regular => {
@@ -133,8 +183,24 @@ impl<'a> Tokens<'a> {
                     end += 1;
                 }
             }
+            Class::Text => {}
             Class::Delimiter => match first {
                 b'<' | b'>' if data.get(end) == Some(&first) => end += 1,
+                // A text string is one token: a `%` or a `/` inside it starts no comment and
+                // no name
+                b'(' if self.unclosed < MOST_UNCLOSED => match literal_end(data, start) {
+                    Some(close) => {
+                        end = close;
+                        class = Class::Text;
+                    }
+                    None => self.unclosed += 1,
+                },
+                b'<' => {
+                    if let Some(close) = hex_end(data, start) {
+                        end = close;
+                        class = Class::Text;
+                    }
+                }
                 b'%' => {
                     // A comment runs to the end of its line, and takes the line end with it
                     while end < data.len() && !matches!(data[end - 1], b'\n' | b'\r') {
@@ -151,10 +217,11 @@ impl<'a> Tokens<'a> {
         Some(Token { class, start, end })
     }
 
+    /// The next token that is neither white space nor a comment.
     fn next_significant(&mut self) -> Option<Token> {
         loop {
             let token = self.next()?;
-            if token.class != Class::Space {
+            if token.class != Class::Space && !is_comment(&token, self.data) {
                 return Some(token);
             }
         }
@@ -183,12 +250,15 @@ impl<'a> Tokens<'a> {
     }
 }
 
-/// The stream of an object: where its data is in the file, and the filters it names.
+/// The stream of an object: where its data is in the file, the filters it names, and what it
+/// tells them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Stream {
     pub start: usize,
     pub end: usize,
     pub filters: Vec<String>,
+    /// What `/DecodeParms` tells each filter. May be shorter than `filters`.
+    pub parms: Vec<filters::Parms>,
 }
 
 /// One indirect object.
@@ -220,11 +290,11 @@ pub struct Document {
     pub trailer_references: Vec<(u64, u64)>,
 }
 
-/// The tokens that are not white space.
-fn significant(content: &[Token]) -> Vec<Token> {
+/// The tokens that are neither white space nor a comment.
+fn significant(data: &[u8], content: &[Token]) -> Vec<Token> {
     content
         .iter()
-        .filter(|token| token.class != Class::Space)
+        .filter(|token| token.class != Class::Space && !is_comment(token, data))
         .copied()
         .collect()
 }
@@ -301,7 +371,99 @@ fn find(data: &[u8], from: usize, to: usize, what: &[u8]) -> Option<usize> {
         .map(|at| from + at)
 }
 
-/// Makes the object from the tokens between `obj` and `endobj`.
+/// Where the data of a stream is, and where the file goes on after it.
+struct Extent {
+    start: usize,
+    end: usize,
+    after: usize,
+}
+
+/// Finds the data of the stream whose word `stream` ends at `keyword_end`. `length` is what
+/// the dictionary gives as `/Length`, if it is a number. Where that length leads to the word
+/// `endstream` it is used, and the data may then hold the word itself. Where it does not, as
+/// in many files that were made to mislead, the word is searched for, as readers do.
+fn stream_extent(data: &[u8], keyword_end: usize, length: Option<usize>) -> Extent {
+    // The data starts after the line end that follows the word stream. Spaces before that
+    // line end are passed over
+    let mut start = keyword_end;
+    let spaces = data[start..]
+        .iter()
+        .take_while(|&&byte| matches!(byte, b' ' | b'\t' | 0 | 12))
+        .count();
+    if matches!(data.get(start + spaces), Some(b'\n' | b'\r')) {
+        start += spaces;
+    }
+    if data[start..].starts_with(b"\r\n") {
+        start += 2;
+    } else if matches!(data.get(start), Some(b'\n' | b'\r')) {
+        start += 1;
+    }
+
+    let word_after = |at: usize| {
+        let space = data
+            .get(at..)?
+            .iter()
+            .take_while(|&&byte| class_of(byte) == Class::Space)
+            .count();
+        data[at + space..]
+            .starts_with(b"endstream")
+            .then_some(at + space + b"endstream".len())
+    };
+    if let Some(end) = length.and_then(|length| start.checked_add(length)) {
+        if let Some(after) = word_after(end) {
+            return Extent { start, end, after };
+        }
+    }
+    // The first `endstream` that `endobj` follows, or the first of all
+    let mut first = None;
+    let mut from = start;
+    let mut chosen = None;
+    for _ in 0..16 {
+        let Some(at) = find(data, from, data.len(), b"endstream") else {
+            break;
+        };
+        first.get_or_insert(at);
+        let after = at + b"endstream".len();
+        let space = data[after..]
+            .iter()
+            .take_while(|&&byte| class_of(byte) == Class::Space)
+            .count();
+        if data[after + space..].starts_with(b"endobj") {
+            chosen = Some(at);
+            break;
+        }
+        from = after;
+    }
+    match chosen.or(first) {
+        Some(at) => {
+            // A line end before the word endstream is not part of the data
+            let mut end = at;
+            if end > start && data[end - 1] == b'\n' {
+                end -= 1;
+            }
+            if end > start && data[end - 1] == b'\r' {
+                end -= 1;
+            }
+            Extent {
+                start,
+                end,
+                after: at + b"endstream".len(),
+            }
+        }
+        // No `endstream` at all: the data goes to the end of the object, or of the file
+        None => {
+            let end = find(data, start, data.len(), b"endobj").unwrap_or(data.len());
+            Extent {
+                start,
+                end,
+                after: end,
+            }
+        }
+    }
+}
+
+/// Makes the object from the tokens between `obj` and `endobj`. `stream` is where the word
+/// `stream` is among the tokens and where the data of the stream is.
 fn object(
     data: &[u8],
     number: u64,
@@ -309,13 +471,11 @@ fn object(
     start: usize,
     end: usize,
     content: &[Token],
+    stream: Option<(usize, usize, usize)>,
 ) -> Object {
-    let stream_at = content
-        .iter()
-        .position(|token| token.is(Class::Regular, data, b"stream"));
-    let tokens = significant(content);
+    let tokens = significant(data, content);
     // What comes before the stream is the dictionary of the object
-    let before_stream = stream_at.map_or(tokens.len(), |at| {
+    let before_stream = stream.map_or(tokens.len(), |(at, _, _)| {
         let offset = content[at].start;
         tokens
             .iter()
@@ -335,43 +495,12 @@ fn object(
         _ => None,
     };
 
-    let stream = stream_at.map(|at| {
-        let mut filters = Vec::new();
-        if let Some(value) = value_of(data, dictionary, "/Filter") {
-            if let Some(name) = dictionary[value].name(data) {
-                filters.push(name);
-            } else if dictionary[value].is(Class::Delimiter, data, b"[") {
-                filters.extend(
-                    dictionary[value + 1..]
-                        .iter()
-                        .map_while(|token| token.name(data)),
-                );
-            }
-        }
-        // The data starts after the line end that follows the word stream
-        let mut data_start = content[at].end;
-        if data[data_start..].starts_with(b"\r\n") {
-            data_start += 2;
-        } else if matches!(data.get(data_start), Some(b'\n' | b'\r')) {
-            data_start += 1;
-        }
-        let content_end = content
-            .last()
-            .map_or(data_start, |token| token.end)
-            .max(data_start);
-        let mut data_end = find(data, data_start, content_end, b"endstream").unwrap_or(content_end);
-        // A line end before the word endstream is not part of the data
-        if data_end > data_start && data[data_end - 1] == b'\n' {
-            data_end -= 1;
-        }
-        if data_end > data_start && data[data_end - 1] == b'\r' {
-            data_end -= 1;
-        }
-        Stream {
-            start: data_start,
-            end: data_end,
-            filters,
-        }
+    // The filters are read when all objects are known: a file may give them in another object
+    let stream = stream.map(|(_, data_start, data_end)| Stream {
+        start: data_start,
+        end: data_end.max(data_start),
+        filters: Vec::new(),
+        parms: Vec::new(),
     });
 
     Object {
@@ -384,6 +513,171 @@ fn object(
         stream,
         uris: uri_keys(data, dictionary),
         held,
+    }
+}
+
+/// The value of an object that is written in the file as `N G obj value endobj`: the bytes
+/// of the value, without what is around it.
+fn value_bytes(bytes: &[u8]) -> &[u8] {
+    let tokens = tokens_of(bytes);
+    let starts_as_object = tokens.len() >= 3
+        && tokens[0].is_numeric(bytes)
+        && tokens[1].is_numeric(bytes)
+        && tokens[2].is(Class::Regular, bytes, b"obj");
+    let from = match starts_as_object {
+        true => tokens[2].end,
+        false => 0,
+    };
+    let to = match tokens.last() {
+        Some(last) if last.is(Class::Regular, bytes, b"endobj") => last.start,
+        _ => bytes.len(),
+    };
+    &bytes[from..to.max(from)]
+}
+
+/// The number of the object that the tokens refer to at `at` with `N G R`.
+fn reference_at(bytes: &[u8], tokens: &[Token], at: usize) -> Option<u64> {
+    let refers =
+        tokens.get(at + 2)?.is(Class::Regular, bytes, b"R") && tokens[at + 1].is_numeric(bytes);
+    refers.then(|| tokens[at].number(bytes)).flatten()
+}
+
+/// The names of the filters under `/Filter`, and what `/DecodeParms` tells each of them.
+/// Both may be a value, a list or a reference to another object, and a list may refer to
+/// other objects as well. `direct` gives the value of an object by its number.
+fn filters_of<'a>(
+    bytes: &[u8],
+    direct: &dyn Fn(u64) -> Option<&'a [u8]>,
+) -> (Vec<String>, Vec<filters::Parms>) {
+    let tokens = tokens_of(bytes);
+    let mut names = Vec::new();
+    if let Some(at) = value_of(bytes, &tokens, "/Filter") {
+        filter_names(bytes, &tokens, at, direct, 0, &mut names);
+    }
+    let mut told = Vec::new();
+    let at = value_of(bytes, &tokens, "/DecodeParms").or_else(|| value_of(bytes, &tokens, "/DP"));
+    if let Some(at) = at {
+        filter_parms(bytes, &tokens, at, direct, 0, &mut told);
+    }
+    (names, told)
+}
+
+fn filter_names<'a>(
+    bytes: &[u8],
+    tokens: &[Token],
+    at: usize,
+    direct: &dyn Fn(u64) -> Option<&'a [u8]>,
+    depth: usize,
+    names: &mut Vec<String>,
+) {
+    let Some(token) = tokens.get(at) else {
+        return;
+    };
+    let follow = |number: u64, names: &mut Vec<String>| {
+        if let (Some(other), true) = (direct(number), depth < 4) {
+            filter_names(other, &tokens_of(other), 0, direct, depth + 1, names);
+        }
+    };
+    if let Some(name) = token.name(bytes) {
+        names.push(name);
+    } else if let Some(number) = reference_at(bytes, tokens, at) {
+        follow(number, names);
+    } else if token.is(Class::Delimiter, bytes, b"[") {
+        let mut at = at + 1;
+        while let Some(token) = tokens.get(at) {
+            if let Some(name) = token.name(bytes) {
+                names.push(name);
+                at += 1;
+            } else if let Some(number) = reference_at(bytes, tokens, at) {
+                follow(number, names);
+                at += 3;
+            } else {
+                break;
+            }
+            if names.len() > 16 {
+                break;
+            }
+        }
+    }
+}
+
+/// What the dictionary that starts at `at` tells a filter.
+fn parms_at(bytes: &[u8], tokens: &[Token], at: usize) -> (filters::Parms, usize) {
+    let mut told = filters::Parms::default();
+    let mut depth = 0i64;
+    let mut end = at;
+    for (offset, token) in tokens[at..].iter().enumerate() {
+        end = at + offset + 1;
+        if token.is(Class::Delimiter, bytes, b"<<") {
+            depth += 1;
+        } else if token.is(Class::Delimiter, bytes, b">>") {
+            depth -= 1;
+            if depth <= 0 {
+                break;
+            }
+        } else if depth == 1 {
+            let value = tokens
+                .get(at + offset + 1)
+                .and_then(|next| next.number(bytes))
+                .map(|value| value as u32);
+            match (token.name(bytes).as_deref(), value) {
+                (Some("/Predictor"), Some(value)) => told.predictor = value,
+                (Some("/Columns"), Some(value)) => told.columns = value,
+                (Some("/Colors"), Some(value)) => told.colors = value,
+                (Some("/BitsPerComponent"), Some(value)) => told.bits = value,
+                (Some("/EarlyChange"), Some(value)) => told.early_change = Some(value),
+                _ => {}
+            }
+        }
+    }
+    (told, end)
+}
+
+fn filter_parms<'a>(
+    bytes: &[u8],
+    tokens: &[Token],
+    at: usize,
+    direct: &dyn Fn(u64) -> Option<&'a [u8]>,
+    depth: usize,
+    told: &mut Vec<filters::Parms>,
+) {
+    let Some(token) = tokens.get(at) else {
+        return;
+    };
+    let follow = |number: u64, told: &mut Vec<filters::Parms>| {
+        let before = told.len();
+        if let (Some(other), true) = (direct(number), depth < 4) {
+            filter_parms(other, &tokens_of(other), 0, direct, depth + 1, told);
+        }
+        // What could not be read still takes its place in the list
+        if told.len() == before {
+            told.push(filters::Parms::default());
+        }
+    };
+    if token.is(Class::Delimiter, bytes, b"<<") {
+        told.push(parms_at(bytes, tokens, at).0);
+    } else if let Some(number) = reference_at(bytes, tokens, at) {
+        follow(number, told);
+    } else if token.is(Class::Delimiter, bytes, b"[") {
+        let mut at = at + 1;
+        while let Some(token) = tokens.get(at) {
+            if token.is(Class::Delimiter, bytes, b"<<") {
+                let (one, end) = parms_at(bytes, tokens, at);
+                told.push(one);
+                at = end;
+            } else if token.is(Class::Regular, bytes, b"null") {
+                told.push(filters::Parms::default());
+                at += 1;
+            } else if let Some(number) = reference_at(bytes, tokens, at) {
+                follow(number, told);
+                at += 3;
+            } else {
+                break;
+            }
+            if told.len() > 16 {
+                break;
+            }
+        }
     }
 }
 
@@ -401,6 +695,8 @@ pub fn read(data: &[u8]) -> Document {
     let mut inside = Inside::Nothing;
     let mut content: Vec<Token> = Vec::new();
     let (mut number, mut generation, mut start) = (0, 0, 0);
+    // Where the word `stream` is among the tokens of the object, and where its data is
+    let mut stream: Option<(usize, usize, usize)> = None;
 
     while let Some(token) = tokens.next_joined(inside == Inside::Object) {
         if token.class != Class::Regular {
@@ -412,18 +708,83 @@ pub fn read(data: &[u8]) -> Document {
         let word = token.text(data);
         match inside {
             Inside::Object if word == b"endobj" => {
-                document
-                    .objects
-                    .push(object(data, number, generation, start, token.end, &content));
+                document.objects.push(object(
+                    data,
+                    number,
+                    generation,
+                    start,
+                    token.end,
+                    &content,
+                    stream.take(),
+                ));
                 inside = Inside::Nothing;
                 content.clear();
+            }
+            // The data of a stream is passed over: it is no part of the structure, and it
+            // may hold any word, also `endobj`
+            Inside::Object
+                if word == b"stream"
+                    && stream.is_none()
+                    && significant(data, &content)
+                        .last()
+                        .is_some_and(|last| last.is(Class::Delimiter, data, b">>")) =>
+            {
+                let dictionary = significant(data, &content);
+                let length = value_of(data, &dictionary, "/Length")
+                    .filter(|&at| reference_at(data, &dictionary, at).is_none())
+                    .and_then(|at| dictionary[at].number(data))
+                    .map(|length| length as usize);
+                let extent = stream_extent(data, token.end, length);
+                stream = Some((content.len(), extent.start, extent.end));
+                content.push(token);
+                tokens.at = extent.after.max(token.end);
+            }
+            // A new object starts although the last one was not ended. Readers that find the
+            // objects by themselves take both
+            Inside::Object if token.is_numeric(data) => {
+                let second = tokens.next_significant();
+                let third = match &second {
+                    Some(second) if second.is_numeric(data) => tokens.next_significant(),
+                    _ => None,
+                };
+                let starts = third
+                    .as_ref()
+                    .is_some_and(|third| third.is(Class::Regular, data, b"obj"));
+                match (
+                    starts,
+                    token.number(data),
+                    second.and_then(|s| s.number(data)),
+                ) {
+                    (true, Some(first), Some(next)) => {
+                        document.objects.push(object(
+                            data,
+                            number,
+                            generation,
+                            start,
+                            token.start,
+                            &content,
+                            stream.take(),
+                        ));
+                        content.clear();
+                        (number, generation, start) = (first, next, token.start);
+                    }
+                    _ => {
+                        if let Some(third) = third {
+                            tokens.give_back(third);
+                        }
+                        if let Some(second) = second {
+                            tokens.give_back(second);
+                        }
+                        content.push(token);
+                    }
+                }
             }
             Inside::Trailer if word == b"startxref" || word == b"xref" => {
                 let end = content.last().map_or(start, |last| last.end);
                 document.trailers.push((start, end));
                 document
                     .trailer_references
-                    .extend(references(data, &significant(&content)));
+                    .extend(references(data, &significant(data, &content)));
                 tokens.give_back(token);
                 inside = Inside::Nothing;
                 content.clear();
@@ -469,7 +830,68 @@ pub fn read(data: &[u8]) -> Document {
             Inside::Nothing => {}
         }
     }
+    // The file ends inside an object: the object is taken as far as it goes
+    if inside == Inside::Object {
+        document.objects.push(object(
+            data,
+            number,
+            generation,
+            start,
+            data.len(),
+            &content,
+            stream.take(),
+        ));
+    }
+    resolve_streams(data, &mut document);
     document
+}
+
+/// Reads the filters of every stream, now that all objects are known, and takes the length
+/// of a stream from another object where the dictionary refers to one.
+fn resolve_streams(data: &[u8], document: &mut Document) {
+    // The value of every object without a stream, by its number. The last one counts
+    let values: BTreeMap<u64, (usize, usize)> = document
+        .objects
+        .iter()
+        .filter(|object| object.stream.is_none())
+        .map(|object| (object.number, (object.start, object.end)))
+        .collect();
+    let direct = |number: u64| {
+        values
+            .get(&number)
+            .map(|&(start, end)| value_bytes(&data[start..end]))
+    };
+    for object in &mut document.objects {
+        let Some(stream) = &mut object.stream else {
+            continue;
+        };
+        let whole = &data[object.start..stream.start.max(object.start)];
+        let dictionary = value_bytes(whole);
+        (stream.filters, stream.parms) = filters_of(dictionary, &direct);
+
+        // `/Length N G R`: the length is in another object
+        let tokens = tokens_of(dictionary);
+        let length = value_of(dictionary, &tokens, "/Length")
+            .and_then(|at| reference_at(dictionary, &tokens, at))
+            .and_then(direct)
+            .and_then(|value| {
+                tokens_of(value)
+                    .first()
+                    .and_then(|first| first.number(value))
+            });
+        if let Some(end) = length.and_then(|length| stream.start.checked_add(length as usize)) {
+            let follows = data.get(end..).is_some_and(|rest| {
+                let space = rest
+                    .iter()
+                    .take_while(|&&byte| class_of(byte) == Class::Space)
+                    .count();
+                rest[space..].starts_with(b"endstream")
+            });
+            if follows {
+                stream.end = end;
+            }
+        }
+    }
 }
 
 /// What the objects of a file show.
@@ -540,61 +962,6 @@ fn number_of(dictionary: &str, name: &str) -> Option<u32> {
     None
 }
 
-/// Undoes the way in which the rows of a picture are written as differences (the PNG
-/// predictors), which a Flate filter can ask for. `step` is the bytes of one point.
-fn without_differences(data: &[u8], row: usize, step: usize) -> Option<Vec<u8>> {
-    if row == 0 || step == 0 {
-        return None;
-    }
-    let mut plain: Vec<u8> = Vec::with_capacity(data.len());
-    for (number, line) in data.chunks(row + 1).enumerate() {
-        let (kind, line) = line.split_first()?;
-        let start = number * row;
-        for (at, byte) in line.iter().enumerate() {
-            let left = match at >= step {
-                true => plain[start + at - step],
-                false => 0,
-            };
-            let (up, up_left) = match number > 0 {
-                true => (
-                    plain[start - row + at],
-                    match at >= step {
-                        true => plain[start - row + at - step],
-                        false => 0,
-                    },
-                ),
-                false => (0, 0),
-            };
-            let guess = match kind {
-                0 => 0,
-                1 => left,
-                2 => up,
-                3 => ((left as u16 + up as u16) / 2) as u8,
-                4 => {
-                    let estimate = left as i16 + up as i16 - up_left as i16;
-                    let (a, b, c) = (
-                        (estimate - left as i16).abs(),
-                        (estimate - up as i16).abs(),
-                        (estimate - up_left as i16).abs(),
-                    );
-                    if a <= b && a <= c {
-                        left
-                    } else if b <= c {
-                        up
-                    } else {
-                        up_left
-                    }
-                }
-                _ => return None,
-            };
-            plain.push(byte.wrapping_add(guess));
-        }
-        // A last row that is cut short is filled up
-        plain.resize(start + row, 0);
-    }
-    Some(plain)
-}
-
 /// What the QR codes in one picture of a PDF say. `dictionary` is the dictionary of the
 /// picture and `data` its stream as it is in the file.
 fn picture_codes(dictionary: &str, data: &[u8], filters: &[String]) -> Vec<String> {
@@ -651,7 +1018,7 @@ fn picture_codes(dictionary: &str, data: &[u8], filters: &[String]) -> Vec<Strin
     };
     if number_of(dictionary, "/Predictor").is_some_and(|predictor| predictor >= 10) {
         let step = if bits == 1 { 1 } else { parts };
-        match without_differences(&points, row, step) {
+        match filters::without_differences(&points, row, step) {
             Some(plain) => points = plain,
             None => return Vec::new(),
         }
@@ -716,9 +1083,31 @@ fn script_text(bytes: &[u8]) -> String {
 }
 
 /// The scripts that the bytes of an object name under `/JS`: a text string in place, or a
-/// stream that is referred to.
-fn scripts_of(bytes: &[u8], stream: &dyn Fn(u64) -> Option<Vec<u8>>) -> Vec<String> {
+/// stream or a text string in another object that is referred to. `other` gives the script
+/// in the object with a number.
+///
+/// The key is looked for in two ways and both results are taken. Among the tokens of the
+/// object, where the key may be written with `#xx` codes and a comment may stand before its
+/// value, as a reader finds it. And among the bytes as they are, which also finds a key in
+/// an object that is damaged in a way a reader may still accept.
+fn scripts_of(bytes: &[u8], other: &dyn Fn(u64) -> Option<String>) -> Vec<String> {
     let mut found = Vec::new();
+    let tokens = tokens_of(bytes);
+    for (at, token) in tokens.iter().enumerate() {
+        if token.name(bytes).as_deref() != Some("/JS") {
+            continue;
+        }
+        match tokens.get(at + 1) {
+            Some(value) if value.class == Class::Text => {
+                found.extend(text_string_of(bytes, value.start, LARGEST_SCRIPT));
+            }
+            Some(_) => {
+                found.extend(reference_at(bytes, &tokens, at + 1).and_then(other));
+            }
+            None => {}
+        }
+    }
+
     let mut from = 0;
     while let Some(at) = find(bytes, from, bytes.len(), b"/JS") {
         from = at + 3;
@@ -733,27 +1122,19 @@ fn scripts_of(bytes: &[u8], stream: &dyn Fn(u64) -> Option<Vec<u8>>) -> Vec<Stri
                 .iter()
                 .take_while(|byte| byte.is_ascii_whitespace())
                 .count();
-        match bytes.get(value) {
-            Some(b'(' | b'<') => found.extend(text_string_of(bytes, value, LARGEST_SCRIPT)),
+        let script = match bytes.get(value) {
+            Some(b'(' | b'<') => text_string_of(bytes, value, LARGEST_SCRIPT),
             Some(byte) if byte.is_ascii_digit() => {
                 let end = (value + 40).min(bytes.len());
                 let tokens = tokens_of(&bytes[value..end]);
-                if tokens.len() >= 3 && tokens[2].is(Class::Regular, &bytes[value..end], b"R") {
-                    let script =
-                        tokens[0]
-                            .number(&bytes[value..end])
-                            .and_then(stream)
-                            .map(|mut script| {
-                                script.truncate(LARGEST_SCRIPT);
-                                script_text(&script)
-                            });
-                    found.extend(script);
-                }
+                reference_at(&bytes[value..end], &tokens, 0).and_then(other)
             }
-            _ => {}
-        }
+            _ => None,
+        };
+        found.extend(script.filter(|script| !found.contains(script)));
     }
     found.retain(|script| !script.trim().is_empty());
+    found.dedup();
     found
 }
 
@@ -1330,9 +1711,10 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
             all_read = false;
             continue;
         }
-        let decoded = match filters::decode(
+        let decoded = match filters::decode_with(
             &data[stream.start..stream.end],
             &stream.filters,
+            &stream.parms,
             LARGEST_STREAM,
         ) {
             Ok(decoded) => decoded,
@@ -1404,9 +1786,10 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
             ));
             continue;
         }
-        match filters::decode(
+        match filters::decode_with(
             &data[stream.start..stream.end],
             &stream.filters,
+            &stream.parms,
             LARGEST_STREAM,
         ) {
             Ok(bytes) => {
@@ -1435,8 +1818,12 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
 
     // The dictionary of every object by its number. Of several with a number the last counts
     let mut dictionaries: BTreeMap<u64, &[u8]> = BTreeMap::new();
+    // And every object as it is written, also those that a later one with the same number
+    // takes the place of: which of them a reader uses is for the reader to say
+    let mut written: Vec<(u64, &[u8])> = Vec::new();
     for (number, bytes) in &held_all {
         dictionaries.insert(*number, bytes);
+        written.push((*number, bytes));
     }
     for object in &document.objects {
         let end = object
@@ -1444,26 +1831,57 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
             .as_ref()
             .map_or(object.end, |stream| stream.start);
         dictionaries.insert(object.number, &data[object.start..end]);
+        written.push((object.number, &data[object.start..end]));
     }
+    written.sort_by_key(|(number, _)| *number);
+    // What could not be read of the streams that scripts and forms are in
+    let unread: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     let stream_of = |number: u64| {
         let object = document
             .objects
             .iter()
             .rev()
-            .find(|object| object.number == number)?;
+            .find(|object| object.number == number && object.stream.is_some())?;
         let stream = object.stream.as_ref()?;
-        filters::decode(
+        match filters::decode_text(
             &data[stream.start..stream.end],
             &stream.filters,
+            &stream.parms,
             LARGEST_STREAM,
-        )
-        .ok()
+        ) {
+            Ok((decoded, cut)) => {
+                if cut {
+                    unread.borrow_mut().push(format!(
+                        "the stream of object {number} unpacks to more than {LARGEST_STREAM} bytes: it was read with its long runs of one byte cut short"
+                    ));
+                }
+                Some(decoded)
+            }
+            Err(error) => {
+                unread.borrow_mut().push(format!(
+                    "the stream of object {number} was not decoded: {error}"
+                ));
+                None
+            }
+        }
+    };
+    // The script in an object: its stream, or the text string that is its value
+    let script_in = |number: u64| {
+        if let Some(mut script) = stream_of(number) {
+            script.truncate(LARGEST_SCRIPT);
+            return Some(script_text(&script));
+        }
+        let value = value_bytes(dictionaries.get(&number)?);
+        let first = tokens_of(value).into_iter().next()?;
+        (first.class == Class::Text)
+            .then(|| text_string_of(value, first.start, LARGEST_SCRIPT))
+            .flatten()
     };
 
     // The JavaScript: what stands under /JS, in place or in a stream
     if findings.encryption.is_none() {
-        'scripts: for (number, bytes) in &dictionaries {
-            for script in scripts_of(bytes, &stream_of) {
+        'scripts: for (number, bytes) in &written {
+            for script in scripts_of(bytes, &script_in) {
                 if findings.scripts.len() >= MOST_SCRIPTS {
                     findings.notes.push(format!(
                         "the file has more than {MOST_SCRIPTS} scripts: the rest was not read"
@@ -1567,7 +1985,7 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
             while let Some(at) = find(bytes, from, bytes.len(), b"/Info") {
                 from = at + 5;
                 let value = &bytes[from..bytes.len().min(from + 40)];
-                let tokens = significant(&tokens_of(value));
+                let tokens = tokens_of(value);
                 if tokens.len() >= 3 && tokens[2].is(Class::Regular, value, b"R") {
                     named.extend(tokens[0].number(value));
                 }
@@ -1629,6 +2047,10 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
         );
     }
     findings.uri_objects = uri_objects.into_iter().collect();
+    let mut unread = unread.into_inner();
+    unread.dedup();
+    unread.truncate(20);
+    findings.notes.extend(unread);
     findings
 }
 
@@ -1739,6 +2161,166 @@ mod tests {
         assert_eq!(examine(&data).unreferenced, []);
     }
 
+    /// The scripts of a file with an action in object 4 that is written as given, and
+    /// further objects.
+    fn scripts_with(action: &[u8], more: &[(u64, &[u8])]) -> Vec<String> {
+        let mut objects: Vec<(u64, &[u8])> = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R /OpenAction 4 0 R >>"),
+            (2, PAGES),
+            (3, PAGE),
+            (4, action),
+        ];
+        objects.extend(more);
+        examine(&pdf(&objects, ""))
+            .scripts
+            .into_iter()
+            .map(|(_, script)| script)
+            .collect()
+    }
+
+    fn packed(data: &[u8]) -> Vec<u8> {
+        miniz_oxide::deflate::compress_to_vec_zlib(data, 6)
+    }
+
+    #[test]
+    fn a_script_is_found_however_its_key_and_value_are_written() {
+        let found = |action: &[u8]| scripts_with(action, &[]);
+        assert_eq!(found(b"<< /S /JavaScript /JS (a\\(1\\);) >>"), ["a(1);"]);
+        // The key with codes, a comment and a zero byte before the value
+        assert_eq!(found(b"<< /S /J#61vaScript /#4A#53 (a;) >>"), ["a;"]);
+        assert_eq!(found(b"<< /S /JavaScript /JS %c (no)\n (a;) >>"), ["a;"]);
+        assert_eq!(found(b"<<\0/S\0/JavaScript\0/JS\0(a;)\0>>"), ["a;"]);
+        // A `%` in a text string starts no comment, and a key in one is no key
+        assert_eq!(found(b"<< /T (50% /JS \\(no\\)) /JS (a;) >>"), ["a;"]);
+        // The script is the value of another object
+        assert_eq!(
+            scripts_with(b"<< /S /JavaScript /JS 5 0 R >>", &[(5, b"(a;)")]),
+            ["a;"]
+        );
+        // Two objects with one number: both are read
+        assert_eq!(
+            scripts_with(b"<< /JS (a;) >>", &[(4, b"<< /JS (b;) >>")]),
+            ["a;", "b;"]
+        );
+    }
+
+    #[test]
+    fn a_stream_is_read_as_a_reader_reads_it() {
+        let script = b"app.alert(1); // endstream endobj";
+        let found = |object: Vec<u8>, more: &[(u64, &[u8])]| {
+            let mut all: Vec<(u64, &[u8])> = vec![(5, &object)];
+            all.extend(more);
+            scripts_with(b"<< /S /JavaScript /JS 5 0 R >>", &all)
+        };
+        // The length is right and the data holds the words that end a stream and an object
+        assert_eq!(
+            found(stream("", script), &[]),
+            [String::from_utf8_lossy(script).to_string()]
+        );
+        // Where the length is wrong, the first of these words ends the data
+        let script = b"app.alert(1); // more";
+        let expected = [String::from_utf8_lossy(script).to_string()];
+        let data = packed(script);
+        let with = |dictionary: &str, data: &[u8]| {
+            let mut object = format!("<< {dictionary} >>\nstream\n").into_bytes();
+            object.extend(data);
+            object.extend(b"\nendstream");
+            object
+        };
+        let length = data.len();
+
+        // The length is wrong, is missing, or is in another object
+        for told in ["/Length 0", "/Length 99999", "", "/Length 6 0 R"] {
+            let object = with(&format!("{told} /Filter /FlateDecode"), &data);
+            let written = length.to_string();
+            let more: &[(u64, &[u8])] = &[(6, written.as_bytes())];
+            assert_eq!(found(object, more), expected, "{told}");
+        }
+        // Spaces after the word stream, and no word that ends the stream
+        let mut object = b"<< /Filter /FlateDecode >>stream  \r\n".to_vec();
+        object.extend(&data);
+        assert_eq!(found(object, &[]), expected);
+        // The filter is in another object, is in a list with a comment, or has a short name
+        for (told, more) in [
+            ("/Filter 7 0 R", &[(7u64, &b"/FlateDecode"[..])][..]),
+            ("/Filter [7 0 R]", &[(7, &b"/Fl"[..])][..]),
+            ("/Filter [ %c\n /FlateDecode ]", &[][..]),
+            (
+                "/Filter [/Crypt /Fl] /DecodeParms [<< /Name /Identity >> null]",
+                &[][..],
+            ),
+        ] {
+            let object = with(&format!("/Length {length} {told}"), &data);
+            assert_eq!(found(object, more), expected, "{told}");
+        }
+        // The rows are written as differences to the row above
+        let mut rows = Vec::new();
+        let mut above = [0u8; 8];
+        for row in script.chunks(8) {
+            rows.push(2);
+            let mut line = [0u8; 8];
+            line[..row.len()].copy_from_slice(row);
+            rows.extend(
+                line.iter()
+                    .zip(above)
+                    .map(|(byte, up)| byte.wrapping_sub(up)),
+            );
+            above = line;
+        }
+        let object = with(
+            "/Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 8 >>",
+            &packed(&rows),
+        );
+        let read = found(object, &[]);
+        assert_eq!(read[0].trim_end_matches('\0'), expected[0]);
+    }
+
+    #[test]
+    fn an_object_is_read_without_its_end_and_with_a_comment_in_its_start() {
+        let data = b"%PDF-1.4\n1 0 obj << /Type /Catalog >>\n4 0 %c\n obj << /JS (a;) >>\n5 0 obj << /JS (b;) >>";
+        let document = read(data);
+        let numbers: Vec<u64> = document
+            .objects
+            .iter()
+            .map(|object| object.number)
+            .collect();
+        assert_eq!(numbers, [1, 4, 5]);
+        let scripts: Vec<String> = examine(data)
+            .scripts
+            .into_iter()
+            .map(|found| found.1)
+            .collect();
+        assert_eq!(scripts, ["a;", "b;"]);
+    }
+
+    #[test]
+    fn a_script_after_much_white_space_is_read() {
+        let mut script = vec![b' '; 20 << 20];
+        script.extend(b"app.alert(1);");
+        let data = packed(&script);
+        let mut object = format!(
+            "<< /Length {} /Filter /FlateDecode >>\nstream\n",
+            data.len()
+        )
+        .into_bytes();
+        object.extend(&data);
+        object.extend(b"\nendstream");
+        let found = examine(&pdf(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R /OpenAction 4 0 R >>"),
+                (4, b"<< /S /JavaScript /JS 5 0 R >>"),
+                (5, &object),
+            ],
+            "",
+        ));
+        assert_eq!(found.scripts.len(), 1);
+        assert_eq!(found.scripts[0].1.trim(), "app.alert(1);");
+        assert!(found
+            .notes
+            .iter()
+            .any(|note| note.contains("long runs of one byte cut short")));
+    }
+
     #[test]
     fn a_file_without_a_table_is_read_from_its_objects() {
         let data = b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n7 3 obj\n[ 1 0 R ]\nendobj\n";
@@ -1749,13 +2331,12 @@ mod tests {
             (7, 3)
         );
         assert_eq!(examine(data).unreferenced, [(7, 3)]);
-        // An object without its end is not an object, and neither are numbers that are not followed by obj
-        assert_eq!(
-            read(b"%PDF-1.4\n1 0 2 0 R 5 0 obj << /Type /Catalog >>")
-                .objects
-                .len(),
-            0
-        );
+        // Numbers that are not followed by obj start no object. An object without its end is
+        // taken as far as the file goes, as a reader takes it that looks for the objects
+        let document = read(b"%PDF-1.4\n1 0 2 0 R 5 0 obj << /Type /Catalog >>");
+        assert_eq!(document.objects.len(), 1);
+        assert_eq!(document.objects[0].number, 5);
+        assert_eq!(document.objects[0].kind.as_deref(), Some("/Catalog"));
         assert_eq!(read(b"").objects.len(), 0);
     }
 
