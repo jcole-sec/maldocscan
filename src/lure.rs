@@ -28,6 +28,8 @@ const MOST_TEXT: usize = 6000;
 const LARGEST_CONTENT: usize = 1 << 20;
 /// How deep text is followed into the forms that a page draws.
 const DEEPEST_FORM: usize = 3;
+/// The most codes that are taken from the table of one font.
+const MOST_CODES: usize = 200_000;
 /// The most hosts that are listed.
 const MOST_HOSTS: usize = 40;
 
@@ -341,6 +343,8 @@ fn table(text: &[u8], font: &mut Font) {
         r"(?s-u)begin(bfchar|bfrange)(.*?)endbf(?:char|range)",
     );
     let hex = pattern(&HEX, r"(?-u)<([0-9A-Fa-f\s]*)>|(\[)|(\])");
+    // A table can name the same codes over and over: the work on one table is bounded
+    let mut written = 0usize;
     for part in parts.captures_iter(text).take(2000) {
         let is_range = &part[1] == b"bfrange";
         // The values in their order, with the lists in brackets kept together
@@ -361,7 +365,7 @@ fn table(text: &[u8], font: &mut Font) {
         }
         let step = if is_range { 3 } else { 2 };
         for group in values.chunks_exact(step) {
-            if font.characters.len() >= 70_000 {
+            if font.characters.len() >= 70_000 || written >= MOST_CODES {
                 return;
             }
             let first = &group[0][0];
@@ -377,6 +381,7 @@ fn table(text: &[u8], font: &mut Font) {
             if to < from || to - from > 65_535 {
                 continue;
             }
+            written += (to - from) as usize;
             match group[2].len() {
                 // One value: the codes of the range count up from it
                 1 => {
@@ -979,6 +984,16 @@ mod tests {
         let found = examine(&file(&[(spaced, &[])])).layout;
         assert_eq!(found.text, "Click here");
         assert_eq!(found.asks, ["click here"]);
+
+        // A table that names the same codes again and again is not followed for long
+        let mut table = String::from("1 beginbfrange\n");
+        table += &"<0000> <FFFF> <0041>\n".repeat(20_000);
+        table += "endbfrange";
+        let started = std::time::Instant::now();
+        let mut font = Font::default();
+        super::table(table.as_bytes(), &mut font);
+        assert!(font.wide && font.characters.len() <= 65_536);
+        assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
 
         // Broken commands do no harm
         for commands in [
