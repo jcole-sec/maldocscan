@@ -34,13 +34,11 @@ pub fn checks(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: 
     };
     let hidden_file = builds(&["createobjecturl", "mssaveoropenblob", "blob", "download"]);
     let hidden_unpack = builds(&["atob", "fromcharcode", "unescape", "decodeuricomponent"]);
+    // A page that carries a file makes it from data (`new Blob`) and hands it to the browser
+    // as an address or a download. A page that only has a download link is an ordinary page
     let builds_file = hidden_file.is_some()
-        || has(&[
-            "mssaveoropenblob",
-            "createobjecturl",
-            "new blob(",
-            "download=",
-        ]);
+        || (text.contains("new blob(")
+            && has(&["mssaveoropenblob", "mssaveblob", "createobjecturl"]));
     let unpacks = hidden_unpack.is_some()
         || has(&["atob(", "fromcharcode", "unescape(", "decodeuricomponent("]);
     if builds_file && unpacks {
@@ -60,6 +58,34 @@ pub fn checks(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: 
     }
     if has(&["type=\"password\"", "type='password'", "type=password"]) {
         features.found("credential_form", "A page asks for a password", 5, name);
+        // What tells a copy of a login page that was made to take passwords from the login
+        // page of a site: it is little more than the form, it sends what is typed to a PHP
+        // script, and it has the name of a well-known service in its title
+        let links = text.matches("href=").count();
+        if links < MOST_LINKS_OF_A_BARE_PAGE {
+            features.found(
+                "login_page_alone",
+                "A page that asks for a password has almost nothing else on it",
+                3,
+                &format!("{name}: {links} link(s)"),
+            );
+        }
+        if let Some(script) = patterns().sent_to.captures(&text) {
+            features.found(
+                "login_sent_to_script",
+                "What is typed into a page that asks for a password is sent to a PHP script",
+                2,
+                &format!("{name}: {}", &script[1]),
+            );
+        }
+        if let Some(service) = patterns().service.captures(&text) {
+            features.found(
+                "login_names_service",
+                "A page that asks for a password has the name of a well-known service in its title",
+                3,
+                &format!("{name}: {}", &service[1]),
+            );
+        }
     } else if unpacks && text.contains("<script") && text.contains("document.write") {
         features.found(
             "html_obfuscation",
@@ -76,12 +102,19 @@ pub fn checks(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: 
             name,
         );
     }
+    // The objects that start programs or write files. `ActiveXObject` alone says nothing:
+    // old pages make their requests to the server with it
     if has(&[
-        "activexobject",
         "wscript.shell",
         "shell.application",
-        "getobject(",
-    ]) {
+        "scripting.filesystemobject",
+        "adodb.stream",
+        "winmgmts",
+        "wscript.network",
+        "schedule.service",
+        "mmc20.application",
+    ]) || (text.contains("<hta:application") && has(&["activexobject", "getobject("]))
+    {
         features.found(
             "html_runs_program",
             "A page reaches for the scripting objects that start programs",
@@ -89,7 +122,7 @@ pub fn checks(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: 
             name,
         );
     }
-    if text.contains("<svg") && text.contains("<script") {
+    if svg_has_script(&text) {
         features.found(
             "svg_script",
             "An SVG picture has script in it, which runs when the picture is opened in a browser",
@@ -97,15 +130,8 @@ pub fn checks(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: 
             name,
         );
     }
-    if has(&[
-        "http-equiv=\"refresh\"",
-        "http-equiv='refresh'",
-        "http-equiv=refresh",
-        "location.href",
-        "location.replace(",
-        "window.location",
-        "location.assign(",
-    ]) {
+    // A page that only reads where it is does not send the browser on
+    if patterns().sends_on.is_match(&text) {
         features.found(
             "html_redirect",
             "A page sends the browser on to another address",
@@ -197,6 +223,57 @@ pub fn checks(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: 
     }
 }
 
+/// The fewest links of a page that is more than a form.
+const MOST_LINKS_OF_A_BARE_PAGE: usize = 8;
+
+/// The patterns that are searched in the text of a page, in lower case.
+struct Patterns {
+    /// A page sends the browser on: a refresh with an address, or the place of the window is
+    /// set to an address that is written out or unpacked.
+    sends_on: Regex,
+    /// A form sends what is typed to a PHP script.
+    sent_to: Regex,
+    /// The title names a service whose login pages are copied.
+    service: Regex,
+}
+
+fn patterns() -> &'static Patterns {
+    static PATTERNS: std::sync::OnceLock<Patterns> = std::sync::OnceLock::new();
+    PATTERNS.get_or_init(|| Patterns {
+        sends_on: Regex::new(concat!(
+            r#"http-equiv\s*=\s*["']?refresh["']?[^>]{0,80}url\s*="#,
+            r#"|location(?:\.href)?\s*=\s*(?:["'`]\s*(?:https?:|//)|(?:atob|unescape|decodeuricomponent|string\.fromcharcode)\s*\()"#,
+            r#"|location\.(?:replace|assign)\(\s*(?:["'`]\s*(?:https?:|//)|(?:atob|unescape|decodeuricomponent|string\.fromcharcode)\s*\()"#,
+        ))
+        .expect("a fixed pattern"),
+        sent_to: Regex::new(r#"action\s*=\s*["']?([^"'> ]{0,200}\.php)"#).expect("a fixed pattern"),
+        service: Regex::new(concat!(
+            r"<title>[^<]{0,80}?\b(paypal|microsoft|office ?365|outlook|onedrive|sharepoint|apple|icloud",
+            r"|amazon|netflix|facebook|instagram|whatsapp|linkedin|dropbox|docusign|adobe|google|gmail",
+            r"|yahoo|webmail|dhl|fedex|ups|chase|wells fargo|bank of america|american express)\b",
+        ))
+        .expect("a fixed pattern"),
+    })
+}
+
+/// Whether an SVG picture in the text has script inside it. A page with a picture and a
+/// script next to each other has not.
+fn svg_has_script(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find("<svg") {
+        let picture = &rest[start..];
+        let end = picture.find("</svg").unwrap_or(picture.len());
+        if picture[..end].contains("<script") {
+            return true;
+        }
+        rest = &picture[end..];
+        if end == picture.len() {
+            break;
+        }
+    }
+    false
+}
+
 /// Whether the bytes start as an HTML page or an SVG picture does.
 pub fn is_page(data: &[u8]) -> bool {
     let start = String::from_utf8_lossy(&data[..data.len().min(2048)]).to_ascii_lowercase();
@@ -286,7 +363,43 @@ mod tests {
         let form = examine(
             b"<html><form action=\"https://example.test/c\"><input type=\"password\"></form></html>",
         );
-        assert_eq!(ids(&form), ["credential_form"]);
+        assert_eq!(ids(&form), ["credential_form", "login_page_alone"]);
+    }
+
+    #[test]
+    fn what_ordinary_pages_have_is_not_found() {
+        // A picture and a script next to each other, a page that reads where it is, and an
+        // old way to make a request to the server
+        let page = examine(b"<html><body><svg><path d=\"M0 0\"/></svg><a href=\"/a\" download=\"a.pdf\">a</a><script>var here = window.location.href; var r = new ActiveXObject('Microsoft.XMLHTTP'); var q = decodeURIComponent(here);</script></body></html>");
+        assert_eq!(ids(&page), Vec::<&str>::new());
+        // A script inside the picture, and a page that sends the browser on
+        let page = examine(b"<html><body><svg><script>1</script></svg><script>location.replace(atob('aHR0cHM6Ly9leGFtcGxlLnRlc3Qv'))</script></body></html>");
+        assert_eq!(ids(&page), ["svg_script", "html_redirect"]);
+        let page = examine(b"<html><head><meta http-equiv=\"refresh\" content=\"0; url=https://example.test/a\"></head></html>");
+        assert_eq!(ids(&page), ["html_redirect"]);
+    }
+
+    #[test]
+    fn a_copy_of_a_login_page_is_told_from_a_login_page() {
+        let copy = examine(b"<html><head><title>Sign in to your Microsoft account</title></head><body><form method=\"post\" action=\"next.php\"><input type=\"email\"><input type=\"password\"></form></body></html>");
+        assert_eq!(
+            ids(&copy),
+            [
+                "credential_form",
+                "login_page_alone",
+                "login_sent_to_script",
+                "login_names_service"
+            ]
+        );
+        assert_eq!(copy.indicators[2].evidence, ["the page: next.php"]);
+        assert_eq!(copy.indicators[3].evidence, ["the page: microsoft"]);
+        // The login page of a site has its menus
+        let mut site = String::from("<html><head><title>Members</title></head><body>");
+        for at in 0..8 {
+            site += &format!("<a href=\"/page{at}\">page</a>");
+        }
+        site += "<form action=\"/session\"><input type=\"password\"></form></body></html>";
+        assert_eq!(ids(&examine(site.as_bytes())), ["credential_form"]);
     }
 
     #[test]

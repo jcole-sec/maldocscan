@@ -130,6 +130,57 @@ fn packing_steps(chain: &str) -> usize {
         .count()
 }
 
+/// Whether the address is the name of a format, as packed pictures and documents have them:
+/// `http://www.w3.org/2000/svg` leads nowhere.
+fn names_a_format(address: &str) -> bool {
+    let host = address
+        .split_once("://")
+        .map_or(address, |(_, after)| after)
+        .split(['/', '?', '#', ':'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    [
+        "www.w3.org",
+        "w3.org",
+        "ns.adobe.com",
+        "purl.org",
+        "schemas.openxmlformats.org",
+        "schemas.microsoft.com",
+        "xmlns.com",
+        "ogp.me",
+        "schema.org",
+    ]
+    .contains(&host.as_str())
+}
+
+/// Whether an address that a script joins from pieces is in the file for everyone to see.
+/// Pages load the scripts of other sites with `(secure ? 'https://ssl' : 'http://www') +
+/// '.site.example/a.js'` or `(secure ? 'https:' : 'http:') + '//site.example/a.js'`: the
+/// address is cut at its scheme or after the first name of its host, and the rest stands in
+/// one piece at the start of a text.
+fn joined_in_plain_sight(original: &str, address: &str) -> bool {
+    let Some((_, after)) = address.split_once("://") else {
+        return false;
+    };
+    let quoted = |rest: &str| {
+        ['\'', '"', '`']
+            .iter()
+            .any(|quote| original.contains(&format!("{quote}{rest}")))
+    };
+    if quoted(&format!("//{after}")) {
+        return true;
+    }
+    // The rest of the host, from its first dot on, with what follows it
+    let host_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    match after[..host_end].find('.') {
+        Some(dot) if after[dot..host_end].matches('.').count() >= 2 || host_end < after.len() => {
+            quoted(&after[dot..])
+        }
+        _ => false,
+    }
+}
+
 /// Notes a text that was unpacked, searches it, and unpacks what is packed inside it.
 /// `original` is the text of the document as it was before anything was unpacked.
 fn text_found(
@@ -165,7 +216,11 @@ fn text_found(
     }
     for address in addresses().find_iter(&text).take(50) {
         let address = address.as_str();
-        if !original.contains(address) && !features.text.contains(address) {
+        if !original.contains(address)
+            && !features.text.contains(address)
+            && !names_a_format(address)
+            && !(packing_steps(chain) == 0 && joined_in_plain_sight(original, address))
+        {
             features.found(
                 "hidden_url",
                 "An address is in the file only as packed text",
@@ -1138,6 +1193,26 @@ mod tests {
             .iter()
             .any(|chain| chain.ends_with("> Base64")));
         assert!(ids(&features).contains(&"script_downloads"));
+    }
+
+    #[test]
+    fn an_address_that_is_joined_in_plain_sight_is_not_hidden() {
+        // As pages load the scripts of other sites
+        let page = "var s = ('https:' == document.location.protocol ? 'https://ssl' : 'http://www') + '.site.example/a.js';";
+        assert!(joined_in_plain_sight(page, "http://www.site.example/a.js"));
+        let page = "var s = (secure ? 'https:' : 'http:') + '//cdn.site.example/tag/a.js';";
+        assert!(joined_in_plain_sight(
+            page,
+            "https://cdn.site.example/tag/a.js"
+        ));
+        // A scheme that is cut in two, or a host that is cut, hides the address
+        let page = "var s = 'ht' + 'tp://site.example/a.js';";
+        assert!(!joined_in_plain_sight(page, "http://site.example/a.js"));
+        let page = "var s = 'http://si' + 'te.example/a.js';";
+        assert!(!joined_in_plain_sight(page, "http://site.example/a.js"));
+
+        assert!(names_a_format("http://www.w3.org/2000/svg"));
+        assert!(!names_a_format("http://www.w3.org.site.example/2000/svg"));
     }
 
     #[test]

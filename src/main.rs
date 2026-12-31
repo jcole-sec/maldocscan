@@ -753,8 +753,10 @@ fn assess_url_risks(u: &str) -> Vec<String> {
         return vec!["missing_host".into()];
     }
 
-    // Userinfo in URL
-    if parsed.username() != "" || parsed.password().is_some() {
+    // User details that look like a host, as in https://bank.example@other.example, or a
+    // password. A key alone, as error reporting services have it in their addresses, is not
+    // counted
+    if parsed.username().contains('.') || parsed.password().is_some() {
         risks.insert("userinfo_in_url".to_string());
     }
 
@@ -769,8 +771,27 @@ fn assess_url_risks(u: &str) -> Vec<String> {
         risks.insert("ip_literal_host".to_string());
     }
 
-    // Many subdomains
-    if labels.len() >= 4 {
+    // Many subdomains: three or more names before the name that was registered, `www` not
+    // counted. `www.ars.usda.gov` has one, `login.bank.example.account.other.example` four
+    let registered = match labels.as_slice() {
+        [.., second, top]
+            if top.len() == 2
+                && matches!(
+                    *second,
+                    "co" | "com" | "org" | "net" | "gov" | "ac" | "edu" | "or" | "ne" | "go"
+                ) =>
+        {
+            3
+        }
+        _ => 2,
+    };
+    let before = labels
+        .iter()
+        .take(labels.len().saturating_sub(registered))
+        .filter(|label| **label != "www")
+        .count();
+    let is_number = host.parse::<std::net::Ipv4Addr>().is_ok();
+    if before >= 3 && !is_number {
         risks.insert("many_subdomains".to_string());
     }
 
@@ -794,7 +815,10 @@ fn assess_url_risks(u: &str) -> Vec<String> {
     }
 
     // Credential or token lure terms
-    let lure_re = Regex::new(r"(login|verify|signin|auth|token|session)").unwrap();
+    let lure_re = Regex::new(
+        r"(?:^|[^a-z])(log-?in|verify|verification|sign-?in|auth|token|session)(?:[^a-z]|$)",
+    )
+    .unwrap();
     if lure_re.is_match(&path_and_query) {
         risks.insert("credential_or_token_lure_terms".to_string());
     }
@@ -802,6 +826,54 @@ fn assess_url_risks(u: &str) -> Vec<String> {
     let mut result: Vec<String> = risks.into_iter().collect();
     result.sort();
     result
+}
+
+/// The kinds of URL risk that say much: an ordinary page or document seldom has them.
+const TELLING_URL_RISKS: &[&str] = &[
+    "ip_literal_host",
+    "punycode_domain",
+    "suspicious_tld",
+    "userinfo_in_url",
+];
+
+/// The most addresses of a file in which every address with a risk is counted.
+const MOST_URLS_COUNTED_ONE_BY_ONE: usize = 20;
+
+/// What the URL checks add to the score, and the reason that says so. A telling kind of risk
+/// adds 2, once, however many addresses have it. The other kinds (many subdomains, a very
+/// long host, a long token, a lure word) add 1 for every address that has one, as long as the
+/// file has few addresses: in a short message every address was put there on purpose. A page
+/// with dozens of addresses has long tokens and words like `login` among them by chance, so
+/// there the other kinds add 1 together. The most that is added is 6.
+fn url_risk_score(
+    url_risks: &BTreeMap<String, Vec<String>>,
+    addresses: usize,
+) -> Option<(i64, String)> {
+    let kinds: BTreeSet<&str> = url_risks
+        .values()
+        .flat_map(|risks| risks.iter().map(String::as_str))
+        .collect();
+    if kinds.is_empty() {
+        return None;
+    }
+    let telling = kinds
+        .iter()
+        .filter(|kind| TELLING_URL_RISKS.contains(kind))
+        .count() as i64;
+    let others = url_risks
+        .values()
+        .flatten()
+        .filter(|kind| !TELLING_URL_RISKS.contains(&kind.as_str()))
+        .count() as i64;
+    let others = match addresses > MOST_URLS_COUNTED_ONE_BY_ONE {
+        true => others.min(1),
+        false => others,
+    };
+    let listed: Vec<&str> = kinds.into_iter().collect();
+    Some((
+        (telling * 2 + others).min(6),
+        format!("URL risk indicators found: {}", listed.join(", ")),
+    ))
 }
 
 fn parse_suspicious_filter_chains(combined_text: &str) -> Vec<FilterChainEntry> {
@@ -1114,10 +1186,9 @@ fn score_risk(features: &Features) -> Triage {
     }
 
     // URL risk indicators
-    let risk_instances: usize = features.url_risks.values().map(|v| v.len()).sum();
-    if risk_instances > 0 {
-        score += (risk_instances as i64).min(6);
-        reasons.push(format!("URL risk indicators found ({})", risk_instances));
+    if let Some((weight, reason)) = url_risk_score(&features.url_risks, features.urls.len()) {
+        score += weight;
+        reasons.push(reason);
     }
 
     // Suspicious filter chains
@@ -1622,10 +1693,9 @@ fn score_document(document: &document::DocumentFeatures) -> Triage {
             reasons.push(format!("Suspicious domain pattern: {}", domain));
         }
     }
-    let risk_instances: usize = document.url_risks.values().map(|v| v.len()).sum();
-    if risk_instances > 0 {
-        score += (risk_instances as i64).min(6);
-        reasons.push(format!("URL risk indicators found ({})", risk_instances));
+    if let Some((weight, reason)) = url_risk_score(&document.url_risks, document.urls.len()) {
+        score += weight;
+        reasons.push(reason);
     }
     reasons.sort();
     reasons.dedup();
@@ -2622,6 +2692,52 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn url_risks_count_by_kind_and_not_by_address() {
+        let risks = |url: &str| assess_url_risks(url);
+        // One name before the registered one is no risk, and neither is a key as user
+        assert!(risks("http://www.ars.usda.gov/research").is_empty());
+        assert!(risks("https://docs.site.example.co.uk/a").is_empty());
+        assert!(risks("https://0123456789abcdef0123456789abcdef@errors.site.example/7").is_empty());
+        assert!(risks("https://site.example/authors/verified").is_empty());
+        assert_eq!(
+            risks("https://login.bank.example.account.other.example/a"),
+            ["many_subdomains"]
+        );
+        assert_eq!(
+            risks("https://bank.example@other.example/login"),
+            ["credential_or_token_lure_terms", "userinfo_in_url"]
+        );
+        assert_eq!(risks("http://192.0.2.7/a"), ["ip_literal_host"]);
+
+        // Ten addresses with a long token add what one adds
+        let mut many = BTreeMap::new();
+        for at in 0..10 {
+            many.insert(
+                format!("https://site.example/{at}"),
+                vec!["long_token_in_path_or_query".to_string()],
+            );
+        }
+        // In a file with few addresses each one counts, in a page with many they count once
+        assert_eq!(url_risk_score(&many, 10).unwrap().0, 6);
+        assert_eq!(url_risk_score(&many, 60).unwrap().0, 1);
+        many.insert(
+            "http://192.0.2.7/a".to_string(),
+            vec!["ip_literal_host".to_string()],
+        );
+        many.insert(
+            "http://site.zip/a".to_string(),
+            vec!["suspicious_tld".to_string()],
+        );
+        let (weight, reason) = url_risk_score(&many, 60).unwrap();
+        assert_eq!(weight, 5);
+        assert_eq!(
+            reason,
+            "URL risk indicators found: ip_literal_host, long_token_in_path_or_query, suspicious_tld"
+        );
+        assert!(url_risk_score(&BTreeMap::new(), 0).is_none());
+    }
 
     #[test]
     fn a_table_of_objects_in_a_stream_is_no_anomaly() {

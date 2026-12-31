@@ -985,6 +985,7 @@ mod tests {
                 "embedded_script",
                 "html_smuggling",
                 "credential_form",
+                "login_page_alone",
                 "html_obfuscation"
             ]
         );
