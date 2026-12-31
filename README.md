@@ -287,6 +287,7 @@ An `.eml` file and an `.mht` file are text in the MIME format: header lines, and
 | `authentication_weak` | A check ended in `softfail` or `permerror` |
 | `authentication_results` | The other results, for the record. No weight |
 | `display_name_address` | The name of the sender is written as an address of another domain, as in `"ceo@bank.example" <x@other.example>` |
+| `sender_ambiguity` | The line that names the sender can be read in more than one way (Shen et al., 2021): two `From` lines with different senders, more than one address in the line, an empty address before the address, a route before the address (`<@a.example,@b.example:user@c.example>`), a NUL character, a character that turns the direction of the text, characters that are not shown inside the name, or an address that is there only when an encoded word is decoded. The checks of the sender are made for one reading and a mail program may show another. Of 3,000 phishing messages that were not looked at before, 44 have such a line, nearly all with more than one address, and of 2,750 ordinary messages none (Apache SpamAssassin, n.d.) |
 | `punycode_sender` | The domain of the sender has a label that starts with `xn--` |
 | `return_path_differs` | The `Return-Path` is in another domain than `From`. Mailing services do this as well, so the weight is small |
 | `reply_to_differs` | Answers go to another domain |
@@ -738,6 +739,7 @@ Where this differs from YARA: `filesize` is the size of what the rule is matched
 - Of a OneNote section only the attached files and the text are read, not the structure of its pages. Notebooks that are packed into one file (`.onepkg`) are not read
 - A message that breaks the rules is read in the ways that are listed under Email messages. A mail program may read it in yet another way, and what only that reading shows stays unseen
 - Text that a message hides is found by the styles that are listed. A style sheet rule with a longer selector (`div.a > p`), a style that a mail program takes from elsewhere, and text that is hidden behind a picture or made unreadable in another way are not followed. No set of ordinary messages of today with their HTML is public, so the ordinary side was measured on templates and on old mail: how many ordinary newsletters hide 1,000 characters or more is not known, and `hidden_text` has a low weight for that reason
+- The line of the sender is read for the ways that are listed. The ways of Shen et al. (2021) that need the servers (what was said when the message was handed over, what a forwarding service signs) cannot be seen in a file. An address with two `@` is not counted
 - SPF, DKIM and DMARC are not checked by the program: it reports the results that the receiving server noted in the header lines, and a message without those lines is not judged. The HTML text of an Outlook message (`.msg`) is searched only for URLs
 - Script in a page is searched as text and not run, so what it builds while it runs stays unseen
 - The techniques that hide the code of a script are told for JavaScript and JScript only, and only those that leave marks in the words of the script. Code that is never run, checks that keep a script from being read in a debugger or made readable again, and names that were made short by a program are not told: a script that was only made small has none of the marks. A program that hides code in a way of its own, or with numbers below the least that is counted, is not found. A script that mixes two languages may be read as the wrong one. The line that the evidence names is where a stretch of 2,000 words starts, not where the technique is
@@ -873,6 +875,7 @@ The techniques of this program were taken from the books and papers below, and f
 | The signs of a PDF that is a lure, and of one that is made to be found by search engines | Stivala et al. (2023, 2024) |
 | The techniques that hide the code of a script | Moog et al. (2021); Zhou et al. (2026) |
 | Text that a message holds and does not show | Betts et al. (2024) |
+| A sender that can be read in more than one way | Shen et al. (2021) |
 | Reading a PDF as a reader reads it, and testing the program with files that a reader and a scanner read in different ways | Carmony et al. (2016); Ehteshamifar et al. (2019); Jana and Shmatikov (2012) |
 | Following Excel 4.0 macros from their start | Ruaro et al. (2022); Yang et al. (2025) |
 | Loops, bytes and layers in PowerShell | Chai et al. (2022); Xiong et al. (2022) |
@@ -931,6 +934,8 @@ Ruaro, N., Pagani, F., Ortolani, S., Kruegel, C., & Vigna, G. (2022). SYMBEXCEL:
 Saha, A., Blasco, J., & Lindorfer, M. (2024). Exploring the malicious document threat landscape: Towards a systematic approach to detection and analysis. In *2024 IEEE European Symposium on Security and Privacy Workshops (EuroS&PW)* (pp. 533–544). IEEE. https://doi.org/10.1109/EuroSPW61312.2024.00065
 
 Saxe, J., & Sanders, H. (2018). *Malware data science: Attack detection and attribution*. No Starch Press.
+
+Shen, K., Wang, C., Guo, M., Zheng, X., Lu, C., Liu, B., Zhao, Y., Hao, S., Duan, H., Pan, Q., & Yang, M. (2021). Weak links in authentication chains: A large-scale analysis of email sender spoofing attacks. In *30th USENIX Security Symposium (USENIX Security 21)*. USENIX Association. https://www.usenix.org/conference/usenixsecurity21/presentation/shen-kaiwen
 
 Stivala, G., Abdelnabi, S., Mengascini, A., Graziano, M., Fritz, M., & Pellegrino, G. (2023). From attachments to SEO: Click here to learn more about clickbait PDFs! In *Proceedings of the Annual Computer Security Applications Conference (ACSAC '23)*. Association for Computing Machinery. https://arxiv.org/abs/2308.01273
 
