@@ -188,7 +188,7 @@ A ZIP file lists its files twice: in a directory at its end, and with a header b
 
 | What a file does | How it is read |
 |---|---|
-| Bytes stand before the ZIP file, with the places in the directory moved or not, or the first bytes of the file are overwritten, which Office offers to recover | The file is read from its end. A ZIP file is known by its directory, not by its first bytes. Reported |
+| Bytes stand before the ZIP file, with the places in the directory moved or not, or the first bytes of the file are overwritten. Word offers to recover such a file, and phishing messages have carried documents that were damaged in this way since 2024 (ANY.RUN, 2024) | The file is read from its end. A ZIP file is known by its directory, not by its first bytes. Reported |
 | Two ZIP files stand one after the other, or a file has no line in the directory. One unpacking program shows the first archive, another the last | The files of the directory and the files that are found by their headers are all read. Reported |
 | A name is listed twice, or the header at the data has another name than the directory | Both files are read. Reported |
 | The end record counts fewer entries than the directory has, or the comment of the file holds a second end record | Every entry of the directory is taken, and the last end record that leads to a directory |
@@ -766,7 +766,7 @@ The techniques of this program were taken from the books and papers below, and f
 | Files that are alike | Saxe and Sanders (2018, Chapter 5) |
 | Techniques of MITRE ATT&CK on the indicators | MITRE Corporation (n.d.) |
 | Reading a message in every way a mail program reads it | Zhang et al. (2024) |
-| Reading a ZIP file from its directory and from its entries | Jana and Shmatikov (2012); You et al. (2025) |
+| Reading a ZIP file from its directory and from its entries, and a document whose start is damaged | ANY.RUN (2024); Jana and Shmatikov (2012); You et al. (2025) |
 | Reading a file as every kind of file that it is | Jana and Shmatikov (2012); Koch et al. (2022) |
 | Reading a PDF as a reader reads it, and testing the program with files that a reader and a scanner read in different ways | Carmony et al. (2016); Ehteshamifar et al. (2019); Jana and Shmatikov (2012) |
 | Following Excel 4.0 macros from their start | Ruaro et al. (2022); Yang et al. (2025) |
@@ -776,6 +776,8 @@ The techniques of this program were taken from the books and papers below, and f
 | The files that the checks were measured on | Garfinkel et al. (2009); Hidden (n.d.); InQuest (n.d.-a, n.d.-b); Nejati et al. (2026) |
 
 
+
+ANY.RUN. (2024, December). *Zero-day attack uses corrupted files to bypass detection: Technical analysis*. https://any.run/cybersecurity-blog/corrupted-files-attack/
 
 Bontchev, V. (n.d.). *pcodedmp: A VBA p-code disassembler* [Computer software]. GitHub. https://github.com/bontchev/pcodedmp
 
