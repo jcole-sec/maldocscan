@@ -532,9 +532,13 @@ Data that is no file of a known kind is searched for what shellcode starts with 
 
 | Indicator | What it says |
 |---|---|
-| `shellcode` | Patterns of shellcode were found, with the place and, if there is one, the XOR key |
+| `shellcode` | Patterns of shellcode were found, with the place and, if there is one, the XOR key; or code was found by running it (see below) |
 | `hidden_program` | A Windows program is in the data under a key: an XOR key of 1 to 16 bytes, or a key that is added to every byte. The program is told by the text that every Windows program has near its start, and is taken from its `MZ` header on |
 | `shellcode_behavior` | Running the shellcode in a machine of its own showed what it does: the functions of Windows it calls, or that it looks for the libraries of Windows to resolve functions |
+
+Shellcode that no pattern marks is found by what it does (Polychronakis et al., 2010). Shellcode for Windows has to find the libraries of the process, and the way that works on every version is to read the process block through the segment of the thread. Where no pattern is found, the data is run from each place where such a read stands (`mov`, `add`, `xor` or `push` with the prefix `FS`, from the address 0x30 or from an address in a register) and from each of the 16 bytes before it, which set the registers. A run counts if it reads the list of loaded libraries and then the names of the functions of a library, or calls a function. Bytes that are not code do not do that. The first 24 such places of a block of data are tried.
+
+Of 77 shellcodes for 32-bit Windows that are public (OffSec, n.d.), each put between bytes that are not code, the patterns mark 12, and 31 are found with the runs. 37 of the others jump to fixed addresses of one version of Windows and do not look for the libraries, so that nothing tells them from other bytes. In the bytes of 3,711 ordinary files (1.7 GB: documents, PDFs, pages and scripts), read as if they were such data, the runs find nothing. Of 6,578 PDFs that do harm, one has shellcode in its script that no pattern marks: the run finds it and shows that it downloads a program and starts it. No set of documents with exploits was at hand, so how many more such documents are found in practice was not measured.
 
 When shellcode is found, it is run in a small machine of its own (`src/emulate.rs`) to see what it does. The machine is a reader of 32-bit x86: it has the registers and a few blocks of memory, and it carries out one instruction by changing them. Nothing of the computer is used, no instruction of the file is run on the processor, and no function of Windows is called. The machine starts from each place a pattern was found, as the bytes are and under the one-byte key the pattern was found with.
 
@@ -729,6 +733,7 @@ Where this differs from YARA: `filesize` is the size of what the rule is matched
 - A stream with a wrong `/Length` whose packed data holds the words `endstream` and `endobj` one after the other by design is cut there. Readers differ in where they end such a stream, and one reading is taken. The image filters (DCT, JPX, CCITT, JBIG2) are not decoded, so a script behind one of them is not read; a reader does not run such a script either
 - The compiled form of a macro is taken apart into instructions, not turned back into source, and it is not run. A stomped file is found if its compiled form has a text, or a call of a function of the list, that the source does not have. A source that was replaced with one that has all the same texts and calls is not found. For some versions of Office the names in the instructions are wrong, the texts are not. Forms and the cache that Office keeps for running (`__SRP_` streams) are not read
 - A program that is hidden under a key is found if the key is added to every byte or is an XOR key of up to 16 bytes that is used over and over. A key that changes from byte to byte, or one that leaves some bytes as they are, is not found
+- Shellcode is found by running it only if it reads the process block in one of the forms that are listed, in the first 24 such places of a block of data, and as it is: not under a key, and not if a decoder has to run first that no pattern marks. Shellcode that jumps to fixed addresses is not found
 - The machine that runs the shellcode reads 32-bit x86 only, not 64-bit, and knows the common instructions, not those for numbers with a point beyond what shellcode uses to find its place, nor those of later sets (SSE and the like). It knows a set list of the functions of Windows; a call to a function that is not in the list is written down by the name the code asks for but answered with a number only. It does not read or write files, reach the network or keep what a call changed on the computer, so code that goes on only if a real file or a real answer is there stops early. A run is bounded in its steps, so a decoder that needs very many rounds may not finish
 - QR codes are read from pictures, and from the three ways of drawing them that are listed. Not read is a code that a page draws with coloured `div` or `span` boxes or with styles that are named by a class, one that is light boxes on one dark box, one that a PDF draws with curves, with a pattern or under a transform of its own for each box, a code in an SVG picture, and a picture in a PDF that is packed as fax data (CCITT), JBIG2 or JPEG 2000, or a WebP, TIFF or EMF picture. A picture with a side of more than 6,000 points is not read, and of a PDF the first 60 pictures and of an Office file the first 40. Other codes than QR codes (Aztec, Data Matrix) are not read
 - Of a form in a PDF the scripts are read. What the form shows, and pictures that are packed into it, are not
@@ -865,6 +870,7 @@ The techniques of this program were taken from the books and papers below, and f
 | Scripts in XFA forms of a PDF, and code that is kept in annotations | Kleymenov and Thabet (2022, Chapter 8); Ligh et al. (2010, Chapter 6) |
 | The password of an archive that the message names, pages that fill the clipboard (ClickFix), HTML smuggling | Tiepolo and Sorensen (2026, Chapters 8 and 9) |
 | Programs hidden with XOR and ADD keys, and the emulation of shellcode | Ligh et al. (2010, Chapter 6) |
+| Shellcode that is found by what it does when it is run | Polychronakis et al. (2010) |
 | Rules in a part of the YARA language | Ligh et al. (2010, Chapter 3); Tiepolo and Sorensen (2026, Chapter 9) |
 | The compiled form of VBA macros (p-code) and VBA stomping | Kleymenov and Thabet (2022, Chapter 10); Bontchev (n.d.) |
 | Files that are alike | Saxe and Sanders (2018, Chapter 5) |
@@ -881,7 +887,7 @@ The techniques of this program were taken from the books and papers below, and f
 | Loops, bytes and layers in PowerShell | Chai et al. (2022); Xiong et al. (2022) |
 | QR codes in pictures, messages and PDFs | Ford and Berry (2024); Yong et al. (2019) |
 | Measuring every check on files that are known to be harmful or ordinary | Roddie et al. (2023, Chapter 11); Saha et al. (2024); Saxe and Sanders (2018, Chapter 7) |
-| The files that the checks were measured on | Garfinkel et al. (2009); Hidden (n.d.); InQuest (n.d.-a, n.d.-b); Nejati et al. (2026); Petrak (n.d.); Zhou et al. (2026); Apache SpamAssassin (n.d.) |
+| The files that the checks were measured on | Garfinkel et al. (2009); Hidden (n.d.); InQuest (n.d.-a, n.d.-b); Nejati et al. (2026); Petrak (n.d.); Zhou et al. (2026); Apache SpamAssassin (n.d.); OffSec (n.d.) |
 
 
 
@@ -925,7 +931,11 @@ Moog, M., Demmel, M., Backes, M., & Fass, A. (2021). Statically detecting JavaSc
 
 Nejati, F., Rabbani, M., Eskandarian, M., Mirani, M., Piya, G., Opushnyev, I., Ghorbani, A. A., & Dadkhah, S. (2026). *CIC-Trap4Phish: A unified multi-format dataset for phishing and quishing attachment detection*. arXiv. https://doi.org/10.48550/arXiv.2602.09015
 
+OffSec. (n.d.). *Exploit Database: Shellcodes* [Data set]. https://www.exploit-db.com/shellcodes
+
 Petrak, H. (n.d.). *javascript-malware-collection* [Data set]. GitHub. https://github.com/HynekPetrak/javascript-malware-collection
+
+Polychronakis, M., Anagnostakis, K. G., & Markatos, E. P. (2010). Comprehensive shellcode detection using runtime heuristics. In *Proceedings of the 26th Annual Computer Security Applications Conference (ACSAC '10)* (pp. 287–296). Association for Computing Machinery. https://doi.org/10.1145/1920261.1920305
 
 Roddie, M., Deyalsingh, J., & Katz, G. J. (2023). *Practical threat detection engineering: A hands-on guide to planning, developing, and validating detection capabilities*. Packt Publishing.
 

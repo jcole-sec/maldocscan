@@ -253,6 +253,75 @@ pub fn scan(data: &[u8]) -> Vec<Hit> {
     kept
 }
 
+/// The most places at which a read of the process block is tried.
+const MOST_TRIED: usize = 24;
+/// How many bytes before such a place a run is started from at the most.
+const BEFORE: usize = 16;
+/// The most steps of a run that looks for shellcode.
+const STEPS_OF_SEARCH: u64 = 400_000;
+const FOUND_BY_RUNNING: &str = "code that looks for the libraries of Windows, found by running it";
+
+/// Whether an instruction that reads from the segment of the thread starts here: `mov` or
+/// `push` with the prefix `FS`, from the address 0x30, where the process block is named, or
+/// from an address in a register. `add` and `xor` into an empty register read as well.
+fn reads_thread_block(bytes: &[u8]) -> bool {
+    let from_0x30 = |rest: &[u8]| rest.starts_with(&[0x30, 0, 0, 0]);
+    match bytes {
+        [0x64, 0xa1, rest @ ..] => from_0x30(rest),
+        [0x64, 0x8b | 0x03 | 0x33 | 0xff, modrm, rest @ ..] => {
+            let (way, register, base) = (modrm >> 6, (modrm >> 3) & 7, modrm & 7);
+            // `FF /6` is `push`; with `mov`, `add` and `xor` every register can take the value
+            let reads = bytes[1] != 0xff || register == 6;
+            reads
+                && match (way, base) {
+                    (0, 5) => from_0x30(rest),
+                    (0, 4) | (3, _) => false,
+                    (0, _) => true,
+                    (1, 4) => rest.get(1) == Some(&0x30),
+                    (1, _) => rest.first() == Some(&0x30),
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+/// Shellcode that no pattern marks, found by what it does (Polychronakis et al., 2010).
+///
+/// Shellcode for Windows has to find the libraries of the process, and the way that works
+/// everywhere is to read the process block through the segment of the thread. The bytes are
+/// run from each place where such a read stands, and from the bytes before it, which set
+/// the registers. A run counts if it reads the list of loaded libraries and then the names
+/// of the functions of one, or calls a function: bytes that are not code do not do that.
+pub fn found_by_running(data: &[u8]) -> Vec<Hit> {
+    let data = &data[..data.len().min(MOST_SEARCHED)];
+    let mut found: Vec<Hit> = Vec::new();
+    let mut tried = 0;
+    let mut at = 0;
+    while at + 3 <= data.len() && tried < MOST_TRIED && found.len() < 2 {
+        if data[at] != 0x64 || !reads_thread_block(&data[at..]) {
+            at += 1;
+            continue;
+        }
+        tried += 1;
+        for before in 0..=BEFORE.min(at) {
+            let start = at - before;
+            let run = crate::emulate::run(data, start, STEPS_OF_SEARCH);
+            if run.read_libraries && (run.read_names || !run.calls.is_empty()) {
+                found.push(Hit {
+                    what: FOUND_BY_RUNNING,
+                    at: start,
+                    key: 0,
+                    length: 8,
+                });
+                break;
+            }
+        }
+        at += 1;
+    }
+    found
+}
+
 /// Where `needle` is in the data under a one-byte XOR key, and the key. Zero: as it is.
 pub fn under_key(data: &[u8], needle: &[u8]) -> Option<(usize, u8)> {
     let data = &data[..data.len().min(MOST_SEARCHED)];
@@ -475,7 +544,10 @@ pub fn emulated(data: &[u8], hits: &[Hit]) -> Option<Ran> {
 
 pub fn note(features: &mut DocumentFeatures, place: &str, bytes: &[u8]) -> bool {
     let mut noted = false;
-    let hits = scan(bytes);
+    let mut hits = scan(bytes);
+    if hits.is_empty() {
+        hits = found_by_running(bytes);
+    }
     if !hits.is_empty() {
         let mut shown: Vec<String> = Vec::new();
         for hit in hits.iter().take(4) {
@@ -793,5 +865,100 @@ mod tests {
         note(&mut features, "object 1", &code);
         assert!(features.has("shellcode"));
         assert!(!features.has("shellcode_behavior"));
+    }
+}
+
+#[cfg(test)]
+mod by_running {
+    use super::*;
+
+    /// Shellcode that no pattern marks: the address of the process block is put into a
+    /// register first, the list of libraries is walked, and the names of the functions of
+    /// the third library are read.
+    const WALK: &[u8] = &[
+        0x6a, 0x30, 0x59, // push 0x30; pop ecx
+        0x64, 0x8b, 0x01, // mov eax, fs:[ecx]
+        0x8b, 0x40, 0x0c, // mov eax, [eax+0x0c]
+        0x8b, 0x40, 0x14, // mov eax, [eax+0x14]
+        0x8b, 0x00, 0x8b, 0x00, // mov eax, [eax] (twice)
+        0x8b, 0x40, 0x10, // mov eax, [eax+0x10]: the base of the library
+        0x8b, 0x58, 0x3c, 0x01, 0xc3, // mov ebx, [eax+0x3c]; add ebx, eax
+        0x8b, 0x5b, 0x78, 0x01, 0xc3, // mov ebx, [ebx+0x78]; add ebx, eax
+        0x8b, 0x73, 0x20, 0x01, 0xc6, // mov esi, [ebx+0x20]; add esi, eax
+        0x8b, 0x0e, 0x01, 0xc1, // mov ecx, [esi]; add ecx, eax
+        0x8b, 0x11, // mov edx, [ecx]: the first letters of a name
+        0xf4, // hlt
+    ];
+
+    /// Bytes that are not code, of a fixed kind.
+    fn filler(count: u32, factor: u32) -> Vec<u8> {
+        (0..count)
+            .map(|at| (at.wrapping_mul(factor) >> 9) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn a_read_of_the_thread_block_is_told() {
+        for bytes in [
+            &[0x64, 0xa1, 0x30, 0, 0, 0][..],
+            &[0x64, 0x8b, 0x01],
+            &[0x64, 0x8b, 0x41, 0x30],
+            &[0x64, 0x8b, 0x3d, 0x30, 0, 0, 0],
+            &[0x64, 0x03, 0x40, 0x30],
+            &[0x64, 0xff, 0x35, 0x30, 0, 0, 0],
+            &[0x64, 0xff, 0x31],
+            &[0x64, 0x8b, 0x44, 0x24, 0x30],
+        ] {
+            assert!(reads_thread_block(bytes), "{bytes:02x?}");
+        }
+        for bytes in [
+            &[0x64, 0xa1, 0x18, 0, 0, 0][..],
+            &[0x64, 0x8b, 0x41, 0x18],
+            &[0x64, 0x8b, 0xc1],
+            &[0x64, 0xff, 0x11],
+            &[0x64, 0x6c, 0x6c, 0x00],
+            &[0x64],
+        ] {
+            assert!(!reads_thread_block(bytes), "{bytes:02x?}");
+        }
+    }
+
+    #[test]
+    fn shellcode_that_no_pattern_marks_is_found_by_running_it() {
+        let mut data = filler(3_000, 2_654_435_761);
+        data.extend_from_slice(WALK);
+        data.extend(filler(3_000, 40_503));
+        assert!(scan(&data).is_empty());
+        let found = found_by_running(&data);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].at, found[0].what), (3_000, FOUND_BY_RUNNING));
+
+        let mut features = DocumentFeatures::default();
+        assert!(note(&mut features, "object 1", &data));
+        assert_eq!(features.indicators[0].id, "shellcode");
+        assert_eq!(
+            features.indicators[0].evidence,
+            ["object 1: code that looks for the libraries of Windows, found by running it at 0xbb8"]
+        );
+        assert_eq!(features.indicators[1].id, "shellcode_behavior");
+    }
+
+    #[test]
+    fn bytes_that_only_read_the_thread_block_are_not_shellcode() {
+        // The read alone, and the walk without the names
+        let mut data = filler(3_000, 2_654_435_761);
+        data.extend_from_slice(&WALK[..19]);
+        data.push(0xf4);
+        data.extend(filler(3_000, 40_503));
+        assert!(found_by_running(&data).is_empty());
+        // Many places that start like such a read, in bytes that are not code
+        let mut many = Vec::new();
+        for at in 0..2_000u32 {
+            many.extend_from_slice(&[0x64, 0x8b, 0x01]);
+            many.extend(filler(13, at | 1));
+        }
+        assert!(found_by_running(&many).is_empty());
+        let mut features = DocumentFeatures::default();
+        assert!(!note(&mut features, "object 1", &many));
     }
 }
