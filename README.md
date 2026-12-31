@@ -58,6 +58,20 @@ flowchart LR
     J --> K[JSON and text report]
 ```
 
+### A file of two kinds
+
+The kind of a file is told from its content, whatever it is named. But the programs that open files do not all go by the first bytes: a PDF reader takes the mark `%PDF` anywhere in the first 1,024 bytes, a ZIP file and so an Office document is read from the directory at its end, and the program that runs HTML applications (`mshta`) looks for script in any file it is given. One file can so be two kinds at once, or one kind behind the first bytes of another, and a scanner that goes by the first bytes reads the harmless one (Jana & Shmatikov, 2012; Koch et al., 2022). Such a file is read as each kind that it is, and what every reading finds is reported, with the reading named before it. Each line of the table was tested with harmless files, 13 in all. Before this was done, every one of them hid its script, macro or form.
+
+| What a file is | How it is read |
+|---|---|
+| A PDF that starts as an RTF file, an email message, a page or a ZIP file starts | As that kind and as a PDF. What starts as a ZIP file and holds no file is a PDF only |
+| A PDF with an Office document or an archive after it | As a PDF and as a ZIP file, if the ZIP file ends where the file ends. A ZIP file that a PDF or an OLE file holds as one of its own parts is read as that part |
+| A shortcut with script after it, which the shortcut runs with `mshta` from its own file | As a shortcut and as an HTML application |
+| A file that is named `.hta` and has script after other bytes, such as the start of a picture | As an HTML application |
+| A page after a long comment or many empty lines, a page in UTF-16, a page without the tags a page starts with that is named `.htm` or `.html` | As a page. Text in UTF-16 that starts with a byte order mark is read as the text it is, in every kind of file |
+
+`file_of_two_kinds` (4) says that the file was read as a second kind, and the evidence says as which. An archive whose first file is a PDF that is stored without packing is an archive and nothing else: the PDF is read as a file of the archive.
+
 ### PDF files
 
 ```mermaid
@@ -142,7 +156,7 @@ A PDF can carry other files, and a reader can be made to save or open them. Ever
 
 | What is examined | How |
 |---|---|
-| Embedded objects | The data of every `\objdata` group is read, also when its hex digits are mixed with control words, braces, line ends or raw `\bin` bytes to hide it. The class of the object and its size are reported |
+| Embedded objects | The data of every `\objdata` group is read, also when its hex digits are mixed with control words, braces, line ends or raw `\bin` bytes to hide it. Readers differ in whether the digits in a group inside the object that starts with `\*` are data: the reading that gives an object is taken, and both are searched. 29 harmless files that hide a packaged script in such ways were tried, and each is read. The class of the object and its size are reported |
 | Equation Editor | An object of the class `Equation`, or one that holds the class identifier of the Equation Editor, which the exploits of CVE-2017-11882 and CVE-2018-0802 use |
 | Link objects | `OLE2Link` objects, which load content from an address as the exploit of CVE-2017-0199 does, and objects that update by themselves (`\objupdate`) |
 | Packaged files | A file embedded with the Packager: its name, size, SHA-256 and what its first bytes show it to be (program, script, shortcut and others) |
@@ -630,6 +644,7 @@ Where this differs from YARA: `filesize` is the size of what the rule is matched
 - The embedded files, the JavaScript and the links of an encrypted PDF that could not be opened are not read
 - A ZIP file of more than 4 GB (ZIP64), entries that are packed in another way than Deflate, and archives in several volumes are not read
 - A file that is none of the kinds that are read is refused. A file is read as a PDF if it is named `.pdf` or has a mark of a PDF (`%PDF` near its start, `endobj` or `startxref`)
+- A file is read as a second kind only in the ways that are listed under A file of two kinds. A file that is at once two kinds that are not listed there, such as a picture with script that another program takes from it, is read as one kind. No copy of Office, of a PDF reader or of a mail program was at hand: what those programs do with a file that breaks the rules is taken from the papers that are named, and the program reads every reading they describe
 - The score is a help for sorting files, not a verdict. A low score does not show that a file is harmless
 
 ## Install
@@ -752,6 +767,7 @@ The techniques of this program were taken from the books and papers below, and f
 | Techniques of MITRE ATT&CK on the indicators | MITRE Corporation (n.d.) |
 | Reading a message in every way a mail program reads it | Zhang et al. (2024) |
 | Reading a ZIP file from its directory and from its entries | Jana and Shmatikov (2012); You et al. (2025) |
+| Reading a file as every kind of file that it is | Jana and Shmatikov (2012); Koch et al. (2022) |
 | Reading a PDF as a reader reads it, and testing the program with files that a reader and a scanner read in different ways | Carmony et al. (2016); Ehteshamifar et al. (2019); Jana and Shmatikov (2012) |
 | Following Excel 4.0 macros from their start | Ruaro et al. (2022); Yang et al. (2025) |
 | Loops, bytes and layers in PowerShell | Chai et al. (2022); Xiong et al. (2022) |
@@ -782,6 +798,8 @@ InQuest. (n.d.-b). *microsoft-office-macro-clustering* [Data set]. GitHub. https
 Jana, S., & Shmatikov, V. (2012). Abusing file processing in malware detectors for fun and profit. In *2012 IEEE Symposium on Security and Privacy* (pp. 80–94). IEEE. https://doi.org/10.1109/SP.2012.15
 
 Kleymenov, A., & Thabet, A. (2022). *Mastering malware analysis: A malware analyst's practical guide to combating malicious software, APT, cybercrime, and IoT attacks* (2nd ed.). Packt Publishing.
+
+Koch, L., Oesch, S., Adkisson, M., Erwin, S., Weber, B., & Chaulagain, A. (2022). Toward the detection of polyglot files. In *Proceedings of the 15th Workshop on Cyber Security Experimentation and Test (CSET '22)* (pp. 120–128). Association for Computing Machinery. https://arxiv.org/abs/2203.07561
 
 Ligh, M. H., Adair, S., Hartstein, B., & Richard, M. (2010). *Malware analyst's cookbook and DVD: Tools and techniques for fighting malicious code*. Wiley.
 
