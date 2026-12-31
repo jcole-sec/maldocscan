@@ -15,6 +15,7 @@ mod archive;
 mod attack;
 mod cells;
 mod cfb;
+mod conceal;
 mod crypt;
 mod decode;
 mod document;
