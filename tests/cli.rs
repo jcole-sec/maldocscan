@@ -1668,3 +1668,98 @@ fn a_pdf_that_is_little_more_than_a_link_is_a_lure() {
     assert_eq!(report["triage"]["severity"], "informational");
     assert_eq!(report["features"]["click_targets"], serde_json::json!([]));
 }
+
+/// A script that hides its code in the ways of the programs that are made for it: its
+/// names are numbers, its text is in a table and is asked for by number, and the names
+/// of the parts of objects are text.
+fn hidden_script() -> String {
+    let table = (0..40)
+        .map(|n| format!("'w{n}'"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let calls: String = (0..25)
+        .map(|n| {
+            format!(
+                "var _0x5a{n:02x}=_0x1b{n:02x}[_0x2c1e(0x{n:x})](_0x2c1e(0x{:x}));",
+                n + 1
+            )
+        })
+        .collect();
+    format!(
+        "var _0x4b37=[{table}];function _0x2c1e(_0x1a,_0x1b){{return _0x4b37[_0x1a-0x0];}}{calls}"
+    )
+}
+
+#[test]
+fn what_hides_the_code_of_a_script_is_told_technique_by_technique() {
+    let folder = folder("hidden_script");
+    let hidden = hidden_script();
+
+    // A script file
+    let report = report_of(&folder, "a.js", hidden.as_bytes());
+    assert_eq!(report["file_type"], "script");
+    assert_eq!(indicators(&report), ["js_made_names", "js_text_from_table"]);
+    assert!(evidence(&report, "js_made_names")[0]
+        .starts_with("the script: 54 names are numbers, such as _0x4b37, _0x2c1e, _0x1a"));
+    assert_eq!(
+        evidence(&report, "js_text_from_table"),
+        ["the script: the script has a long list, and text is asked for by its number 50 times"]
+    );
+    assert_eq!(report["triage"]["severity"], "medium");
+    assert!(report["triage"]["attack"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|technique| technique["id"] == "T1027"));
+
+    // The same script in a PDF and in a page
+    let mut objects = vec![(
+        1,
+        "<< /Type /Catalog /Pages 2 0 R /OpenAction 4 0 R >>".to_string(),
+    )];
+    objects.extend(
+        PAGES
+            .iter()
+            .map(|(number, body)| (*number, body.to_string())),
+    );
+    objects.push((
+        4,
+        "<< /Type /Action /S /JavaScript /JS 5 0 R >>".to_string(),
+    ));
+    objects.push((
+        5,
+        format!(
+            "<< /Length {} >>\nstream\n{hidden}\nendstream",
+            hidden.len()
+        ),
+    ));
+    let objects: Vec<(u32, &str)> = objects
+        .iter()
+        .map(|(number, body)| (*number, body.as_str()))
+        .collect();
+    let report = report_of(&folder, "b.pdf", &pdf(&objects));
+    assert!(evidence(&report, "js_made_names")[0].starts_with("JavaScript in object 4: 54 names"));
+    assert_eq!(evidence(&report, "js_text_from_table").len(), 1);
+
+    let page = format!("<html><body><p>Invoice</p><script>var shown = 1;</script><script>{hidden}</script></body></html>");
+    let report = report_of(&folder, "c.html", page.as_bytes());
+    assert!(evidence(&report, "js_made_names")[0].starts_with("the page, script 2: 54 names"));
+    // In a page the techniques are reported and do not add to the score: ordinary pages
+    // hide their scripts as well. An HTML application is run like a script file
+    assert_eq!(report["triage"]["severity"], "informational");
+    let application = page.replace("<body>", "<head><hta:application id=\"a\"/></head><body>");
+    let report = report_of(&folder, "f.hta", application.as_bytes());
+    assert_eq!(evidence(&report, "js_made_names").len(), 1);
+    assert_ne!(report["triage"]["severity"], "informational");
+
+    // A script as a person writes it, and a script in another language
+    let plain = "// Shows the total of an order\r\nfunction showTotal(order, customer) {\r\n  var total = order.price * order.count;\r\n  if (customer.isMember === true) { total = total - customer.discount; }\r\n  document.getElementById(\"total\").innerHTML = \"Total: \" + total;\r\n  return total;\r\n}\r\n".repeat(40);
+    let report = report_of(&folder, "d.js", plain.as_bytes());
+    assert_eq!(indicators(&report), Vec::<String>::new());
+    assert_eq!(report["triage"]["severity"], "informational");
+    let other: String = (0..12)
+        .map(|n| format!("Set s{n} = CreateObject(\"Scrip\" + \"ting.D\" + \"ict\")\r\n"))
+        .collect();
+    let report = report_of(&folder, "e.vbs", other.as_bytes());
+    assert_eq!(indicators(&report), Vec::<String>::new());
+}

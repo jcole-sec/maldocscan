@@ -230,6 +230,7 @@ fn text_found(
         }
     }
     script::checks(features, &format!("unpacked text ({chain})"), &text);
+    crate::obfuscation::checks(features, &format!("unpacked text ({chain})"), &text);
     features.decoded.push(Decoded {
         chain: chain.to_string(),
         size: text.len() as u64,

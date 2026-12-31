@@ -272,6 +272,10 @@ fn description(text: &str) -> &'static str {
         "Windows Script File"
     } else if lower.trim_start().starts_with("#@~^") {
         "Encoded script (JScript.Encode or VBScript.Encode)"
+    } else if crate::obfuscation::is_javascript(text) {
+        // What the words of the script show comes before the names it uses: a script in
+        // JScript names `CreateObject` and the commands of PowerShell as others do
+        "JScript or JavaScript file"
     } else if has(&["@echo off", "\nset ", "%comspec%", "\ngoto ", "%~"]) || lower.starts_with("@")
     {
         "Batch file"
@@ -335,6 +339,7 @@ pub fn examine(data: &[u8]) -> DocumentFeatures {
         }
     }
     checks(&mut features, "the script", &text);
+    crate::obfuscation::checks(&mut features, "the script", &text);
     // A script of one very long line is packed or put together by a program
     let longest = text.lines().map(str::len).max().unwrap_or(0);
     if longest >= 5_000 && text.lines().count() <= 20 {
@@ -402,6 +407,34 @@ mod tests {
                 "the script: -ep bypass"
             ]
         );
+    }
+
+    #[test]
+    fn a_script_is_named_by_its_words_and_what_hides_its_code_is_noted() {
+        // A script in JScript that names what scripts in other languages name
+        let dropper = examine(
+            b"var shell = WScript.CreateObject(\"WScript.Shell\");\r\nvar command = \"powershell -nop Invoke-Expression $env:a\";\r\nfunction start(text) { return shell.Run(text, 0); }\r\nstart(command);\r\n",
+        );
+        assert_eq!(dropper.description, "JScript or JavaScript file");
+        let visual_basic = examine(
+            b"Dim shell : Set shell = CreateObject(\"WScript.Shell\")\r\nFunction start(text)\r\n  start = shell.Run(text, 0)\r\nEnd Function\r\n",
+        );
+        assert_eq!(visual_basic.description, "VBScript file");
+
+        let pieces: String = (0..12)
+            .map(|n| format!("var s{n} = new ActiveXObject(\"WScr\" + \"ipt.S\" + \"hell\");\r\n"))
+            .collect();
+        let hidden = examine(pieces.as_bytes());
+        assert_eq!(ids(&hidden), ["js_text_in_pieces"]);
+        assert_eq!(
+            hidden.indicators[0].evidence,
+            ["the script: 24 joins of two small texts, such as \"WScr\" + \"ipt.S\""]
+        );
+        // The same in VBScript is not read as JavaScript
+        let pieces: String = (0..12)
+            .map(|n| format!("Set s{n} = CreateObject(\"WScr\" + \"ipt.S\" + \"hell\")\r\n"))
+            .collect();
+        assert_eq!(ids(&examine(pieces.as_bytes())), Vec::<&str>::new());
     }
 
     #[test]
