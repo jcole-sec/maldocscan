@@ -144,6 +144,7 @@ const OF: &[(&str, &[&str])] = &[
     ("script_injects_code", &["T1055"]),
     ("script_obfuscation", &["T1027"]),
     ("script_persistence", &["T1547.001"]),
+    ("sender_ambiguity", &["T1684.002"]),
     ("script_runs_program", &["T1059"]),
     ("setting_content_command", &["T1204.002"]),
     ("share_link", &["T1187"]),

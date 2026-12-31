@@ -1003,6 +1003,117 @@ fn address_domain(value: &str) -> Option<String> {
     Some(domain.trim_matches('.').to_ascii_lowercase()).filter(|domain| !domain.is_empty())
 }
 
+/// A header line with what stands in quotation marks taken out.
+fn outside_quotes(value: &str) -> String {
+    let mut kept = String::new();
+    let (mut quoted, mut escaped) = (false, false);
+    for character in value.chars() {
+        match character {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ if !quoted => kept.push(character),
+            _ => {}
+        }
+    }
+    kept
+}
+
+/// The ways in which the `From` lines of a message can be read as more than one sender
+/// (Shen et al., 2021). Each is a sentence for the report.
+fn sender_ambiguities(lines: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    let address = |value: &str| {
+        let value = value.rsplit('<').next().unwrap_or(value);
+        let end = value.find('>').unwrap_or(value.len());
+        value[..end]
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    };
+    // More than one line: one program takes the first and another the last
+    let mut senders: Vec<String> = lines.iter().map(|line| address(&words(line))).collect();
+    senders.dedup();
+    if senders.len() > 1 {
+        found.push(format!(
+            "{} From lines that name different senders: {}",
+            lines.len(),
+            senders.join(" and ")
+        ));
+    }
+    for line in lines {
+        let read = words(line);
+        let plain = outside_quotes(&read);
+        // More than one address in a line
+        let in_brackets: Vec<&str> = plain
+            .split('<')
+            .skip(1)
+            .map(|part| part.split('>').next().unwrap_or("").trim())
+            .collect();
+        let bare = plain
+            .split(|character: char| character.is_whitespace() || character == ',')
+            .filter(|word| word.contains('@') && !word.starts_with('@'))
+            .count();
+        if in_brackets.len() > 1 && in_brackets.iter().any(|address| address.is_empty()) {
+            found.push("an empty address before the address of the sender".to_string());
+        } else if in_brackets.len() > 1 || (in_brackets.is_empty() && bare > 1) {
+            found.push(format!(
+                "{} addresses in one From line",
+                in_brackets.len().max(bare)
+            ));
+        }
+        // <@a.example,@b.example:user@c.example>: an old way to write a route, of which a
+        // program may take the first domain
+        if in_brackets
+            .iter()
+            .any(|address| address.starts_with('@') && address.contains(':'))
+        {
+            found.push("a route before the address of the sender".to_string());
+        }
+        if line.contains('\0') {
+            found.push("a NUL character, at which some programs stop reading".to_string());
+        }
+        if read
+            .chars()
+            .any(|character| matches!(character, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        {
+            found.push("a character that turns the direction of the text".to_string());
+        }
+        // Characters that are not shown, between letters: a name that reads as a known one
+        // and is not found as it
+        let characters: Vec<char> = read.chars().collect();
+        let unseen = |character: char| {
+            matches!(
+                character,
+                '\u{ad}' | '\u{180e}' | '\u{200b}' | '\u{200c}' | '\u{2060}' | '\u{feff}'
+            )
+        };
+        let inside = (1..characters.len().saturating_sub(1)).any(|at| {
+            unseen(characters[at])
+                && characters[..at]
+                    .iter()
+                    .rev()
+                    .find(|character| !unseen(**character))
+                    .is_some_and(|before| before.is_alphanumeric())
+                && characters[at + 1..]
+                    .iter()
+                    .find(|character| !unseen(**character))
+                    .is_some_and(|after| after.is_alphanumeric())
+        });
+        if inside {
+            found.push("characters that are not shown inside the name of the sender".to_string());
+        }
+        // The address is there only after an encoded word is decoded
+        let word = Regex::new(r"=\?[^?\s]+\?[bBqQ]\?[^?\s]*\?=").expect("a fixed pattern");
+        let unread = word.replace_all(line, "");
+        if !unread.contains('@') && plain.contains('@') && !line.contains('<') {
+            found.push("the address of the sender is written as an encoded word".to_string());
+        }
+    }
+    found.dedup();
+    found
+}
+
 /// The last two labels of a domain, by which two domains of one owner are told to belong
 /// together: `mail.example.com` and `example.com`.
 fn owner(domain: &str) -> String {
@@ -1061,6 +1172,14 @@ fn header_checks(features: &mut DocumentFeatures, top: &Part) {
         }
     }
 
+    for what in sender_ambiguities(&top.all("from")) {
+        features.found(
+            "sender_ambiguity",
+            "The line that names the sender can be read in more than one way. The checks of the sender are made for one reading, and a mail program may show another",
+            3,
+            &what,
+        );
+    }
     let from = top.header("from").map(words).unwrap_or_default();
     let from_domain = address_domain(&from);
     if let Some(domain) = &from_domain {
@@ -1495,6 +1614,63 @@ mod tests {
         assert!(!features.text.contains("after the end"));
         assert_eq!(features.parts.len(), 5);
         assert!(features.analysis_notes.is_empty());
+    }
+
+    #[test]
+    fn a_sender_that_can_be_read_in_two_ways_is_found() {
+        let said = |from: &str| {
+            let message =
+                format!("{from}\r\nTo: b@receiver.test\r\nSubject: Hello\r\n\r\nText.\r\n");
+            let features = examine(message.as_bytes());
+            evidence(&features, "sender_ambiguity")
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            said("From: Oscar <oscar@attack.test>\r\nFrom: Admin <admin@bank.test>"),
+            ["2 From lines that name different senders: oscar@attack.test and admin@bank.test"]
+        );
+        assert_eq!(
+            said("From: <alice@bank.test>, <oscar@attack.test>"),
+            ["2 addresses in one From line"]
+        );
+        assert_eq!(
+            said("From: alice@bank.test, oscar@attack.test"),
+            ["2 addresses in one From line"]
+        );
+        assert_eq!(
+            said("From: \"Play Now\" <><info@attack.test>"),
+            ["an empty address before the address of the sender"]
+        );
+        assert_eq!(
+            said("From: <@bank.test,@other.test:admin@attack.test>"),
+            ["a route before the address of the sender"]
+        );
+        assert_eq!(
+            said("From: =?utf-8?b?4oCubW9jLmtuYWJA4oCtYWxpY2U=?= <oscar@attack.test>"),
+            ["a character that turns the direction of the text"]
+        );
+        assert_eq!(
+            said("From: \"Pay\u{200b}Pal Ser\u{200b}vice\" <oscar@attack.test>"),
+            ["characters that are not shown inside the name of the sender"]
+        );
+        assert_eq!(
+            said("From: =?utf-8?b?YWxpY2VAYmFuay50ZXN0?="),
+            ["the address of the sender is written as an encoded word"]
+        );
+        // What ordinary messages have
+        for from in [
+            "From: Alice Example <alice@bank.test>",
+            "From: \"Example, Alice (Sales) <team>\" <alice@bank.test>",
+            "From: alice@bank.test (Alice Example)",
+            "From: =?utf-8?q?Caf=C3=A9_Example?= <alice@bank.test>",
+            "From: Alice <alice@bank.test>\r\nFrom: Alice <alice@bank.test>",
+            "From: Team \u{1f938}\u{200d}\u{2640}\u{fe0f} <alice@bank.test>",
+            "To: someone@else.test",
+        ] {
+            assert_eq!(said(from), Vec::<String>::new(), "{from}");
+        }
     }
 
     #[test]
