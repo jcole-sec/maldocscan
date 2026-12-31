@@ -102,6 +102,23 @@ fn from_directory(data: &[u8]) -> Option<(Vec<Entry>, usize)> {
         .find_map(|end| directory_at(data, end))
 }
 
+/// Where the data of an entry starts in the file.
+pub fn data_start(data: &[u8], entry: &Entry) -> Option<usize> {
+    Some(entry.at + 30 + u16_at(data, entry.at + 26)? + u16_at(data, entry.at + 28)?)
+}
+
+/// Where a ZIP file that is read from its end stops: after its end record and the comment
+/// of that record. `None` if the bytes have no directory.
+pub fn end(data: &[u8]) -> Option<usize> {
+    let earliest = data.len().saturating_sub(22 + 65_535);
+    (earliest..=data.len().checked_sub(22)?)
+        .rev()
+        .filter(|&at| data[at..].starts_with(b"PK\x05\x06"))
+        .take(16)
+        .find(|&end| directory_at(data, end).is_some())
+        .and_then(|end| Some(end + 22 + u16_at(data, end + 20)?))
+}
+
 /// Whether the bytes end as a ZIP file ends: with a directory that lists entries. A ZIP file
 /// is read from its end, so it stays one with other bytes before it or with a first entry
 /// that is damaged.

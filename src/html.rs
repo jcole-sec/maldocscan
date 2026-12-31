@@ -276,6 +276,23 @@ fn svg_has_script(text: &str) -> bool {
 
 /// Whether the bytes start as an HTML page or an SVG picture does.
 pub fn is_page(data: &[u8]) -> bool {
+    // White space and comments before the first tag, however long, are passed over: a
+    // browser passes over them as well
+    let mut data = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data);
+    loop {
+        let blank = data
+            .iter()
+            .position(|byte| !byte.is_ascii_whitespace())
+            .unwrap_or(data.len());
+        data = &data[blank..];
+        let comment = data
+            .strip_prefix(b"<!--")
+            .and_then(|rest| rest.windows(3).position(|mark| mark == b"-->"));
+        match comment {
+            Some(length) if !data[4 + length + 3..].is_empty() => data = &data[4 + length + 3..],
+            _ => break,
+        }
+    }
     let start = String::from_utf8_lossy(&data[..data.len().min(2048)]).to_ascii_lowercase();
     let start = start.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
     [
@@ -291,6 +308,49 @@ pub fn is_page(data: &[u8]) -> bool {
     .any(|tag| start.starts_with(tag))
         || ((start.starts_with("<?xml") || start.starts_with("<!--"))
             && (start.contains("<svg") || start.contains("<html")))
+}
+
+/// Whether the bytes are text with tags of a page in it: a form, a link, a paragraph. For a
+/// file that is named as a page and does not start as one.
+pub fn has_tags(data: &[u8]) -> bool {
+    let start = &data[..data.len().min(65_536)];
+    let odd = start
+        .iter()
+        .filter(|byte| **byte < 9 || (14..32).contains(*byte))
+        .count();
+    let lower = start.to_ascii_lowercase();
+    let has = |tag: &[u8]| lower.windows(tag.len()).any(|found| found == tag);
+    odd * 50 <= start.len()
+        && [
+            &b"<form"[..],
+            b"<a ",
+            b"<p>",
+            b"<div",
+            b"<input",
+            b"<img",
+            b"<script",
+            b"<iframe",
+            b"<meta",
+            b"<table",
+        ]
+        .iter()
+        .any(|tag| has(tag))
+}
+
+/// Where script or an HTML application starts in bytes that are not a page from their
+/// start: the place of the first `<hta:application`, `<script` or `<html` tag. The program
+/// that runs HTML applications (mshta) looks for script in any file it is given, so a page
+/// can stand after the bytes of a shortcut, a picture or any other file.
+pub fn page_start(data: &[u8]) -> Option<usize> {
+    let lower = data.to_ascii_lowercase();
+    let place = |tag: &[u8]| lower.windows(tag.len()).position(|found| found == tag);
+    let script = place(b"<script").filter(|_| place(b"</script").is_some());
+    let application = place(b"<hta:application");
+    let start = [place(b"<html"), script, application]
+        .into_iter()
+        .flatten()
+        .min()?;
+    (script.is_some() || application.is_some()).then_some(start)
 }
 
 /// Looks at an HTML page, HTML application or SVG picture.
@@ -340,6 +400,33 @@ mod tests {
         assert!(!is_page(b"<?xml version=\"1.0\"?><note/>"));
         assert!(!is_page(b"plain text with <html> in it"));
         assert!(!is_page(b""));
+        // White space and comments before the first tag, however long
+        let mut late = b"\r\n".repeat(5000);
+        late.extend(b"<!-- a --> <!--");
+        late.extend(b" filler".repeat(1000));
+        late.extend(b"-->\n<html></html>");
+        assert!(is_page(&late));
+        assert!(!is_page(b"<!-- a comment and no more -->"));
+        assert!(!is_page(b"<!-- a comment that does not end"));
+
+        // Where script starts in other bytes, and text that has the tags of a page
+        assert_eq!(
+            page_start(b"\x00\x01junk<HTA:Application/><script>a</script>"),
+            Some(6)
+        );
+        assert_eq!(
+            page_start(b"junk <html><script>a()</script></html>"),
+            Some(5)
+        );
+        assert_eq!(page_start(b"a <script without its end"), None);
+        assert_eq!(page_start(b"junk <html><body>text</body></html>"), None);
+        assert!(has_tags(
+            b"<p>Sign in</p><form><input type=password></form>"
+        ));
+        assert!(!has_tags(b"plain text, 1 < 2"));
+        assert!(!has_tags(
+            b"\x00\x01\x02\x03<form>\x00\x00\x00\x00\x00\x01\x02"
+        ));
     }
 
     #[test]

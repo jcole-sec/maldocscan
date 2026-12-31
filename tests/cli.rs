@@ -1414,3 +1414,157 @@ fn rules_are_matched_and_techniques_are_named() {
     );
     assert!(!reports.exists() || saved(&reports, ".json").is_empty());
 }
+
+/// Runs the program on one file with the given name and bytes, and gives its report.
+fn report_of(folder: &Path, name: &str, bytes: &[u8]) -> Value {
+    let file = folder.join(name);
+    fs::write(&file, bytes).unwrap();
+    let reports = folder.join(format!("{name}_reports"));
+    let output = analyzer()
+        .arg(&file)
+        .arg("-o")
+        .arg(&reports)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{name}: {}", text(&output));
+    json(&saved(&reports, ".json")[0])
+}
+
+/// What an indicator of the document part of a report has as evidence.
+fn evidence(report: &Value, id: &str) -> Vec<String> {
+    report["document"]["indicators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|indicator| indicator["id"] == id)
+        .flat_map(|indicator| indicator["evidence"].as_array().unwrap().clone())
+        .map(|evidence| evidence.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn a_file_of_two_kinds_is_read_as_both() {
+    let folder = folder("two_kinds");
+    let two_kinds = |report: &Value| evidence(report, "file_of_two_kinds");
+
+    // A PDF that starts as another kind of file: a reader takes the mark of a PDF anywhere
+    // in the first 1,024 bytes
+    for (name, start, kind) in [
+        ("a.rtf", &b"{\\rtf1 }\n"[..], "rtf"),
+        (
+            "b.eml",
+            b"From: a@example.test\nTo: b@example.test\nSubject: x\n\n",
+            "mime",
+        ),
+        ("c.html", b"<html><!--\n", "html"),
+    ] {
+        let mut bytes = start.to_vec();
+        bytes.extend(harmful());
+        let report = report_of(&folder, name, &bytes);
+        assert_eq!(report["file_type"], kind);
+        assert_eq!(
+            two_kinds(&report),
+            ["a PDF, by the mark in its first bytes"]
+        );
+        assert!(indicators(&report).contains(&"script_runs_program".to_string()));
+        assert_eq!(report["triage"]["severity"], "high", "{name}");
+    }
+    // What starts as a ZIP file and has no file in it is read as the PDF that it is
+    let mut bytes = b"PK\x03\x04".to_vec();
+    bytes.extend([0u8; 60]);
+    bytes.extend(harmful());
+    assert_eq!(report_of(&folder, "d.pdf", &bytes)["file_type"], "pdf");
+
+    // A PDF with a document after it, which Office reads from its end
+    let mut bytes = harmless();
+    bytes.extend(word_with_macros());
+    let report = report_of(&folder, "e.docm", &bytes);
+    assert_eq!(report["file_type"], "pdf");
+    assert_eq!(
+        two_kinds(&report),
+        ["a ZIP file, by the directory at its end"]
+    );
+    assert!(indicators(&report).contains(&"vba_macros".to_string()));
+
+    // An archive whose first file is a stored PDF is an archive and nothing else
+    let report = report_of(&folder, "f.zip", &zip(&[("a.pdf", &harmless())]));
+    assert_eq!(report["file_type"], "archive");
+    assert_eq!(two_kinds(&report), Vec::<String>::new());
+    // And an ordinary PDF is a PDF and nothing else
+    assert!(report_of(&folder, "g.pdf", &harmless())["document"].is_null());
+
+    // Script after other bytes, in a file that is named as an HTML application
+    let application = b"<html><head><hta:application id=\"a\"/><script language=\"VBScript\">CreateObject(\"WScript.Shell\").Run \"calc\"</script></head></html>";
+    let mut bytes = vec![0u8, 1, 2, 3, 0x89, b'P', b'N', b'G'];
+    bytes.resize(700, 0);
+    bytes.extend(application);
+    let report = report_of(&folder, "h.hta", &bytes);
+    assert_eq!(report["file_type"], "html");
+    assert_eq!(
+        two_kinds(&report),
+        ["an HTML application, after 700 other bytes"]
+    );
+    assert!(indicators(&report).contains(&"html_runs_program".to_string()));
+
+    // A page in UTF-16, a page after a long comment, and a page that is one by its name only
+    let page = "<html><body><form action=\"http://example.test/x\"><input type=\"password\"></form></body></html>";
+    let mut wide = vec![0xff, 0xfe];
+    wide.extend(page.encode_utf16().flat_map(u16::to_le_bytes));
+    let long = format!("<!--{}-->\r\n{page}", " filler".repeat(2000));
+    let bare =
+        "<p>Sign in</p><form action=\"http://example.test/x\"><input type=\"password\"></form>";
+    for (name, bytes) in [
+        ("i.html", wide.as_slice()),
+        ("j.html", long.as_bytes()),
+        ("k.htm", bare.as_bytes()),
+    ] {
+        let report = report_of(&folder, name, bytes);
+        assert_eq!(report["file_type"], "html", "{name}");
+        assert!(indicators(&report).contains(&"credential_form".to_string()));
+        assert_eq!(two_kinds(&report), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_zip_file_with_bytes_before_it_and_a_document_in_one_xml_file_are_read() {
+    let folder = folder("containers");
+    // Bytes before the ZIP file, and the first bytes of the file overwritten
+    let mut before = vec![9u8; 500];
+    before.extend(word_with_macros());
+    let mut broken = word_with_macros();
+    broken[..4].fill(0);
+    for (name, bytes) in [("a.docm", &before), ("b.docm", &broken)] {
+        let report = report_of(&folder, name, bytes);
+        assert_eq!(report["file_type"], "ooxml", "{name}");
+        assert!(indicators(&report).contains(&"vba_macros".to_string()));
+        assert!(evidence(&report, "archive_ambiguity")
+            .contains(&"the file does not start as a ZIP file starts".to_string()));
+    }
+    // An ordinary document has no such indicator
+    let report = report_of(&folder, "c.docm", &word_with_macros());
+    assert_eq!(evidence(&report, "archive_ambiguity"), Vec::<String>::new());
+
+    // Two archives one after the other
+    let mut two = zip(&[("run.vbs", b"CreateObject(\"WScript.Shell\").Run \"calc\"")]);
+    let first = two.len() as u32;
+    let mut second = zip(&[("readme.txt", b"nothing")]);
+    let directory = second.len() - 22 - 46 - "readme.txt".len();
+    second[directory + 42..directory + 46].copy_from_slice(&first.to_le_bytes());
+    let end = second.len() - 22;
+    second[end + 16..end + 20].copy_from_slice(&(first + directory as u32).to_le_bytes());
+    two.extend(second);
+    let report = report_of(&folder, "d.zip", &two);
+    assert_eq!(report["file_type"], "archive");
+    assert_eq!(
+        evidence(&report, "archive_ambiguity"),
+        ["run.vbs is not listed in the directory at the end"]
+    );
+    assert!(indicators(&report).contains(&"script_runs_program".to_string()));
+
+    // A Word 2003 XML file is a document, whatever it is named
+    let old = "<?xml version=\"1.0\"?><?mso-application progid=\"Word.Document\"?><w:wordDocument xmlns:w=\"http://schemas.microsoft.com/office/word/2003/wordml\"><w:body><w:p><w:r><w:instrText>DDEAUTO cmd.exe \"/c calc\"</w:instrText></w:r></w:p></w:body></w:wordDocument>";
+    let report = report_of(&folder, "e.doc", old.as_bytes());
+    assert_eq!(report["file_type"], "ooxml");
+    assert_eq!(report["document"]["description"], "Word 2003 XML document");
+    assert!(indicators(&report).contains(&"dde_field".to_string()));
+}

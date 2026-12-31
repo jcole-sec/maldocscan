@@ -472,6 +472,140 @@ enum FileKind {
 /// Tells the kind of a file from its content, whatever its name says. A file that is none of
 /// the other kinds is read as a PDF if it is named as one or has a mark of one, since a PDF
 /// may be damaged or start with other bytes.
+/// The bytes of a text in UTF-16, which starts with a byte order mark, as UTF-8. `None` for
+/// other bytes, and for bytes that are no text after all.
+fn from_utf16(data: &[u8]) -> Option<Vec<u8>> {
+    let low_first = match data.get(..2)? {
+        [0xff, 0xfe] => true,
+        [0xfe, 0xff] => false,
+        _ => return None,
+    };
+    let units: Vec<u16> = data[2..]
+        .chunks_exact(2)
+        .map(|pair| match low_first {
+            true => u16::from_le_bytes([pair[0], pair[1]]),
+            false => u16::from_be_bytes([pair[0], pair[1]]),
+        })
+        .collect();
+    let text = String::from_utf16_lossy(&units);
+    let plain = text
+        .chars()
+        .take(4096)
+        .filter(|character| character.is_ascii_graphic() || character.is_ascii_whitespace())
+        .count();
+    (plain * 10 >= text.chars().take(4096).count() * 7).then(|| text.into_bytes())
+}
+
+/// What is said of a file that can be read as two kinds of file.
+const TWO_KINDS: &str = "The file can be read as two kinds of file. The program that opens it as the one kind finds something else in it than a scanner that reads it as the other";
+
+/// Reads the file as the other kinds of file that it also is. A PDF is known to its reader
+/// by a mark in its first 1,024 bytes, a ZIP file by the directory at its end, and script by
+/// its tags wherever they stand, so one file can be two of them, or one of them after the
+/// start of yet another kind. Each reading is given with what it is.
+fn other_readings(
+    kind: &FileKind,
+    path: &Path,
+    data: &[u8],
+) -> Vec<(String, document::DocumentFeatures)> {
+    let mut found = Vec::new();
+    let ending = path
+        .extension()
+        .map(|ending| ending.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_zip = matches!(kind, FileKind::Ooxml | FileKind::Archive);
+
+    // A PDF, by the mark in the first bytes
+    let mark = data[..data.len().min(1024)]
+        .windows(4)
+        .position(|mark| mark == b"%PDF");
+    // A PDF that is stored as the first file of an archive is read as a file of the archive
+    let is_stored_file = |at: usize| {
+        zip::entries(data)
+            .iter()
+            .any(|entry| zip::data_start(data, entry) == Some(at))
+    };
+    let reads_pdf = match kind {
+        FileKind::Rtf | FileKind::Mime | FileKind::Html | FileKind::Script | FileKind::Lnk => {
+            mark.is_some()
+        }
+        FileKind::Ooxml | FileKind::Archive => mark.is_some_and(|at| !is_stored_file(at)),
+        _ => false,
+    };
+    if reads_pdf {
+        found.push((
+            "a PDF, by the mark in its first bytes".to_string(),
+            ole::pdf(data, 0),
+        ));
+    }
+
+    // A ZIP file, by the directory at its end. An OLE file and a PDF can hold a ZIP file
+    // as one of their own parts, which is read as that: only one that ends where the file
+    // ends is a second kind
+    let at_end = || {
+        zip::end(data).is_some_and(|end| {
+            data.len() - end <= 16 && data[end..].iter().all(u8::is_ascii_whitespace)
+        })
+    };
+    let reads_zip = match kind {
+        FileKind::Ooxml | FileKind::Archive | FileKind::OneNote | FileKind::Other(_) => false,
+        FileKind::Ole | FileKind::Pdf => at_end(),
+        _ => zip::has_directory(data),
+    };
+    if reads_zip {
+        let entries = zip::entries(data);
+        let reading = match ooxml::is_document(&entries) {
+            true => ooxml::examine_inside(data, 0),
+            false => archive::examine_inside(data, 0),
+        };
+        found.push((
+            "a ZIP file, by the directory at its end".to_string(),
+            reading,
+        ));
+    }
+
+    // Script after other bytes, which the program for HTML applications runs from a
+    // shortcut or from any file that is named as an HTML application
+    let reads_page = !is_zip && matches!(kind, FileKind::Lnk)
+        || ending == "hta" && !matches!(kind, FileKind::Html | FileKind::Script);
+    if let Some(at) = html::page_start(data).filter(|_| reads_page) {
+        found.push((
+            format!("an HTML application, after {at} other bytes"),
+            html::examine_inside(&data[at..], 0),
+        ));
+    }
+    // A page that was read as one, and stands after bytes that are no text
+    let after_bytes = match kind {
+        FileKind::Html if !html::is_page(data) => html::page_start(data).filter(|&at| {
+            data[..at]
+                .iter()
+                .any(|byte| *byte < 9 || (14..32).contains(byte))
+        }),
+        _ => None,
+    };
+    if let Some(at) = after_bytes {
+        found.push((
+            format!("an HTML application, after {at} other bytes"),
+            document::DocumentFeatures::default(),
+        ));
+    }
+    found
+}
+
+/// Takes what the other readings of the file found into what was found in the file.
+fn with_other_readings(
+    mut document: document::DocumentFeatures,
+    others: Vec<(String, document::DocumentFeatures)>,
+) -> document::DocumentFeatures {
+    for (what, reading) in others {
+        document.found("file_of_two_kinds", TWO_KINDS, 4, &what);
+        let within = format!("read as {}", what.split(',').next().unwrap_or(&what));
+        document.absorb(reading, &within);
+    }
+    find_urls(&mut document);
+    document
+}
+
 fn file_kind(path: &Path, data: &[u8]) -> FileKind {
     let start = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(data);
     let start = &start[start
@@ -519,6 +653,13 @@ fn file_kind(path: &Path, data: &[u8]) -> FileKind {
             .unwrap_or_default();
         if script::is_script(&ending, data) {
             return FileKind::Script;
+        }
+        // A file that is named as a page is shown as one by a browser, with or without the
+        // tags a page starts with, and one that is named as an HTML application is searched
+        // for its script by the program that runs it, whatever its first bytes are
+        let named_page = matches!(ending.as_str(), "htm" | "html" | "xhtml" | "shtml" | "hta");
+        if named_page && (html::has_tags(data) || html::page_start(data).is_some()) {
+            return FileKind::Html;
         }
         let has = |place: &[u8], mark: &[u8]| place.windows(mark.len()).any(|found| found == mark);
         let start = &data[..data.len().min(1024)];
@@ -1844,17 +1985,29 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
         return Err("the file is empty".to_string());
     }
     let metadata = file_metadata(pdf_path, &data);
+    // Text in UTF-16 is read as the text it is
+    let data = from_utf16(&data).unwrap_or(data);
 
-    let (file_type, features, mut document, mut triage) = match file_kind(pdf_path, &data) {
+    let kind = file_kind(pdf_path, &data);
+    let others = other_readings(&kind, pdf_path, &data);
+    let (file_type, features, mut document, mut triage) = match kind {
         FileKind::Pdf => {
             let features = pdf_features(&data);
             let mut triage = score_risk(&features);
             // The files that are embedded in the PDF and its JavaScript, and what they add
             // to its score
-            let document = pdf_contents(&features, 0).map(|mut document| {
-                find_urls(&mut document);
-                document
-            });
+            // What else the file is, is taken with what is inside the PDF
+            let document =
+                match others.is_empty() {
+                    true => pdf_contents(&features, 0),
+                    false => Some(pdf_contents(&features, 0).unwrap_or_else(|| {
+                        document::DocumentFeatures {
+                            description: "What else the file can be read as".to_string(),
+                            ..document::DocumentFeatures::default()
+                        }
+                    })),
+                }
+                .map(|document| with_other_readings(document, others));
             if let Some(document) = &document {
                 let inner = score_document(document);
                 let within = match features.scripts.is_empty() {
@@ -1873,56 +2026,47 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
             ("pdf", Some(features), document, triage)
         }
         FileKind::Rtf => {
-            let mut document = rtf::examine(&data);
-            find_urls(&mut document);
+            let document = with_other_readings(rtf::examine(&data), others);
             let triage = score_document(&document);
             ("rtf", None, Some(document), triage)
         }
         FileKind::Ooxml => {
-            let mut document = ooxml::examine(&data);
-            find_urls(&mut document);
+            let document = with_other_readings(ooxml::examine(&data), others);
             let triage = score_document(&document);
             ("ooxml", None, Some(document), triage)
         }
         FileKind::Ole => {
-            let mut document = ole::examine(&data);
-            find_urls(&mut document);
+            let document = with_other_readings(ole::examine(&data), others);
             let triage = score_document(&document);
             ("ole", None, Some(document), triage)
         }
         FileKind::OneNote => {
-            let mut document = onenote::examine(&data);
-            find_urls(&mut document);
+            let document = with_other_readings(onenote::examine(&data), others);
             let triage = score_document(&document);
             ("onenote", None, Some(document), triage)
         }
         FileKind::Mime => {
-            let mut document = mime::examine(&data);
-            find_urls(&mut document);
+            let document = with_other_readings(mime::examine(&data), others);
             let triage = score_document(&document);
             ("mime", None, Some(document), triage)
         }
         FileKind::Lnk => {
-            let mut document = lnk::examine(&data);
-            find_urls(&mut document);
+            let document = with_other_readings(lnk::examine(&data), others);
             let triage = score_document(&document);
             ("lnk", None, Some(document), triage)
         }
         FileKind::Html => {
-            let mut document = html::examine(&data);
-            find_urls(&mut document);
+            let document = with_other_readings(html::examine(&data), others);
             let triage = score_document(&document);
             ("html", None, Some(document), triage)
         }
         FileKind::Archive => {
-            let mut document = archive::examine(&data);
-            find_urls(&mut document);
+            let document = with_other_readings(archive::examine(&data), others);
             let triage = score_document(&document);
             ("archive", None, Some(document), triage)
         }
         FileKind::Script => {
-            let mut document = script::examine(&data);
-            find_urls(&mut document);
+            let document = with_other_readings(script::examine(&data), others);
             let triage = score_document(&document);
             ("script", None, Some(document), triage)
         }
@@ -2709,6 +2853,56 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_in_utf16_is_read_as_text() {
+        let wide = |text: &str, low_first: bool| {
+            let mut bytes = match low_first {
+                true => vec![0xff, 0xfe],
+                false => vec![0xfe, 0xff],
+            };
+            for unit in text.encode_utf16() {
+                bytes.extend(match low_first {
+                    true => unit.to_le_bytes(),
+                    false => unit.to_be_bytes(),
+                });
+            }
+            bytes
+        };
+        let text = "<html><body>gr\u{fc}\u{df}e</body></html>";
+        assert_eq!(from_utf16(&wide(text, true)).unwrap(), text.as_bytes());
+        assert_eq!(from_utf16(&wide(text, false)).unwrap(), text.as_bytes());
+        assert_eq!(from_utf16(text.as_bytes()), None);
+        // Bytes that start with the mark by chance and are no text
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend((0..600u32).flat_map(|number| (number * 7919).to_le_bytes()));
+        assert_eq!(from_utf16(&bytes), None);
+        assert_eq!(from_utf16(&[0xff]), None);
+    }
+
+    #[test]
+    fn a_file_is_known_by_what_the_program_that_opens_it_goes_by() {
+        let kind = |name: &str, data: &[u8]| match file_kind(Path::new(name), data) {
+            FileKind::Pdf => "pdf",
+            FileKind::Ooxml => "ooxml",
+            FileKind::Archive => "archive",
+            FileKind::Html => "html",
+            FileKind::Other(_) => "other",
+            _ => "another",
+        };
+        // What starts as a ZIP file and holds no file
+        assert_eq!(kind("a.zip", b"PK\x03\x04 and no more"), "archive");
+        assert_eq!(kind("a.zip", b"PK\x03\x04 and then %PDF-1.4"), "pdf");
+        // A page by its name
+        assert_eq!(kind("a.html", b"<p>text</p><form></form>"), "html");
+        assert_eq!(kind("a.txt", b"<p>text</p><form></form>"), "other");
+        assert_eq!(kind("a.hta", b"\x00\x01<script>a()</script>"), "html");
+        assert_eq!(kind("a.bin", b"\x00\x01<script>a()</script>"), "other");
+        // An Office document in one XML file
+        let flat = b"<?xml version=\"1.0\"?><pkg:package xmlns:pkg=\"http://schemas.microsoft.com/office/2006/xmlPackage\"/>";
+        assert_eq!(kind("a.xml", flat), "ooxml");
+        assert_eq!(kind("a.xml", b"<?xml version=\"1.0\"?><note/>"), "other");
+    }
 
     #[test]
     fn url_risks_count_by_kind_and_not_by_address() {

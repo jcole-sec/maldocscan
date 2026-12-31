@@ -37,6 +37,11 @@ enum Kind {
 struct Piece {
     kind: Kind,
     bytes: Vec<u8>,
+    /// Of an object: its hex digits without those in groups inside it that a reader passes
+    /// over, which are the groups that start with `\*`.
+    plain: Vec<u8>,
+    /// How many groups were open when the piece began.
+    depth: usize,
     /// Control words, braces or raw bytes among the hex digits of an object.
     noise: usize,
     /// Where in the file the piece starts, and where the last of its bytes is.
@@ -58,6 +63,8 @@ struct Walk {
 fn walk(data: &[u8]) -> Walk {
     let mut result = Walk::default();
     let mut groups: Vec<Purpose> = Vec::new();
+    // How many groups were open when a group began that a reader passes over
+    let mut aside: Option<usize> = None;
     let mut collected = 0;
     let mut at = 0;
     while at < data.len() {
@@ -75,6 +82,9 @@ fn walk(data: &[u8]) -> Walk {
             }
             b'}' => {
                 groups.pop();
+                if aside.is_some_and(|depth| groups.len() < depth) {
+                    aside = None;
+                }
                 if groups.is_empty() && result.end.is_none() {
                     result.end = Some(at);
                 }
@@ -82,6 +92,12 @@ fn walk(data: &[u8]) -> Walk {
             b'\\' => {
                 let Some(&next) = data.get(at) else { break };
                 if !next.is_ascii_alphabetic() {
+                    // A group inside an object that starts with \* is one to pass over
+                    if let (b'*', Purpose::Collect(piece), None) = (next, purpose, aside) {
+                        if groups.len() > result.pieces[piece].depth {
+                            aside = Some(groups.len());
+                        }
+                    }
                     // A symbol: \'hh is one character as two hex digits, the others are one character
                     at += if next == b'\'' { 3 } else { 1 };
                     continue;
@@ -113,10 +129,13 @@ fn walk(data: &[u8]) -> Walk {
                     "template" => Some(Kind::Template),
                     _ => None,
                 };
+                let depth = groups.len();
                 if let (Some(kind), Some(group)) = (kind, groups.last_mut()) {
                     result.pieces.push(Piece {
                         kind,
                         bytes: Vec::new(),
+                        plain: Vec::new(),
+                        depth,
                         noise: 0,
                         first: at,
                         last: at,
@@ -144,6 +163,9 @@ fn walk(data: &[u8]) -> Walk {
                     if piece.kind == Kind::ObjectData {
                         for raw in &data[at..end] {
                             piece.bytes.extend(format!("{raw:02x}").bytes());
+                            if aside.is_none() {
+                                piece.plain.extend(format!("{raw:02x}").bytes());
+                            }
                         }
                         collected += 2 * (end - at);
                         piece.last = end;
@@ -161,6 +183,9 @@ fn walk(data: &[u8]) -> Walk {
                     _ => byte != b'\r' && byte != b'\n',
                 };
                 if wanted {
+                    if aside.is_none() && piece.kind == Kind::ObjectData {
+                        piece.plain.push(byte);
+                    }
                     piece.bytes.push(byte);
                     piece.last = at;
                     collected += 1;
@@ -244,6 +269,26 @@ fn text(bytes: &[u8]) -> String {
 struct Object<'a> {
     class: String,
     data: &'a [u8],
+}
+
+/// Whether the bytes start as an object does: a format that is known and a class name of
+/// letters, digits and points. Bytes that are no object can be read as one by chance, with a
+/// class name of whatever bytes stand there.
+fn starts_as_object(bytes: &[u8]) -> bool {
+    let mut reader = Reader { bytes, at: 0 };
+    let (Some(_version), Some(format)) = (reader.number(), reader.number()) else {
+        return false;
+    };
+    let class = reader
+        .number()
+        .and_then(|length| reader.take((length as usize).min(65)))
+        .unwrap_or_default();
+    let name = class.strip_suffix(&[0]).unwrap_or(class);
+    (1..=3).contains(&format)
+        && (1..64).contains(&name.len())
+        && name
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._- ".contains(byte))
 }
 
 fn object(bytes: &[u8]) -> Option<Object<'_>> {
@@ -524,7 +569,21 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
             }
             Kind::ObjectData => {
                 number += 1;
-                let bytes = from_hex(&piece.bytes);
+                // Readers differ in whether the digits in a group inside the object that
+                // starts with \* are data. The reading that gives an object is taken, and
+                // both are searched
+                let whole = from_hex(&piece.bytes);
+                let without = from_hex(&piece.plain);
+                let bytes = match without != whole
+                    && !starts_as_object(&whole)
+                    && starts_as_object(&without)
+                {
+                    true => {
+                        features.search(&whole);
+                        without
+                    }
+                    false => whole,
+                };
                 if bytes.is_empty() {
                     continue;
                 }
@@ -782,6 +841,41 @@ mod tests {
         assert!(features.has("equation_editor"), "{:?}", ids(&features));
         assert!(features.has("obfuscated_object_data"));
         assert!(!examine(&rtf(&object_group("Equation.3", b"data"))).has("obfuscated_object_data"));
+    }
+
+    #[test]
+    fn digits_in_a_group_that_a_reader_passes_over_are_no_data() {
+        let digits = hex(&ole_object(
+            "Package",
+            &package("run.vbs", b"WScript.Echo 1"),
+        ));
+        // Readers differ in whether the digits of a group that starts with \* are data: the
+        // reading that gives an object is taken
+        for between in ["{\\*\\ignored 4142}", "{{\\*\\a{\\b 41}}{}}", "{\\*\\x 0}"] {
+            let mut mixed = String::new();
+            for (index, digit) in digits.chars().enumerate() {
+                if index % 11 == 5 {
+                    mixed.push_str(between);
+                }
+                mixed.push(digit);
+            }
+            let file = format!("{{\\rtf1 {{\\object\\objemb{{\\*\\objdata {mixed}}}}}}}");
+            let features = examine(file.as_bytes());
+            assert!(
+                features.has("packaged_file"),
+                "{between}: {:?}",
+                ids(&features)
+            );
+            assert_eq!(features.embedded[0].name, "C:\\fakepath\\run.vbs");
+        }
+        // A group that does not start with \* is data for every reader
+        let (first, rest) = digits.split_at(9);
+        let file = format!("{{\\rtf1 {{\\object\\objemb{{\\*\\objdata {first}{{{rest}}}}}}}}}");
+        assert!(examine(file.as_bytes()).has("packaged_file"));
+        // And where the digits inside are the data, they are taken
+        let file =
+            format!("{{\\rtf1 {{\\object\\objemb{{\\*\\objdata {first}{{\\*\\x {rest}}}}}}}}}");
+        assert!(examine(file.as_bytes()).has("packaged_file"));
     }
 
     #[test]

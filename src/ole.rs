@@ -133,7 +133,7 @@ pub fn pdf_attachments(
 }
 
 /// Looks at a PDF that is inside another file. What the PDF is scored as is one indicator.
-fn pdf(bytes: &[u8], depth: usize) -> DocumentFeatures {
+pub fn pdf(bytes: &[u8], depth: usize) -> DocumentFeatures {
     let found = crate::pdf_features(bytes);
     let triage = crate::score_risk(&found);
     let mut features =
