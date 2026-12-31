@@ -53,7 +53,7 @@ pub fn kind(data: &[u8]) -> Option<&'static str> {
 pub fn file(features: &mut DocumentFeatures, name: &str, bytes: &[u8], depth: usize) {
     features.embed(name, bytes);
     // A document is read as what it is. The bytes of any other file are searched as they are
-    match ole::inside(bytes, depth) {
+    match ole::inside_file(bytes, depth) {
         Some(inner) => features.absorb(inner, name),
         None => features.search(bytes),
     }
@@ -96,6 +96,9 @@ fn zip_files(features: &mut DocumentFeatures, data: &[u8], depth: usize) {
         features
             .analysis_notes
             .push("the list of files of the archive could not be read".to_string());
+    }
+    for odd in zip::oddities(data).iter().take(8) {
+        features.found("archive_ambiguity", crate::ooxml::AMBIGUITY, 3, odd);
     }
     let mut read_total = 0;
     // The passwords to try on protected files: once one opens a file, it alone. If none
@@ -358,7 +361,10 @@ pub fn examine(data: &[u8]) -> DocumentFeatures {
 /// Looks into an archive or disk image that is `depth` documents deep inside another.
 pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
     let mut features = DocumentFeatures::default();
-    let kind = kind(data).unwrap_or("archive");
+    // A ZIP file is read from its end, so it stays one with other bytes before it
+    let kind = kind(data)
+        .or_else(|| zip::has_directory(data).then_some("ZIP archive"))
+        .unwrap_or("archive");
     features.description = kind.to_string();
     if kind.ends_with("disk image") {
         features.found(

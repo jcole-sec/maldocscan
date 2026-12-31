@@ -27,14 +27,111 @@ const EQUATION_EDITOR: [u8; 16] = [
 
 /// Whether the entries of a ZIP file are those of an Office Open XML document.
 pub fn is_document(entries: &[zip::Entry]) -> bool {
+    // Office does not go by the case of a part name, and finds the parts through the
+    // relationships, so the folders can have any name
     entries
         .iter()
-        .any(|entry| entry.name == "[Content_Types].xml")
+        .any(|entry| entry.name.eq_ignore_ascii_case("[Content_Types].xml"))
         && entries.iter().any(|entry| {
-            ["word/", "xl/", "ppt/", "visio/"]
-                .iter()
-                .any(|folder| entry.name.starts_with(folder))
+            let lower = entry.name.to_ascii_lowercase();
+            lower == "_rels/.rels"
+                || ["word/", "xl/", "ppt/", "visio/"]
+                    .iter()
+                    .any(|folder| lower.starts_with(folder))
         })
+}
+
+/// What is said of a ZIP file that programs read in different ways.
+pub const AMBIGUITY: &str = "The ZIP file can be read in two ways: its directory and its entries do not say the same. Programs that open it differ in which they go by, so one shows other files than another";
+
+/// The address that marks an Office document in one XML file (Flat OPC), and the one of a
+/// Word 2003 XML file.
+const FLAT_PACKAGE: &str = "schemas.microsoft.com/office/2006/xmlpackage";
+const WORD_2003: &str = "schemas.microsoft.com/office/word/2003/wordml";
+
+/// Whether the bytes are an Office document that is kept as one XML file: a package with
+/// its parts in it (Flat OPC), or a Word 2003 XML file. Word opens both whatever the file
+/// is named, and both can hold macros.
+pub fn is_flat(data: &[u8]) -> bool {
+    let start = String::from_utf8_lossy(&data[..data.len().min(8192)]).to_ascii_lowercase();
+    let start = start.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    start.starts_with("<?xml") && (start.contains(FLAT_PACKAGE) || start.contains(WORD_2003))
+}
+
+/// The pieces of an XML text between the opening and closing tags with the given name, with
+/// any prefix: for each the opening tag and what is inside.
+fn elements<'a>(xml: &'a str, name: &str) -> Vec<(&'a str, &'a str)> {
+    let pattern = pattern_for('e', name, |name| {
+        format!(r"(?s)(<(?:[\w.-]+:)?{name}\b[^>]*>)(.*?)</(?:[\w.-]+:)?{name}>")
+    });
+    pattern
+        .captures_iter(xml)
+        .filter_map(|found| Some((found.get(1)?.as_str(), found.get(2)?.as_str())))
+        .collect()
+}
+
+/// Looks at an Office document that is kept as one XML file.
+pub fn examine_flat(data: &[u8], depth: usize) -> DocumentFeatures {
+    let xml = String::from_utf8_lossy(data);
+    let is_package = xml[..xml.len().min(8192)]
+        .to_ascii_lowercase()
+        .contains(FLAT_PACKAGE);
+    if is_package {
+        // The parts are put into a ZIP file and read as the parts of one are
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        for (tag, inside) in elements(&xml, "part") {
+            let Some(name) = attribute(tag, "name") else {
+                continue;
+            };
+            let name = name.trim_start_matches('/').to_string();
+            let binary = elements(inside, "binaryData").first().map(|found| found.1);
+            let content = match binary {
+                Some(text) => crate::mime::base64(text.as_bytes()),
+                None => elements(inside, "xmlData")
+                    .first()
+                    .map_or(inside, |found| found.1)
+                    .as_bytes()
+                    .to_vec(),
+            };
+            files.push((name, content));
+        }
+        files.push(("[Content_Types].xml".to_string(), Vec::new()));
+        let mut features = examine_inside(&zip::stored(&files), depth);
+        features.description = features
+            .description
+            .replace("Office Open XML", "Office Open XML in one XML file");
+        if features.has("vba_macros") {
+            features.found(
+                "macros_in_xml_document",
+                "Macros are kept in an Office document that is one XML file, which Word opens and many scanners do not read",
+                3,
+                "Flat OPC",
+            );
+        }
+        return features;
+    }
+
+    let mut features = DocumentFeatures {
+        description: "Word 2003 XML document".to_string(),
+        ..DocumentFeatures::default()
+    };
+    features.search(data);
+    content(&mut features, "the document", &xml);
+    for (tag, inside) in elements(&xml, "binData") {
+        let name = attribute(tag, "name").unwrap_or_else(|| "data".to_string());
+        let bytes = crate::mime::base64(inside.as_bytes());
+        features.parts.push(name.clone());
+        if bytes.starts_with(b"ActiveMime") {
+            crate::mime::activemime(&mut features, &name, &bytes, depth);
+            continue;
+        }
+        features.embed(&name, &bytes);
+        features.search(&bytes);
+        if let Some(inner) = ole::inside(&bytes, depth) {
+            features.absorb(inner, &name);
+        }
+    }
+    features
 }
 
 /// The pattern of one kind for a tag or attribute name. A pattern is made once and kept for
@@ -368,13 +465,28 @@ fn description(names: &[String], types: &str) -> String {
 
 /// Looks at an Office Open XML file.
 pub fn examine(data: &[u8]) -> DocumentFeatures {
-    examine_inside(data, 0)
+    if is_flat(data) {
+        return examine_flat(data, 0);
+    }
+    let mut features = examine_inside(data, 0);
+    if !data.starts_with(b"PK\x03\x04") {
+        features.found(
+            "archive_ambiguity",
+            AMBIGUITY,
+            3,
+            "the file does not start as a ZIP file starts",
+        );
+    }
+    features
 }
 
 /// Looks at an Office Open XML file that is `depth` documents deep inside another.
 pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
     let mut features = DocumentFeatures::default();
     let entries = zip::entries(data);
+    for odd in zip::oddities(data).iter().take(8) {
+        features.found("archive_ambiguity", AMBIGUITY, 3, odd);
+    }
     let names: Vec<String> = entries.iter().map(|entry| entry.name.clone()).collect();
     features.parts = names.iter().take(MOST_PARTS_LISTED).cloned().collect();
     if names.len() > MOST_PARTS_LISTED {
@@ -412,15 +524,30 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
             || lower.contains("/activex/") && ending == "bin";
         let is_markup = matches!(ending, "xml" | "rels" | "vml");
         let is_records = !is_embedded && !is_macros && crate::xlsb::is_part(&lower);
-        if !is_markup
+        let is_other = !is_markup
             && !is_embedded
             && !is_macros
             && !is_records
             && !matches!(
                 ending,
                 "rtf" | "htm" | "html" | "mht" | "exe" | "dll" | "js" | "vbs" | "hta"
-            )
-        {
+            );
+        // A part that is named as a picture, or as nothing in particular, and starts as an
+        // OLE file or a program does: the macros of a document are found by Office through
+        // the relationships, whatever their part is named
+        let is_disguised = is_other
+            && zip::start(data, entry, 8).is_some_and(|start| {
+                start.starts_with(&crate::cfb::MAGIC) || start.starts_with(b"MZ")
+            });
+        if is_disguised {
+            features.found(
+                "disguised_part",
+                "A part is named as a picture or as other data, and is an OLE file or a program",
+                3,
+                name,
+            );
+        }
+        if is_other && !is_disguised {
             // Pictures, fonts and the like are not read, but a QR code in a picture is
             let is_picture = matches!(ending, "png" | "jpg" | "jpeg" | "gif" | "bmp");
             if is_picture && pictures < MOST_PICTURES && read_total < LARGEST_TOTAL {
@@ -465,7 +592,7 @@ pub fn examine_inside(data: &[u8], depth: usize) -> DocumentFeatures {
             crate::xlsb::part(&mut features, &mut book, name, &bytes);
         } else if is_markup {
             let xml = String::from_utf8_lossy(&bytes);
-            if name == "[Content_Types].xml" {
+            if name.eq_ignore_ascii_case("[Content_Types].xml") {
                 types = xml.to_string();
             } else if ending == "rels" {
                 relationships(&mut features, name, &xml);
@@ -774,6 +901,121 @@ mod tests {
             ),
             ("word/vbaProject.bin", "OLE file")
         );
+    }
+
+    #[test]
+    fn macros_are_found_wherever_they_are_kept() {
+        let source =
+            "Attribute VB_Name = \"Module1\"\r\nSub AutoOpen()\r\n  Shell \"calc\"\r\nEnd Sub\r\n";
+        let project = crate::vba::samples::project_file(&[("Module1", source)]);
+        let types = TYPES.replace(
+            "wordprocessingml.document.main",
+            "ms-word.document.macroEnabled.main",
+        );
+        let with_part = |name: &str, types_name: &str| {
+            crate::zip::samples::zip(
+                &[
+                    (types_name, types.as_bytes()),
+                    ("_rels/.rels", b"<Relationships/>"),
+                    ("w/d.xml", b"<w:document/>"),
+                    (name, &project),
+                ],
+                true,
+            )
+        };
+        let plain = examine(&with_part("word/vbaProject.bin", "[Content_Types].xml"));
+        assert!(plain.has("auto_run_macro") && !plain.has("disguised_part"));
+
+        // The part of the macros has another name, which Office finds through the
+        // relationships, the folders have other names, and the list of types is in small letters
+        for name in ["word/media/image1.png", "w/v.bin", "WORD/VBAPROJECT.BIN"] {
+            let data = with_part(name, "[content_types].xml");
+            assert!(is_document(&zip::entries(&data)), "{name}");
+            let features = examine(&data);
+            assert!(features.has("auto_run_macro"), "{name}");
+            assert_eq!(
+                features.has("disguised_part"),
+                !name.ends_with("BIN"),
+                "{name}"
+            );
+        }
+
+        // Bytes before the ZIP file
+        let mut data = vec![0u8; 300];
+        data.extend(with_part("word/vbaProject.bin", "[Content_Types].xml"));
+        let features = examine(&data);
+        assert!(features.has("auto_run_macro"));
+        assert_eq!(
+            features.indicators[0].evidence,
+            [
+                "the directory gives places that are 300 bytes off",
+                "the file does not start as a ZIP file starts"
+            ]
+        );
+    }
+
+    /// Bytes as base64, in one line.
+    fn to_base64(bytes: &[u8]) -> String {
+        const LETTERS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut text = String::new();
+        for three in bytes.chunks(3) {
+            let bits = (three[0] as u32) << 16
+                | (*three.get(1).unwrap_or(&0) as u32) << 8
+                | *three.get(2).unwrap_or(&0) as u32;
+            for place in 0..4 {
+                text.push(match place <= three.len() {
+                    true => LETTERS[(bits >> (18 - 6 * place) & 63) as usize] as char,
+                    false => '=',
+                });
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_document_in_one_xml_file_is_read() {
+        let source =
+            "Attribute VB_Name = \"Module1\"\r\nSub AutoOpen()\r\n  Shell \"calc\"\r\nEnd Sub\r\n";
+        let project = crate::vba::samples::project_file(&[("Module1", source)]);
+
+        // The parts of a document in one file, with another prefix than the usual one
+        let flat = format!(
+            "<?xml version=\"1.0\"?><?mso-application progid=\"Word.Document\"?><p:package xmlns:p=\"http://schemas.microsoft.com/office/2006/xmlPackage\"><p:part p:name=\"/word/document.xml\"><p:xmlData><w:document><w:instrText>DDEAUTO cmd.exe /c calc</w:instrText></w:document></p:xmlData></p:part><p:part p:name=\"/word/vbaProject.bin\"><p:binaryData>{}</p:binaryData></p:part></p:package>",
+            to_base64(&project)
+        );
+        assert!(is_flat(flat.as_bytes()) && !is_flat(b"<?xml version=\"1.0\"?><a/>"));
+        let features = examine(flat.as_bytes());
+        assert_eq!(
+            features.description,
+            "Word document (Office Open XML in one XML file)"
+        );
+        for id in [
+            "vba_macros",
+            "auto_run_macro",
+            "macros_in_xml_document",
+            "dde_field",
+        ] {
+            assert!(features.has(id), "{id}");
+        }
+
+        // A Word 2003 XML file with its macros in an ActiveMime part
+        let mut packed = b"ActiveMime".to_vec();
+        packed.resize(50, 0);
+        packed.extend(miniz_oxide::deflate::compress_to_vec_zlib(&project, 6));
+        let old = format!(
+            "{}<?xml version=\"1.0\"?>\r\n<w:wordDocument xmlns:w=\"http://schemas.microsoft.com/office/word/2003/wordml\"><w:docSuppData><w:binData w:name=\"editdata.mso\">{}</w:binData></w:docSuppData><w:body/></w:wordDocument>",
+            '\u{feff}',
+            to_base64(&packed)
+        );
+        assert!(is_flat(old.as_bytes()));
+        let features = examine(old.as_bytes());
+        assert_eq!(features.description, "Word 2003 XML document");
+        assert!(features.has("activemime_object") && features.has("auto_run_macro"));
+        assert!(!features.has("macros_in_xml_document"));
+        // Broken files do no harm
+        for length in (0..flat.len()).step_by(97) {
+            examine(&flat.as_bytes()[..length]);
+        }
     }
 
     #[test]

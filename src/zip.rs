@@ -1,8 +1,8 @@
 //! Reads ZIP files, which the Office Open XML formats (docx, xlsx, pptx and their kin) are.
 //!
-//! Only what those need is here: the list of entries from the central directory, or from the
-//! entries themselves if the directory is missing or damaged, and entries that are stored or
-//! deflated. The sizes that a file states are not trusted: a deflated entry is read until its
+//! Only what those need is here: the list of entries from the central directory and from the
+//! entries themselves, since programs differ in which of the two they go by, and entries that
+//! are stored or deflated. The sizes that a file states are not trusted: a deflated entry is read until its
 //! data ends or a limit is reached.
 //!
 //! Entries that are protected with a password are opened if the password is among those that
@@ -48,37 +48,88 @@ fn name(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace('\\', "/")
 }
 
-/// The entries that the central directory at the end of the file lists.
-fn from_directory(data: &[u8]) -> Option<Vec<Entry>> {
-    // The end record is in the last bytes, before a comment of at most 65535 bytes
-    let earliest = data.len().saturating_sub(22 + 65_535);
-    let end = (earliest..=data.len().checked_sub(22)?)
-        .rev()
-        .find(|&at| data[at..].starts_with(b"PK\x05\x06"))?;
-    let count = u16_at(data, end + 10)?;
-    let mut at = u32_at(data, end + 16)?;
+/// The entries that a central directory lists, and how far the places it gives are off.
+/// `end` is where the end record of the directory is.
+fn directory_at(data: &[u8], end: usize) -> Option<(Vec<Entry>, usize)> {
+    let size = u32_at(data, end + 12)?;
+    let stated = u32_at(data, end + 16)?;
+    // The directory is where the end record says, or right before the end record if bytes
+    // were put before the ZIP file and the places were not moved
+    let is_directory = |at: &usize| {
+        data.get(*at..end)
+            .is_some_and(|rest| rest.starts_with(b"PK\x01\x02"))
+    };
+    let start = [Some(stated), end.checked_sub(size)]
+        .into_iter()
+        .flatten()
+        .find(is_directory)?;
+    let shift = start.checked_sub(stated)?;
+    let mut at = start;
     let mut entries = Vec::new();
-    for _ in 0..count.min(MOST_ENTRIES) {
-        if !data.get(at..)?.starts_with(b"PK\x01\x02") {
-            break;
-        }
+    // The count of the end record is not trusted: every entry that follows is taken
+    while entries.len() < MOST_ENTRIES && is_directory(&at) {
         let name_length = u16_at(data, at + 28)?;
+        let stated = u32_at(data, at + 42)?;
+        let is_header = |at: usize| {
+            data.get(at..)
+                .is_some_and(|rest| rest.starts_with(b"PK\x03\x04"))
+        };
+        let moved = stated.saturating_add(shift);
         entries.push(Entry {
             name: name(data.get(at + 46..at + 46 + name_length)?),
             method: u16_at(data, at + 10)? as u16,
             packed: u32_at(data, at + 20)?,
-            at: u32_at(data, at + 42)?,
+            at: if is_header(moved) { moved } else { stated },
             encrypted: u16_at(data, at + 8)? & 1 == 1,
             checksum: u32_at(data, at + 16)? as u32,
             time: u16_at(data, at + 12)? as u16,
         });
         at += 46 + name_length + u16_at(data, at + 30)? + u16_at(data, at + 32)?;
     }
-    (!entries.is_empty()).then_some(entries)
+    (!entries.is_empty()).then_some((entries, shift))
+}
+
+/// The entries that the central directory at the end of the file lists. Of several end
+/// records the last one that leads to a directory is taken: the comment of a ZIP file can
+/// hold what looks like one.
+fn from_directory(data: &[u8]) -> Option<(Vec<Entry>, usize)> {
+    // The end record is in the last bytes, before a comment of at most 65535 bytes
+    let earliest = data.len().saturating_sub(22 + 65_535);
+    (earliest..=data.len().checked_sub(22)?)
+        .rev()
+        .filter(|&at| data[at..].starts_with(b"PK\x05\x06"))
+        .take(16)
+        .find_map(|end| directory_at(data, end))
+}
+
+/// Where the data of an entry starts in the file.
+pub fn data_start(data: &[u8], entry: &Entry) -> Option<usize> {
+    Some(entry.at + 30 + u16_at(data, entry.at + 26)? + u16_at(data, entry.at + 28)?)
+}
+
+/// Where a ZIP file that is read from its end stops: after its end record and the comment
+/// of that record. `None` if the bytes have no directory.
+pub fn end(data: &[u8]) -> Option<usize> {
+    let earliest = data.len().saturating_sub(22 + 65_535);
+    (earliest..=data.len().checked_sub(22)?)
+        .rev()
+        .filter(|&at| data[at..].starts_with(b"PK\x05\x06"))
+        .take(16)
+        .find(|&end| directory_at(data, end).is_some())
+        .and_then(|end| Some(end + 22 + u16_at(data, end + 20)?))
+}
+
+/// Whether the bytes end as a ZIP file ends: with a directory that lists entries. A ZIP file
+/// is read from its end, so it stays one with other bytes before it or with a first entry
+/// that is damaged.
+pub fn has_directory(data: &[u8]) -> bool {
+    from_directory(data).is_some()
 }
 
 /// The entries that are found by their local headers, one after the other through the file.
-fn from_headers(data: &[u8]) -> Vec<Entry> {
+/// `listed` says how much packed data follows a header that the directory lists: what is
+/// inside that data is no entry of this file.
+fn from_headers(data: &[u8], listed: &std::collections::HashMap<usize, usize>) -> Vec<Entry> {
     let mut entries = Vec::new();
     let mut at = 0;
     while entries.len() < MOST_ENTRIES {
@@ -101,20 +152,89 @@ fn from_headers(data: &[u8]) -> Vec<Entry> {
                 time: u16_at(data, at + 10)? as u16,
             })
         })();
-        match header {
-            Some(entry) => {
-                at += 30 + entry.name.len() + entry.packed;
-                entries.push(entry);
-            }
-            None => break,
+        let Some(entry) = header else {
+            break;
+        };
+        let extra = u16_at(data, at + 28).unwrap_or(0);
+        if let Some(&packed) = listed.get(&at) {
+            at += 30 + entry.name.len() + extra + packed;
+            continue;
         }
+        // Four bytes of packed data can look like the start of a header by chance
+        let is_entry = matches!(entry.method, 0 | 8 | 9 | 12 | 14 | 93 | 95 | 99)
+            && u16_at(data, at + 4).is_some_and(|version| version & 0xff <= 63)
+            && (1..=1024).contains(&entry.name.len())
+            && !entry.name.chars().any(|character| character.is_control());
+        if !is_entry {
+            at += 4;
+            continue;
+        }
+        at += 30 + entry.name.len() + extra + entry.packed;
+        entries.push(entry);
     }
     entries
 }
 
-/// Lists the entries of a ZIP file. The list is empty if the file is not one.
+/// The entries of a ZIP file, and what the file has that programs read in different ways.
+fn listing(data: &[u8]) -> (Vec<Entry>, Vec<String>) {
+    let no_directory = std::collections::HashMap::new();
+    let Some((mut entries, shift)) = from_directory(data) else {
+        return (from_headers(data, &no_directory), Vec::new());
+    };
+    let mut odd = Vec::new();
+    if shift > 0 {
+        odd.push(format!(
+            "the directory gives places that are {shift} bytes off"
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for entry in &entries {
+        if !seen.insert(entry.name.to_ascii_lowercase()) {
+            odd.push(format!("{} is listed twice", entry.name));
+        }
+        // The name at the entry itself, which programs that do not use the directory read
+        let local = u16_at(data, entry.at + 26)
+            .and_then(|length| data.get(entry.at + 30..entry.at + 30 + length))
+            .map(name);
+        if local.as_ref().is_some_and(|local| *local != entry.name) {
+            odd.push(format!(
+                "{} is named {} at its data",
+                entry.name,
+                local.unwrap_or_default()
+            ));
+        }
+    }
+    // Entries that the directory does not list: of another ZIP file before this one, or
+    // left out of the directory. A program that reads from the start shows them
+    let listed = entries
+        .iter()
+        .map(|entry| (entry.at, entry.packed))
+        .collect();
+    for entry in from_headers(data, &listed) {
+        if entries.len() >= MOST_ENTRIES {
+            break;
+        }
+        odd.push(format!(
+            "{} is not listed in the directory at the end",
+            entry.name
+        ));
+        entries.push(entry);
+    }
+    (entries, odd)
+}
+
+/// Lists the entries of a ZIP file: those of the directory at its end, and those that are in
+/// the file without being listed there. The list is empty if the file is not a ZIP file.
 pub fn entries(data: &[u8]) -> Vec<Entry> {
-    from_directory(data).unwrap_or_else(|| from_headers(data))
+    listing(data).0
+}
+
+/// What a ZIP file has that the programs that open it read in different ways, so that one
+/// shows other files than another: entries that the directory does not list, a name that is
+/// listed twice, a name at the data that is another one than in the directory, and places
+/// that are off. Empty for an ordinary file.
+pub fn oddities(data: &[u8]) -> Vec<String> {
+    listing(data).1
 }
 
 fn checksum_table() -> &'static [u32; 256] {
@@ -306,21 +426,87 @@ pub fn read_protected(
     ))
 }
 
+/// The packed data of an entry, from its start to the end of the file.
+fn packed_data<'a>(data: &'a [u8], entry: &Entry) -> Result<&'a [u8], &'static str> {
+    // A header whose first bytes were overwritten is still one if it has the name of the
+    // entry: Office offers to recover such a file
+    let named = |header: &&[u8]| {
+        u16_at(header, 26)
+            .and_then(|length| header.get(30..30 + length))
+            .is_some_and(|found| name(found) == entry.name)
+    };
+    let header = data
+        .get(entry.at..)
+        .filter(|header| header.starts_with(b"PK\x03\x04") || named(header))
+        .ok_or("its header is missing")?;
+    let start = (|| Some(30 + u16_at(header, 26)? + u16_at(header, 28)?))()
+        .ok_or("its header is cut short")?;
+    header.get(start..).ok_or("its data is missing")
+}
+
+/// The first bytes of an entry, at most `length` of them, to tell what kind of file it is
+/// without unpacking all of it.
+pub fn start(data: &[u8], entry: &Entry, length: usize) -> Option<Vec<u8>> {
+    if entry.encrypted {
+        return None;
+    }
+    let packed = packed_data(data, entry).ok()?;
+    match entry.method {
+        0 => Some(packed[..length.min(entry.packed).min(packed.len())].to_vec()),
+        8 => filters::inflate(packed, length, false).map(|mut bytes| {
+            bytes.truncate(length);
+            bytes
+        }),
+        _ => None,
+    }
+}
+
+/// A ZIP file with the given files, stored as they are. For parts that were found outside
+/// a ZIP file and are to be read like the parts of one.
+pub fn stored(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut directory = Vec::new();
+    for (name, content) in files {
+        let at = data.len() as u32;
+        // What both headers share: version, flags, method, time, date, checksum, sizes,
+        // name length, extra length
+        let mut shared = vec![20, 0, 0, 0, 0, 0];
+        shared.extend([0u8; 4]);
+        shared.extend(checksum(content).to_le_bytes());
+        shared.extend((content.len() as u32).to_le_bytes());
+        shared.extend((content.len() as u32).to_le_bytes());
+        shared.extend((name.len() as u16).to_le_bytes());
+        shared.extend([0, 0]);
+
+        data.extend(b"PK\x03\x04");
+        data.extend(&shared);
+        data.extend(name.bytes());
+        data.extend(content);
+
+        directory.extend(b"PK\x01\x02\x14\x00");
+        directory.extend(&shared);
+        directory.extend([0u8; 10]); // comment length, disk, attributes
+        directory.extend(at.to_le_bytes());
+        directory.extend(name.bytes());
+    }
+    let directory_at = data.len() as u32;
+    data.extend(&directory);
+    data.extend(b"PK\x05\x06\x00\x00\x00\x00");
+    data.extend((files.len() as u16).to_le_bytes());
+    data.extend((files.len() as u16).to_le_bytes());
+    data.extend((directory.len() as u32).to_le_bytes());
+    data.extend(directory_at.to_le_bytes());
+    data.extend([0, 0]);
+    data
+}
+
 /// Reads one entry. `limit` is the most bytes it may have.
 pub fn read(data: &[u8], entry: &Entry, limit: usize) -> Result<Vec<u8>, String> {
     let failed = |why: &str| format!("{} was not read: {why}", entry.name);
     if entry.encrypted {
         return Err(failed("it is encrypted"));
     }
-    let header = data
-        .get(entry.at..)
-        .filter(|header| header.starts_with(b"PK\x03\x04"))
-        .ok_or_else(|| failed("its header is missing"))?;
-    let start = (|| Some(30 + u16_at(header, 26)? + u16_at(header, 28)?))()
-        .ok_or_else(|| failed("its header is cut short"))?;
-    let packed = header
-        .get(start..)
-        .ok_or_else(|| failed("its data is missing"))?;
+    let packed = packed_data(data, entry).map_err(failed)?;
     let content = match entry.method {
         0 => packed[..entry.packed.min(packed.len())].to_vec(),
         8 => filters::inflate(packed, limit, false).ok_or_else(|| failed("its data is damaged"))?,
@@ -435,6 +621,102 @@ mod tests {
         data[length - 2] = 7; // the length of the comment
         data.extend(b"comment");
         assert_eq!(all(&data), expected());
+    }
+
+    /// Where the first of the given bytes are in the data.
+    fn place(data: &[u8], mark: &[u8]) -> usize {
+        data.windows(mark.len())
+            .position(|bytes| bytes == mark)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_zip_file_is_read_from_its_end() {
+        // Bytes before the ZIP file, and the directory still gives the old places
+        let mut data = vec![7u8; 1000];
+        data.extend(zip(FILES, true));
+        assert!(has_directory(&data) && !has_directory(b"PK\x03\x04 and no more"));
+        assert_eq!(all(&data), expected());
+        assert_eq!(
+            oddities(&data),
+            ["the directory gives places that are 1000 bytes off"]
+        );
+        assert_eq!(oddities(&zip(FILES, true)), Vec::<String>::new());
+
+        // The end record counts fewer entries than the directory has
+        let mut data = zip(FILES, false);
+        let end = place(&data, b"PK\x05\x06");
+        data[end + 8] = 1;
+        data[end + 10] = 1;
+        assert_eq!(all(&data), expected());
+
+        // The comment holds what looks like an end record
+        let mut data = zip(FILES, false);
+        let length = data.len();
+        data[length - 2] = 22;
+        data.extend(b"PK\x05\x06");
+        data.extend([0u8; 18]);
+        assert_eq!(all(&data), expected());
+
+        // The first bytes of the file were overwritten
+        let mut data = zip(FILES, true);
+        data[..4].fill(0);
+        assert_eq!(all(&data), expected());
+    }
+
+    #[test]
+    fn what_the_directory_and_the_entries_say_differently_is_noted() {
+        // Two ZIP files one after the other: one program shows the first, another the last
+        let mut data = zip(&[("first.txt", b"one")], false);
+        let first = data.len();
+        let mut second = zip(&[("second.txt", b"two")], false);
+        // The places of the second one count from the start of the whole file
+        let directory = place(&second, b"PK\x01\x02");
+        let end = place(&second, b"PK\x05\x06");
+        second[directory + 42..directory + 46].copy_from_slice(&(first as u32).to_le_bytes());
+        second[end + 16..end + 20].copy_from_slice(&((first + directory) as u32).to_le_bytes());
+        data.extend(second);
+        assert_eq!(
+            all(&data),
+            [
+                ("second.txt".to_string(), b"two".to_vec()),
+                ("first.txt".to_string(), b"one".to_vec())
+            ]
+        );
+        assert_eq!(
+            oddities(&data),
+            ["first.txt is not listed in the directory at the end"]
+        );
+
+        // A name that is listed twice, and a name at the data that is another one
+        let mut data = zip(
+            &[("a.txt", b"one"), ("a.txt", b"two"), ("b.txt", b"x")],
+            false,
+        );
+        let local = place(&data, b"b.txt");
+        data[local] = b'c';
+        assert_eq!(
+            oddities(&data),
+            ["a.txt is listed twice", "b.txt is named c.txt at its data"]
+        );
+
+        // A ZIP file that is stored in a ZIP file is one entry of it, and nothing is odd
+        let inner = zip(&[("inner.txt", b"text")], false);
+        let outer = zip(&[("inner.zip", &inner), ("other.txt", b"x")], false);
+        assert_eq!(entries(&outer).len(), 2);
+        assert_eq!(oddities(&outer), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_start_of_an_entry_is_read_and_files_are_put_into_a_zip_file() {
+        for deflate in [false, true] {
+            let data = zip(FILES, deflate);
+            let found = entries(&data);
+            assert_eq!(start(&data, &found[1], 11).unwrap(), b"<w:document");
+            assert_eq!(start(&data, &found[2], 11).unwrap(), b"");
+        }
+        let files: Vec<(String, Vec<u8>)> = expected();
+        assert_eq!(all(&stored(&files)), expected());
     }
 
     #[test]

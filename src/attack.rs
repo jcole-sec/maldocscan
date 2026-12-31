@@ -56,6 +56,10 @@ const NAMES: &[(&str, &str)] = &[
 const OF: &[(&str, &[&str])] = &[
     ("activemime_object", &["T1027"]),
     ("mime_ambiguity", &["T1027"]),
+    ("archive_ambiguity", &["T1027"]),
+    ("macros_in_xml_document", &["T1027"]),
+    ("disguised_part", &["T1036.008"]),
+    ("file_of_two_kinds", &["T1036.008"]),
     ("authentication_failed", &["T1684.002"]),
     ("auto_run_macro", &["T1059.005", "T1204.002"]),
     ("auto_start_name", &["T1204.002"]),
