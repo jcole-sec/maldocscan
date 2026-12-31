@@ -18,6 +18,8 @@ use std::collections::{HashMap, HashSet};
 const MOST_WORDS: usize = 400_000;
 /// The number of words in a stretch of a long script.
 const STRETCH: usize = 2_000;
+/// The least signs of JavaScript in a text that was unpacked.
+const SIGNS_OF_UNPACKED: usize = 3;
 /// The most bytes that a pattern (`/.../`) is read for.
 const LONGEST_PATTERN: usize = 4_096;
 /// The number of words from which the language of a script is told.
@@ -1153,10 +1155,16 @@ pub fn is_javascript(text: &str) -> bool {
 /// The techniques that hide the code of a script: for each, its place in `TECHNIQUES` and
 /// the evidence. Nothing is found in a text that is not JavaScript.
 fn techniques(text: &str) -> Vec<(usize, String)> {
+    techniques_with(text, 0)
+}
+
+/// The techniques that hide the code of a text that has `least` signs of JavaScript or
+/// more.
+fn techniques_with(text: &str, least: usize) -> Vec<(usize, String)> {
     let words = words(text);
     // A script of statements only has no sign of JavaScript and nothing against it
     let (signs, against, no_letters) = signs(&words);
-    if signs < 3 * against && !no_letters {
+    if (signs < least || signs < 3 * against) && !no_letters {
         return Vec::new();
     }
     let mut kinds: HashMap<&str, NameKind> = HashMap::new();
@@ -1230,6 +1238,16 @@ fn techniques(text: &str) -> Vec<(usize, String)> {
 /// Notes the techniques that hide the code of a script. `place` says which script it is.
 pub fn checks(features: &mut DocumentFeatures, place: &str, text: &str) {
     for (technique, evidence) in techniques(text) {
+        let (name, description, weight) = TECHNIQUES[technique];
+        features.found(name, description, weight, &format!("{place}: {evidence}"));
+    }
+}
+
+/// Notes the techniques that hide the code of a text that was unpacked. What is unpacked
+/// is often data and not a script, and data is read as names without sense: the text has
+/// to show that it is JavaScript.
+pub fn unpacked_checks(features: &mut DocumentFeatures, place: &str, text: &str) {
+    for (technique, evidence) in techniques_with(text, SIGNS_OF_UNPACKED) {
         let (name, description, weight) = TECHNIQUES[technique];
         features.found(name, description, weight, &format!("{place}: {evidence}"));
     }
@@ -1721,6 +1739,24 @@ mod tests {
         assert!(is_javascript(
             "var a = b\nc = d\nrun(a, c)\nvar e = new Thing(a)\n"
         ));
+    }
+
+    #[test]
+    fn unpacked_data_is_not_read_as_a_script() {
+        // Data that was unpacked: words without sense, and nothing of a script
+        let data: String = (0..40)
+            .map(|n| format!("xK7S8mIRLZfRpXQ{n}=LWw41ZrStWs41Z8FfZq{n};"))
+            .collect();
+        let mut features = DocumentFeatures::default();
+        unpacked_checks(&mut features, "unpacked text (Base64)", &data);
+        assert!(features.indicators.is_empty());
+        // A script that was unpacked
+        let script: String = (0..12)
+            .map(|n| format!("var s{n} = new ActiveXObject(\"WScr\" + \"ipt.S\" + \"hell\");\n"))
+            .collect();
+        unpacked_checks(&mut features, "unpacked text (Base64)", &script);
+        assert_eq!(features.indicators.len(), 1);
+        assert!(features.indicators[0].evidence[0].starts_with("unpacked text (Base64): 24 joins"));
     }
 
     #[test]
