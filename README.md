@@ -462,6 +462,17 @@ The checks were also tried on scripts that were hidden with known settings of th
 
 The other files of these two settings are small: the tool found no block in them to flatten, or they have few numbers.
 
+The weights of the techniques were set afterwards from a count in 4,192 scripts that were sent to do harm and 5,468 ordinary scripts, and tried once on as many of each that were not looked at. A technique that ordinary scripts do not have counts for much: values that are not used (8), text in pieces (7), conditional compilation (6). One that the scripts of ordinary web sites have as well counts for 1: names made by a program, parts named as text, numbers as sums, the order of steps from a list.
+
+| Scripts that were not used to set the weights | Before | After |
+|---|---|---|
+| 3,989 sent to do harm: medium or above | 3,749 (94.0%) | 3,913 (98.1%) |
+| 3,989 sent to do harm: high | 2,062 (51.7%) | 3,242 (81.3%) |
+| 5,528 ordinary: medium or above | 323 (5.8%) | 283 (5.1%) |
+| 5,528 ordinary: high | 33 (0.6%) | 31 (0.6%) |
+
+The numbers in the text below are from before this change.
+
 **Hidden code is not harm.** Moog et al. (2021) found that harmless sites change their scripts as well, most of them to make them small, and that a changed script is no sign of harm. Of 2,996 files of ordinary libraries, 17 show a technique, and of 113 libraries that were made small by a program, 3. Of 4,000 scripts of ordinary web sites that were not looked at before (Zhou et al., 2026), 412 show a technique: these sites hide their scripts with the same programs. Of the 4,000, 287 are medium and 32 high, where 113 and 21 were before. A script file that is hidden in several ways is medium or high by that alone; whether it does harm is told by the other indicators and by reading it.
 
 **In a page the techniques are reported and add nothing to the score.** Of 2,913 ordinary web pages (Nejati et al., 2026), 75 have a script with one of the techniques in them, and of 2,143 phishing pages, 75: the techniques do not tell the two well enough apart to count. Of 671 older pages of government sites, 3 have one. In an HTML application, which is run like a script file, the techniques have their weight.
