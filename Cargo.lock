@@ -659,7 +659,7 @@ dependencies = [
  "clap",
  "image",
  "md-5",
- "miniz_oxide 0.8.9",
+ "miniz_oxide 0.9.1",
  "rayon",
  "regex",
  "rqrr",
