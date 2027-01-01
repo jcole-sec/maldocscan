@@ -1748,6 +1748,85 @@ fn what_a_script_does_behind_a_loop_is_found_by_running_it_in_a_machine() {
 }
 
 #[test]
+fn the_scripts_of_a_pdf_are_run_in_a_machine_and_what_they_build_is_reported() {
+    let folder = folder("run_pdf_script");
+    let with_script = |script: &str| {
+        let mut objects = vec![(
+            1,
+            "<< /Type /Catalog /Pages 2 0 R /OpenAction 4 0 R >>".to_string(),
+        )];
+        objects.extend(
+            PAGES
+                .iter()
+                .map(|(number, body)| (*number, body.to_string())),
+        );
+        objects.push((
+            4,
+            "<< /Type /Action /S /JavaScript /JS 5 0 R >>".to_string(),
+        ));
+        objects.push((
+            5,
+            format!(
+                "<< /Length {} >>\nstream\n{script}\nendstream",
+                script.len()
+            ),
+        ));
+        let objects: Vec<(u32, &str)> = objects
+            .iter()
+            .map(|(number, body)| (*number, body.as_str()))
+            .collect();
+        pdf(&objects)
+    };
+
+    // The code fills memory and calls a function of the reader that was attacked. It is
+    // kept as hex digits, and the script runs it by a name that it puts together
+    let code = "var s = unescape('%u9090%u9090'); while (s.length < 8000000) { s += s; } Collab.getIcon(s + 'N.bundle');";
+    let hidden: String = code.bytes().map(|byte| format!("{byte:02x}")).collect();
+    let script = format!(
+        "var d = '{hidden}'; var t = ''; for (var i = 0; i < d.length; i += 2) {{ t += String.fromCharCode(parseInt(d.substr(i, 2), 16)); }} if (app.viewerVersion >= 8) {{ app['ev' + 'al'](t); }}"
+    );
+    assert!(!script.contains("getIcon"));
+    let report = report_of(&folder, "spray.pdf", &with_script(&script));
+    let found = indicators(&report);
+    for indicator in [
+        "pdf_script_runs_built_code",
+        "pdf_script_fills_memory",
+        "pdf_script_exploited_call",
+    ] {
+        assert!(found.contains(&indicator.to_string()), "{indicator}");
+    }
+    assert!(evidence(&report, "pdf_script_runs_built_code")[0]
+        .starts_with("the scripts when they are run: var s = unescape('%u9090%u9090');"));
+    assert_eq!(
+        evidence(&report, "pdf_script_exploited_call"),
+        ["the code that the scripts put together: collab.geticon (CVE-2009-0927)"]
+    );
+    // The code is reported with the scripts
+    assert!(report["document"]["macros"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(
+            |script| script["name"] == "code that the scripts of the PDF put together and run"
+                && script["source"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Collab.getIcon")
+        ));
+    assert_eq!(report["triage"]["severity"], "high");
+
+    // A script of a form, which sets a field and runs nothing that it built
+    let report = report_of(
+        &folder,
+        "form.pdf",
+        &with_script("var total = 0; for (var i = 1; i < 4; i++) { total += Number(this.getField('price' + i).value); } this.getField('total').value = util.printf('%.2f', total); eval('total = total + 0;');"),
+    );
+    assert!(!indicators(&report)
+        .iter()
+        .any(|indicator| indicator.starts_with("pdf_script_")));
+}
+
+#[test]
 fn what_hides_the_code_of_a_script_is_told_technique_by_technique() {
     let folder = folder("hidden_script");
     let hidden = hidden_script();
