@@ -25,6 +25,8 @@ const MOST_STEPS: u64 = 20_000_000;
 const LONGEST: usize = 2 << 20;
 /// The most that a run may hold at one time, counted in characters of text: about 200 MB.
 const MOST_HELD: usize = 48 << 20;
+/// Where the machine says that a PDF is, to a script that asks.
+const PLACE_OF_PDF: &str = "file:///C|/Documents/document.pdf";
 /// The longest time that a run may take.
 const MOST_TIME: Duration = Duration::from_secs(10);
 /// The most times that a script may ask for what it asked for before, with nothing new
@@ -1097,9 +1099,25 @@ pub struct Ran {
     pub steps: u64,
     /// Whether the run ended because a bound was reached.
     pub bound: bool,
+    /// Whether the script made more text, or more lists and objects, than the machine
+    /// has room for.
+    pub filled: bool,
+}
+
+/// What the file of a script holds that the script can ask for. A script of a PDF takes
+/// text from the notes on the pages and from what the file says about itself.
+#[derive(Default, Clone)]
+pub struct Host {
+    /// Whether the script is of a PDF, so that `app` is the reader of the PDF.
+    pub pdf: bool,
+    /// The texts of the annotations of the file, in the order of the file.
+    pub annotations: Vec<String>,
+    /// What the file says about itself, by name: title, author and so on.
+    pub properties: Vec<(String, String)>,
 }
 
 struct Machine {
+    host: Host,
     global: Rc<Scope>,
     steps: u64,
     depth: usize,
@@ -1238,9 +1256,17 @@ impl Machine {
     fn make(&mut self, count: usize) -> Done<()> {
         hold(count * ITEM);
         match HELD.with(Cell::get) > MOST_HELD {
-            true => Err(Stop::Bound),
+            true => self.full(),
             false => Ok(()),
         }
+    }
+
+    /// The machine has no room for what the script makes: the script is told so, as a
+    /// real machine tells it, and the run goes on where the script catches that or at
+    /// its next statement.
+    fn full<T>(&mut self) -> Done<T> {
+        self.ran.filled = true;
+        thrown("out of memory")
     }
 
     /// A text that is made costs steps by its length, and the texts that are held have
@@ -1248,7 +1274,7 @@ impl Machine {
     fn make_text(&mut self, length: usize) -> Done<()> {
         self.steps += length as u64 / 64;
         match HELD.with(Cell::get) > MOST_HELD {
-            true => Err(Stop::Bound),
+            true => self.full(),
             false => Ok(()),
         }
     }
@@ -1346,7 +1372,7 @@ impl Machine {
             if let Some(Value::Text(text)) = names.get_mut(name) {
                 let more = more.as_text();
                 if text.len() + more.len() > LONGEST {
-                    return Err(Stop::Bound);
+                    return self.full();
                 }
                 Rc::make_mut(text).extend(&more);
                 drop(names);
@@ -1602,7 +1628,7 @@ impl Machine {
                             if at >= items.len() {
                                 hold((at + 1 - items.len()) * ITEM);
                                 if HELD.with(Cell::get) > MOST_HELD {
-                                    return Err(Stop::Bound);
+                                    return self.full();
                                 }
                                 items.resize(at + 1, Value::Undefined);
                             }
@@ -1662,7 +1688,7 @@ impl Machine {
         }
         let (left, right) = (left.as_text(), right.as_text());
         if left.len() + right.len() > LONGEST {
-            return Err(Stop::Bound);
+            return self.full();
         }
         self.make_text(left.len() + right.len())?;
         let mut text = Vec::with_capacity(left.len() + right.len());
@@ -1802,12 +1828,37 @@ impl Machine {
                 }
             },
             Value::Outside(outside) => match name.as_str() {
+                "length" if self.host.pdf && &**outside == "app.plugIns" => Value::Number(5.0),
                 "length" | "Count" | "count" => Value::Number(0.0),
                 // A request that is sent is answered, and a file has a size, so that a
                 // script goes on to what it does with the answer
                 "readyState" | "readystate" | "ReadyState" => Value::Number(4.0),
                 "status" | "Status" => Value::Number(200.0),
                 "size" | "Size" => Value::Number(150_000.0),
+                // What a PDF says about itself, and what its reader says
+                _ if (&**outside == "info" || outside.ends_with(".info"))
+                    && self
+                        .host
+                        .properties
+                        .iter()
+                        .any(|(known, _)| known.eq_ignore_ascii_case(&name)) =>
+                {
+                    let text = self
+                        .host
+                        .properties
+                        .iter()
+                        .find(|(known, _)| known.eq_ignore_ascii_case(&name))
+                        .map(|(_, text)| text.clone())
+                        .unwrap_or_default();
+                    Value::text(&text)
+                }
+                "URL" | "path" | "documentFileName" if self.host.pdf => Value::text(PLACE_OF_PDF),
+                "viewerVersion" if self.host.pdf && &**outside == "app" => Value::Number(9.0),
+                "viewerType" | "viewerVariation" if self.host.pdf && &**outside == "app" => {
+                    Value::text("Reader")
+                }
+                "platform" if self.host.pdf && &**outside == "app" => Value::text("WIN"),
+                "language" if self.host.pdf && &**outside == "app" => Value::text("ENU"),
                 // A name that a loop makes longer at every turn stays as it is
                 _ if outside.len() > LONGEST_NAME => Value::Outside(outside.clone()),
                 _ => Value::Outside(format!("{outside}.{name}").into()),
@@ -1876,6 +1927,7 @@ impl Machine {
             "Infinity" => Value::Number(f64::INFINITY),
             "window" | "self" | "globalThis" => Value::Built("this".into()),
             _ if BUILT.contains(&name) => Value::Built(name.into()),
+            "URL" | "path" | "documentFileName" if self.host.pdf => Value::text(PLACE_OF_PDF),
             _ => Value::Outside(name.into()),
         }
     }
@@ -2102,7 +2154,49 @@ impl Machine {
                 })
             }
             Value::Built(name) => self.built(&name.clone(), owner, given, scope),
-            Value::Outside(name) => Ok(self.outside(&name.clone(), &given)),
+            Value::Outside(name) => {
+                // What the language has is the same on a thing outside: app.eval,
+                // event.target.unescape
+                let last = name.rsplit('.').next().unwrap_or("");
+                match (last, given.first()) {
+                    ("eval", _) => self.built("eval", owner, given, scope),
+                    (
+                        "unescape" | "escape" | "parseInt" | "parseFloat" | "decodeURIComponent"
+                        | "decodeURI",
+                        _,
+                    ) if name.contains('.') => self.built(last, owner, given, scope),
+                    ("fromCharCode", _) => self.built("String.fromCharCode", owner, given, scope),
+                    // Code that is to be run later is run now
+                    ("setTimeOut" | "setTimeout" | "setInterval", Some(Value::Text(_))) => {
+                        self.outside(&name.clone(), &given);
+                        self.built("eval", owner, given, scope)
+                    }
+                    ("setTimeOut" | "setTimeout" | "setInterval", Some(Value::Function(..))) => {
+                        self.outside(&name.clone(), &[]);
+                        let later = given[0].clone();
+                        self.call(&later, &Value::Undefined, Vec::new(), scope)
+                    }
+                    ("getAnnots" | "getAnnot", _) if !self.host.annotations.is_empty() => {
+                        self.outside(&name.clone(), &[]);
+                        // A script asks for a note by its number on a page, which the
+                        // machine does not know: the notes come round again
+                        let mut notes = Vec::new();
+                        let texts = self.host.annotations.clone();
+                        for text in texts.iter().cycle().take(texts.len().max(8)) {
+                            let mut parts = Parts::default();
+                            for part in ["subject", "contents"] {
+                                parts.insert(part.to_string(), Value::text(text));
+                            }
+                            notes.push(self.object(parts)?);
+                        }
+                        match last {
+                            "getAnnot" => Ok(notes.swap_remove(0)),
+                            _ => self.list(notes),
+                        }
+                    }
+                    _ => Ok(self.outside(&name.clone(), &given)),
+                }
+            }
             _ => thrown("not a function"),
         }
     }
@@ -2543,7 +2637,7 @@ impl Machine {
                 match &name[6..] {
                     "push" => {
                         if length + given.len() > LONGEST / 8 {
-                            return Err(Stop::Bound);
+                            return self.full();
                         }
                         self.make(given.len())?;
                         own.borrow_mut().extend(given);
@@ -2582,7 +2676,7 @@ impl Machine {
                                 joined.extend(item.as_text().iter());
                             }
                             if joined.len() > LONGEST {
-                                return Err(Stop::Bound);
+                                return self.full();
                             }
                         }
                         self.steps += length as u64 / 8;
@@ -2676,6 +2770,11 @@ fn parsed(text: &str) -> Vec<Statement> {
 /// Runs a script and gives what it built and what it asked for. The run has a thread of
 /// its own with a deep stack, as expressions in expressions go deep.
 pub fn run(script: &str) -> Ran {
+    run_in(script, Host::default())
+}
+
+/// Runs a script of a file that holds what `host` says.
+pub fn run_in(script: &str, host: Host) -> Ran {
     if script.len() > LARGEST {
         return Ran::default();
     }
@@ -2684,20 +2783,21 @@ pub fn run(script: &str) -> Ran {
         .stack_size(STACK)
         .spawn(move || {
             HELD.with(|held| held.set(0));
-            run_here(&script)
+            run_here(&script, host)
         })
         .ok()
         .and_then(|thread| thread.join().ok())
         .unwrap_or_default()
 }
 
-fn run_here(script: &str) -> Ran {
+fn run_here(script: &str, host: Host) -> Ran {
     let statements = parsed(script);
     let global = Rc::new(Scope {
         names: RefCell::new(HashMap::new()),
         outer: None,
     });
     let mut machine = Machine {
+        host,
         global: global.clone(),
         steps: 0,
         depth: 0,
@@ -2859,12 +2959,19 @@ mod tests {
     fn a_run_is_bounded() {
         let ran = run("var n = 0; while (true) { n++; }");
         assert!(ran.bound && ran.steps > MOST_STEPS);
-        let ran = run("var s = 'aaaaaaaaaaaaaaaa'; while (true) { s += s; }");
-        assert!(ran.bound);
+        // A script that makes more than there is room for is told so, and the run goes
+        // on at its next statement or where the script catches it
+        let ran = run("var s = 'aaaaaaaaaaaaaaaa'; while (true) { s += s; } WScript.Echo(1);");
+        assert!(ran.filled && !ran.bound);
+        let ran = run("var s = 'aaaaaaaaaaaaaaaa'; while (true) { s += s; }\nWScript.Echo(s.length > 1000000);");
+        assert_eq!(ran.asked, ["WScript.Echo(true)"]);
+        let ran = run("var s = 'aaaaaaaaaaaaaaaa'; try { while (true) { s += s; } } catch (e) { WScript.Echo(e); }");
+        assert_eq!(ran.asked, ["WScript.Echo(\"out of memory\")"]);
+        assert!(!run("var s = ''; for (var i = 0; i < 1000; i++) { s += 'abc'; }").filled);
         let ran = run("function f() { return f(); } f(); new ActiveXObject('after');");
         assert_eq!(ran.asked, ["new ActiveXObject(\"after\")"]);
         let ran = run("var a = []; while (true) { a.push(a); }");
-        assert!(ran.bound);
+        assert!(ran.filled);
         // What cannot be read is passed over, and the rest is run
         assert_eq!(
             asked("var a = ; with (b) { } ; @@@ ; new ActiveXObject('after');"),
@@ -2874,6 +2981,38 @@ mod tests {
         assert!(run(&"[".repeat(100_000)).asked.is_empty());
         assert!(run(&"{".repeat(100_000)).asked.is_empty());
         assert!(run("").asked.is_empty());
+    }
+
+    #[test]
+    fn a_script_of_a_pdf_gets_what_the_file_and_the_reader_hold() {
+        let host = Host {
+            pdf: true,
+            annotations: vec!["6e-65-77-20-41-28-31-29".to_string()],
+            properties: vec![("Title".to_string(), "zzzz6ezzzz65zzzz77".to_string())],
+        };
+        // Code in a note on a page, run by a name that is put together on `app`
+        let ran = run_in(
+            "var fnc = 'ev'; app.doc.syncAnnotScan(); var pr = app.doc.getAnnots({ nPage: 0 }); var sum = pr[1].subject; var buf = ''; if (app.plugIns.length > 3) { fnc += 'a'; var arr = sum.split(/-/); for (var i = 0; i < arr.length; i++) { buf += String.fromCharCode('0x' + arr[i]); } fnc += 'l'; } app[fnc](buf);",
+            host.clone(),
+        );
+        assert_eq!(ran.run_as_code, ["new A(1)"]);
+        // Code in the title, with the functions of the language on things of the reader
+        let ran = run_in(
+            "var t = this.info.title.replace(/zzzz/g, '%'); var th = event.target; th['ev' + 'al'](th['unes' + 'cape'](t));",
+            host.clone(),
+        );
+        assert_eq!(ran.run_as_code, ["new"]);
+        // The reader answers, and code for later is run
+        let ran = run_in(
+            "if (app.viewerVersion >= 8 && app['viewerTy' + 'pe'][1] == 'e' && app.doc.URL[3] == 'e') { app.setTimeOut('Collab.getIcon(\"a\")', 10); }",
+            host,
+        );
+        assert_eq!(ran.run_as_code, ["Collab.getIcon(\"a\")"]);
+        assert!(ran.asked.contains(&"Collab.getIcon(\"a\")".to_string()));
+        // A script of another file is not answered as by the reader
+        assert!(run("if (app.viewerVersion >= 8) { eval('1'); }")
+            .run_as_code
+            .is_empty());
     }
 
     #[test]
@@ -2940,7 +3079,7 @@ mod tests {
         assert_eq!(ran.asked, ["WScript.Echo(99999)"]);
         // Lists that are kept do
         let ran = run("var all = []; while (true) { all.push([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]); }");
-        assert!(ran.bound);
+        assert!(ran.filled);
         let ran = run("var a = []; a[100000000] = 1; var n = window; for (var i = 0; i < 50000; i++) { n = n.parentNode; n = n[n]; } WScript.Echo(a.length);");
         assert!(!ran.bound);
     }

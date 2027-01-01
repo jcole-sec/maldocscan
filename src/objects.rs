@@ -1955,19 +1955,29 @@ fn examine_read(data: &[u8], document: &Document, encryption: Option<Encryption>
         let mut properties = BTreeSet::new();
         for script in &running {
             for found in property.captures_iter(script) {
-                properties.insert(found[1].to_ascii_lowercase());
+                properties.insert(found[1].to_string());
             }
         }
+        let mut known: BTreeSet<String> = BTreeSet::new();
         for name in properties {
-            // The name as the file writes it: /Title for title
-            let mut key = b"/".to_vec();
-            key.extend(name[..1].to_ascii_uppercase().bytes());
-            key.extend(name[1..].bytes());
-            let text = dictionaries
-                .values()
-                .find_map(|bytes| text_under(bytes, &key, &dictionaries, &stream_of));
-            if let Some(text) = text {
-                taken.push((format!("property {} of the file", key_name(&key)), text));
+            // The name as the file writes it: /Title for title, or a name that the file
+            // made for itself, which is written as the script writes it
+            let lower = name.to_ascii_lowercase();
+            let mut usual = b"/".to_vec();
+            usual.extend(lower[..1].to_ascii_uppercase().bytes());
+            usual.extend(lower[1..].bytes());
+            let mut written = b"/".to_vec();
+            written.extend(name.bytes());
+            for key in [usual, written] {
+                let text = dictionaries
+                    .values()
+                    .find_map(|bytes| text_under(bytes, &key, &dictionaries, &stream_of));
+                if let Some(text) = text {
+                    if known.insert(lower.clone()) {
+                        taken.push((format!("property {} of the file", key_name(&key)), text));
+                    }
+                    break;
+                }
             }
         }
         // A title or a note of a few words is no code

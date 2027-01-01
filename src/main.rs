@@ -2365,6 +2365,27 @@ fn pdf_contents(features: &Features, depth: usize) -> Option<document::DocumentF
             std::slice::from_ref(content),
         );
     }
+    // What the scripts can ask the file for
+    let host = interp::Host {
+        pdf: true,
+        annotations: features
+            .script_texts
+            .iter()
+            .filter(|(name, _)| name.starts_with("text of the annotation"))
+            .map(|(_, text)| text.clone())
+            .collect(),
+        properties: features
+            .script_texts
+            .iter()
+            .filter_map(|(name, text)| {
+                let name = name
+                    .strip_prefix("property ")?
+                    .strip_suffix(" of the file")?;
+                Some((name.to_string(), text.clone()))
+            })
+            .collect(),
+    };
+    run_scripts(&mut document, features, host);
     for (number, source) in &features.scripts {
         let name = format!("JavaScript in object {number}");
         script::checks(&mut document, &name, source);
@@ -2398,6 +2419,101 @@ fn pdf_contents(features: &Features, depth: usize) -> Option<document::DocumentF
         document.text.push('\n');
     }
     Some(document)
+}
+
+/// The weights of what the run of the scripts of a PDF shows.
+const RUNS_TEXT: i64 = 4;
+const FILLS_MEMORY: i64 = 6;
+const EXPLOITED_CALL: i64 = 6;
+
+/// The functions of the reader of PDFs that were used to take the reader over, with the
+/// fault that each was used for. A script of an ordinary file has no use for them.
+const EXPLOITED: &[(&str, &str)] = &[
+    ("collab.collectemailinfo", "CVE-2007-5659"),
+    ("collab.geticon", "CVE-2009-0927"),
+    ("media.newplayer", "CVE-2009-4324"),
+    ("spell.customdictionaryopen", "CVE-2009-1493"),
+    ("printseps", "CVE-2010-4091"),
+];
+
+/// Runs the scripts of a PDF together in the machine for scripts, and notes what the run
+/// shows that the scripts as they are written do not: the code that they put together and
+/// run, that they fill memory, and the calls that they make.
+fn run_scripts(document: &mut document::DocumentFeatures, features: &Features, host: interp::Host) {
+    if features.scripts.is_empty() {
+        return;
+    }
+    // One script uses the functions of another, so they are run as one
+    let all: Vec<&str> = features
+        .scripts
+        .iter()
+        .map(|(_, source)| source.as_str())
+        .collect();
+    let ran = interp::run_in(&all.join("\n;\n"), host);
+    let code: Vec<&String> = ran
+        .run_as_code
+        .iter()
+        .filter(|code| {
+            code.trim().len() >= 16 && !all.iter().any(|source| source.contains(code.trim()))
+        })
+        .collect();
+    if !code.is_empty() {
+        for one in code.iter().take(3) {
+            document.found(
+                "pdf_script_runs_built_code",
+                "A script of the PDF puts code together and runs it: the code is not in the script as it is written, and is reported as it was when it was run",
+                RUNS_TEXT,
+                &format!(
+                    "the scripts when they are run: {}",
+                    one.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect::<String>()
+                ),
+            );
+        }
+        let built: String = code.iter().map(|code| format!("{code}\n")).collect();
+        let name = "code that the scripts of the PDF put together and run".to_string();
+        script::checks(document, &name, &built);
+        obfuscation::checks(document, &name, &built);
+        document.text.push_str(&built);
+        let bytes = built.clone().into_bytes();
+        document.macros.push(document::Macro {
+            name,
+            size: bytes.len() as u64,
+            sha256: sha256_digest(&bytes),
+            source: built.chars().take(vba::MOST_SOURCE_REPORTED).collect(),
+            bytes: match document::KEEP_BYTES.load(std::sync::atomic::Ordering::Relaxed) {
+                true => bytes,
+                false => Vec::new(),
+            },
+            pcode: String::new(),
+        });
+    }
+    if ran.filled {
+        document.found(
+            "pdf_script_fills_memory",
+            "A script of the PDF makes more text than the machine that runs it has room for (millions of characters): memory is filled in this way to put code where a fault of the reader will run it (heap spray)",
+            FILLS_MEMORY,
+            "the scripts when they are run",
+        );
+    }
+    let asked = ran.asked.join("\n").to_ascii_lowercase();
+    let built = ran.run_as_code.join("\n").to_ascii_lowercase();
+    let written = all.join("\n").to_ascii_lowercase();
+    for (call, fault) in EXPLOITED {
+        let place = match () {
+            _ if asked.contains(&format!("{call}(")) => {
+                "a call that the scripts make when they are run"
+            }
+            _ if built.contains(call) => "the code that the scripts put together",
+            _ if written.contains(call) => "the scripts as they are written",
+            _ => continue,
+        };
+        document.found(
+            "pdf_script_exploited_call",
+            "A script of the PDF calls a function of the reader that was used to take the reader over",
+            EXPLOITED_CALL,
+            &format!("{place}: {call} ({fault})"),
+        );
+    }
 }
 
 /// Saves the source of the macros and the embedded files of a document into a folder, with an
