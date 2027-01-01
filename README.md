@@ -110,7 +110,26 @@ Some things are in the report and add nothing to the score, because ordinary fil
 - **Several `%%EOF` markers**: 78% of the ordinary files, 2% of the malicious ones
 - **Links**: 73% of the ordinary files, 14% of the malicious ones. What a link leads to, and whether it covers a picture or much of a page, is scored
 - **High entropy**: a file with compressed pictures has it
-- **An action on open** has a weight of 1 and not of 4 if the file has no script, no program to start, no embedded file, no form of the XFA kind and no hidden name: such an action can only show a place in the file or follow a link
+- **An action on open** adds nothing if the file has no script, no program to start, no embedded file, no form of the XFA kind and no hidden name: such an action can only show a place in the file or follow a link. 861 ordinary files have one, and 65 harmful ones
+- **JBIG2 pictures, many objects that nothing refers to, and many object streams**: each is in more than 50 ordinary files and in 5 harmful ones or fewer
+
+#### How the weights of the PDF score were set
+
+The weights were set from a count of each reason in 6,578 PDFs that do harm and 10,707 ordinary ones (CIC-Trap4Phish 2025 and Govdocs1). Each set was split in two: the weights were chosen on one half, and the other half was read once, after the weights were fixed.
+
+- **That a file has JavaScript is counted once**, with 5. Before, it was counted under `/JavaScript`, under `/JS` and for each action, so that JavaScript alone gave 15 to 30 and every form with scripts for its fields was high. What a script does is scored where the script is read
+- **A script that runs when the file is opened** adds 6, and **a script that hides its code** adds 4 to what the script checks give: of the ordinary PDFs one has such a script, and of the harmful ones 5,453
+- **A form of the XFA kind** adds 8 (703 harmful files, 2 ordinary), and **a structure that is not as the format says** adds 8 to 10 (376 and 22)
+- **Additional actions** add 1 and **an embedded file** adds 2: both are about as common in ordinary files as in harmful ones
+
+| The half that was not used to set the weights | Before | After |
+|---|---|---|
+| 3,306 PDFs that do harm: medium or above | 3,253 (98.4%) | 3,288 (99.5%) |
+| 3,306 PDFs that do harm: high | 3,186 (96.4%) | 3,151 (95.3%) |
+| 7,709 ordinary PDFs: medium or above | 551 (7.1%) | 513 (6.7%) |
+| 7,709 ordinary PDFs: high | 313 (4.1%) | 53 (0.7%) |
+
+The change is a trade: 35 harmful files fewer are high, and 260 ordinary files fewer. The harmful files that stay medium are mostly files with JavaScript of which the scanner finds no text, and ordinary files of the same shape are as many. The harmful set is for the most part older files that use scripts, so the weights fit that kind best.
 
 #### A file that a reader reads in another way than a scanner
 

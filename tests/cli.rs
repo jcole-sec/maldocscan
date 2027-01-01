@@ -962,7 +962,7 @@ fn what_ordinary_pdfs_have_is_not_scored() {
         report["features"]["raw_structure"]["anomalies"],
         serde_json::json!([])
     );
-    assert_eq!(report["triage"]["score"], 1);
+    assert_eq!(report["triage"]["score"], 0);
     assert_eq!(
         report["triage"]["reasons"],
         serde_json::json!([
@@ -975,7 +975,23 @@ fn what_ordinary_pdfs_have_is_not_scored() {
     let report = scan("with_script.pdf", pdf(&objects));
     let reasons = report["triage"]["reasons"].as_array().unwrap();
     assert!(reasons.contains(&serde_json::json!("Automatic action on open")));
+    // That the file has a script is counted once (5), and that it runs on open (6)
+    assert_eq!(report["triage"]["score"], 11);
     assert_eq!(report["triage"]["severity"], "high");
+
+    // A form with scripts for its fields, as ordinary files have them, is not high
+    let form = pdf(&[
+        (1, "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 5 0 R 6 0 R 7 0 R] >> >>"),
+        PAGES[0],
+        PAGES[1],
+        (4, "<< /FT /Tx /T (a) /AA << /K << /S /JavaScript /JS (AFNumber_Keystroke(2, 0, 0, 0, \"\", true);) >> >> >>"),
+        (5, "<< /FT /Tx /T (b) /AA << /K << /S /JavaScript /JS (AFNumber_Keystroke(2, 0, 0, 0, \"\", true);) >> >> >>"),
+        (6, "<< /FT /Tx /T (c) /AA << /F << /S /JavaScript /JS (AFNumber_Format(2, 0, 0, 0, \"\", true);) >> >> >>"),
+        (7, "<< /FT /Tx /T (d) /AA << /C << /S /JavaScript /JS (AFSimple_Calculate(\"SUM\", new Array(\"a\", \"b\"));) >> >> >>"),
+    ]);
+    let report = scan("form.pdf", form);
+    assert_eq!(report["triage"]["score"], 6);
+    assert_eq!(report["triage"]["severity"], "medium");
 }
 
 #[test]

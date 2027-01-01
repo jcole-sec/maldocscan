@@ -1246,26 +1246,32 @@ fn score_risk(features: &Features) -> Triage {
             .keys()
             .all(|action| matches!(action.as_str(), "URI" | "Named"));
     let on_open = match only_shows {
+        // Of the ordinary PDFs of two public sets 861 have such an action, and of those that
+        // do harm 65: it is named and adds nothing
         true => (
-            1,
+            0,
             "Automatic action on open, in a file without scripts, programs to start or files to save",
         ),
+        // A script that runs when the file is opened, with no act of the reader
+        false if acts("/JavaScript") || acts("/JS") => (6, "Automatic action on open"),
         false => (4, "Automatic action on open"),
     };
     let keyword_checks: &[(&str, i64, &str)] = &[
+        // That a file has JavaScript is counted once. Forms have scripts for their fields;
+        // what a script does and whether it hides its code is scored where the script is read
         ("/JavaScript", 5, "Embedded JavaScript present"),
-        ("/JS", 5, "JavaScript object present"),
+        ("/JS", 0, "JavaScript object present"),
         ("/OpenAction", on_open.0, on_open.1),
-        ("/AA", 3, "Additional actions present"),
+        ("/AA", 1, "Additional actions present"),
         ("/Launch", 6, "Launch action present"),
-        ("/EmbeddedFile", 4, "Embedded file present"),
+        ("/EmbeddedFile", 2, "Embedded file present"),
         (
             "/JBIG2Decode",
-            4,
+            0,
             "JBIG2 decode present (historically abused)",
         ),
         ("/RichMedia", 3, "Rich media present"),
-        ("/XFA", 2, "XFA present"),
+        ("/XFA", 8, "XFA present"),
     ];
     for (keyword, weight, reason) in keyword_checks {
         if counts.get(*keyword).copied().unwrap_or(0) > 0 {
@@ -1306,7 +1312,7 @@ fn score_risk(features: &Features) -> Triage {
 
     // Unreferenced objects
     if features.unreferenced_object_count >= 10 {
-        score += 2;
+        // Named, and not counted: more ordinary files than harmful ones have them
         reasons.push(format!(
             "High number of unreferenced objects ({})",
             features.unreferenced_object_count
@@ -1325,7 +1331,7 @@ fn score_risk(features: &Features) -> Triage {
 
     // Action types with per-type weights
     let action_weights: &[(&str, i64)] = &[
-        ("JavaScript", 5),
+        ("JavaScript", 0),
         ("Launch", 6),
         ("SubmitForm", 4),
         ("ImportData", 4),
@@ -1396,7 +1402,7 @@ fn score_risk(features: &Features) -> Triage {
 
     // Raw structure anomalies
     if !features.raw_structure.anomalies.is_empty() {
-        score += (features.raw_structure.anomalies.len() as i64 * 2).min(6);
+        score += (features.raw_structure.anomalies.len() as i64 * 2 + 6).min(10);
         reasons.push(format!(
             "Raw structure anomalies ({})",
             features.raw_structure.anomalies.len()
@@ -1405,7 +1411,7 @@ fn score_risk(features: &Features) -> Triage {
 
     // High ObjStm density
     if features.exploit_signals.objstm_density >= 0.4 {
-        score += 2;
+        // Named, and not counted: files that were saved compactly have it
         reasons.push("High object-stream density".to_string());
     }
 
@@ -2071,6 +2077,17 @@ fn analyze_file(pdf_path: &Path, out_dir: &Path) -> Analysis {
                     false => "Inside the PDF",
                 };
                 triage.score += inner.score;
+                // A script of an ordinary PDF sets the fields of a form and is written to be
+                // read. Of 10,707 ordinary PDFs one has a script that hides its code
+                let hides = document.indicators.iter().any(|indicator| {
+                    indicator.id == "script_obfuscation" || indicator.id.starts_with("js_")
+                });
+                if hides && !features.scripts.is_empty() {
+                    triage.score += 4;
+                    triage
+                        .reasons
+                        .push("A script of the PDF hides its code".to_string());
+                }
                 triage.reasons.extend(
                     inner
                         .reasons
