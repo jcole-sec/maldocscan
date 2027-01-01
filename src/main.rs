@@ -23,6 +23,7 @@ mod emulate;
 mod filters;
 mod fold;
 mod html;
+mod interp;
 mod keywords;
 mod links;
 mod lnk;
