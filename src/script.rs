@@ -26,6 +26,9 @@ pub const ENDINGS: &[&str] = &[
 
 /// What is searched in a script: the name of the indicator, what it says, its weight and
 /// the pattern.
+/// The place that is named for what a script does when it is run.
+const RUN: &str = "what the script builds and asks for when it is run";
+
 const SEARCHED: &[(&str, &str, i64, &str)] = &[
     (
         "script_runs_program",
@@ -340,6 +343,33 @@ pub fn examine(data: &[u8]) -> DocumentFeatures {
     }
     checks(&mut features, "the script", &text);
     crate::obfuscation::checks(&mut features, "the script", &text);
+    // What the script builds and asks for when it is run in a machine of its own: text
+    // that a loop puts together is not in the script as it is written
+    if crate::obfuscation::is_javascript(&text) {
+        let ran = crate::interp::run(&text);
+        let mut built = ran.run_as_code.join("\n");
+        built.push('\n');
+        built.push_str(&ran.asked.join("\n"));
+        if !built.trim().is_empty() {
+            // Only what the script as it is written does not show already
+            let mut shown = DocumentFeatures::default();
+            checks(&mut shown, RUN, &built);
+            for indicator in shown.indicators {
+                // What the run shows is what the script does. That the code it runs
+                // is put together is told from the script as it is written
+                if indicator.id != "script_obfuscation" && !features.has(&indicator.id) {
+                    for evidence in &indicator.evidence {
+                        features.found(
+                            &indicator.id,
+                            &indicator.description,
+                            indicator.weight,
+                            evidence,
+                        );
+                    }
+                }
+            }
+        }
+    }
     // A script of one very long line is packed or put together by a program
     let longest = text.lines().map(str::len).max().unwrap_or(0);
     if longest >= 5_000 && text.lines().count() <= 20 {
@@ -425,7 +455,12 @@ mod tests {
             .map(|n| format!("var s{n} = new ActiveXObject(\"WScr\" + \"ipt.S\" + \"hell\");\r\n"))
             .collect();
         let hidden = examine(pieces.as_bytes());
-        assert_eq!(ids(&hidden), ["js_text_in_pieces"]);
+        // The pieces come together when the script is run
+        assert_eq!(ids(&hidden), ["js_text_in_pieces", "script_runs_program"]);
+        assert_eq!(
+            hidden.indicators[1].evidence,
+            ["what the script builds and asks for when it is run: WScript.Shell"]
+        );
         assert_eq!(
             hidden.indicators[0].evidence,
             ["the script: 24 joins of two small texts, such as \"WScr\" + \"ipt.S\""]

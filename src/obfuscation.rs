@@ -114,7 +114,7 @@ const PACKED: usize = 10;
 const CONDITIONAL: usize = 11;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind {
+pub(crate) enum Kind {
     Name,
     Keyword,
     Text,
@@ -126,13 +126,13 @@ enum Kind {
 
 /// A word of a script. The text of a `Text` is what stands between its quotation marks.
 #[derive(Clone, Copy, Debug)]
-struct Word<'a> {
-    kind: Kind,
-    text: &'a str,
+pub(crate) struct Word<'a> {
+    pub(crate) kind: Kind,
+    pub(crate) text: &'a str,
     /// Where the word starts in the script.
     at: usize,
     /// Whether the word is the first on its line.
-    first: bool,
+    pub(crate) first: bool,
 }
 
 impl Word<'_> {
@@ -247,7 +247,7 @@ fn number_length(bytes: &[u8], at: usize) -> usize {
 
 /// The words of a script. Comments are left out, but for those that the script engine of
 /// Windows reads as code.
-fn words(text: &str) -> Vec<Word<'_>> {
+pub(crate) fn words(text: &str) -> Vec<Word<'_>> {
     words_up_to(text, MOST_WORDS)
 }
 
